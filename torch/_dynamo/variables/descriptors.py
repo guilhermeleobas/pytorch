@@ -212,7 +212,9 @@ class WrapperDescriptorVariable(DescriptorVariable):
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # wrapperdescr_repr: https://github.com/python/cpython/blob/v3.13.3/Objects/descrobject.c#L71-L76
-        return descr_repr(tx, self.descriptor, "slot wrapper")
+        return descr_repr(
+            tx, self.get_python_backed_value().unsafe_raw(), "slot wrapper"
+        )
 
     def __repr__(self) -> str:
         cls_name = self.descriptor.__objclass__.__name__
@@ -222,7 +224,7 @@ class WrapperDescriptorVariable(DescriptorVariable):
         return types.WrapperDescriptorType
 
     def as_python_constant(self) -> types.WrapperDescriptorType:
-        return self.descriptor
+        return self.get_python_backed_value().unsafe_raw()
 
     def get_real_python_backed_value(self) -> types.WrapperDescriptorType:
         return self.descriptor
@@ -236,14 +238,15 @@ class WrapperDescriptorVariable(DescriptorVariable):
         # Unbound call: list.__add__([1,2], [3,4]) -- first arg is self.
         # Mirrors wrapperdescr_call which invokes the C slot directly.
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L535
+        py_value = self.get_python_backed_value().unsafe_raw()
         if not args:
             raise_type_error(
                 tx,
-                f"descriptor '{self.descriptor.__name__}' of "
-                f"'{self.descriptor.__objclass__.__name__}' object needs an argument",
+                f"descriptor '{py_value.__name__}' of "
+                f"'{py_value.__objclass__.__name__}' object needs an argument",
             )
         obj, *rest = args
-        name, objclass = self.descriptor.__name__, self.descriptor.__objclass__
+        name, objclass = py_value.__name__, py_value.__objclass__
         if not issubclass(obj.python_type(), objclass):
             raise_type_error(
                 tx,
@@ -256,7 +259,7 @@ class WrapperDescriptorVariable(DescriptorVariable):
         # mirrors CPython's wrapperdescr_call which invokes the C slot directly.
         obj = obj.realize()
         if name in ("__setattr__", "__delattr__"):
-            setattr_hackcheck(tx, obj, self.descriptor)
+            setattr_hackcheck(tx, obj, py_value)
         # The VT class modeling objclass, e.g. ConstDictVariable for
         # dict.__eq__ on an OrderedDict: its impl, not the subclass VT's.
         vt_cls = _vt_cls_modeling(obj, objclass)
@@ -264,9 +267,7 @@ class WrapperDescriptorVariable(DescriptorVariable):
         if vt_cls is not None and sd is not None:
             impl = getattr(vt_cls, sd.impl)
             return sd.wrapper(obj, tx, impl, rest, kwargs)
-        return self.owner.call_method(
-            tx, self.descriptor.__name__, [obj, *rest], kwargs
-        )
+        return self.owner.call_method(tx, py_value.__name__, [obj, *rest], kwargs)
 
     def tp_descr_get_impl(
         self,
@@ -280,8 +281,9 @@ class WrapperDescriptorVariable(DescriptorVariable):
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L1489-L1505
         if obj is None:
             return self
-        _check_descriptor_obj_type(tx, self.descriptor, obj)
-        return MethodWrapperVariable(self.descriptor, obj, source=self.source)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        _check_descriptor_obj_type(tx, py_value, obj)
+        return MethodWrapperVariable(py_value, obj, source=self.source)
 
 
 class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
@@ -338,7 +340,7 @@ class MethodWrapperVariable(VariableTracker):  # noqa: RVT001
     def get_real_python_backed_value(self) -> object:
         # The owner may be backed by a real object without being a constant
         # (e.g. an lru_cache wrapper).
-        obj_value = self.obj.get_real_python_backed_value()
+        obj_value = self.obj.get_python_backed_value().unsafe_raw()
         if obj_value is NO_SUCH_SUBOBJ:
             return NO_SUCH_SUBOBJ
         return self.descriptor.__get__(obj_value, type(obj_value))
@@ -456,17 +458,18 @@ class MethodDescriptorVariable(DescriptorVariable):
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # method_repr: https://github.com/python/cpython/blob/v3.13.3/Objects/descrobject.c#L50-L55
-        return descr_repr(tx, self.descriptor, "method")
+        return descr_repr(tx, self.get_python_backed_value().unsafe_raw(), "method")
 
     def __repr__(self) -> str:
-        cls_name = self.descriptor.__objclass__.__name__
-        return f"MethodDescriptorVariable({cls_name}.{self.descriptor.__name__})"
+        value = self.descriptor
+        cls_name = value.__objclass__.__name__
+        return f"MethodDescriptorVariable({cls_name}.{value.__name__})"
 
     def python_type(self) -> type:
         return types.MethodDescriptorType
 
     def as_python_constant(self) -> types.MethodDescriptorType:
-        return self.descriptor
+        return self.get_python_backed_value().unsafe_raw()
 
     def get_real_python_backed_value(self) -> types.MethodDescriptorType:
         return self.descriptor
@@ -479,13 +482,14 @@ class MethodDescriptorVariable(DescriptorVariable):
     ) -> VariableTracker:
         # Mirrors methoddescr_call which invokes the C method directly.
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L427
+        py_value = self.get_python_backed_value().unsafe_raw()
         if not args:
             raise_type_error(
-                tx, f"unbound method {self.descriptor.__qualname__}() needs an argument"
+                tx, f"unbound method {py_value.__qualname__}() needs an argument"
             )
         obj, *rest = args
-        name, objclass = self.descriptor.__name__, self.descriptor.__objclass__
-        _check_descriptor_obj_type(tx, self.descriptor, obj)
+        name, objclass = py_value.__name__, py_value.__objclass__
+        _check_descriptor_obj_type(tx, py_value, obj)
         obj = obj.realize()
 
         if vt_cls := _vt_cls_modeling(obj, objclass):
@@ -493,12 +497,12 @@ class MethodDescriptorVariable(DescriptorVariable):
                 result = meth(obj, tx, name, rest, kwargs)
                 if result is not None:
                     return result
-        if mro_lookup(obj.python_type(), name) is self.descriptor:
+        if mro_lookup(obj.python_type(), name) is py_value:
             # Nothing overrides it, so name lookup reaches the same C method.
             return obj.call_method(tx, name, rest, kwargs)
         unimplemented(
             gb_type="Unbound method descriptor call with unmodeled owner",
-            context=f"{self.descriptor.__qualname__}({obj}, ...)",
+            context=f"{py_value.__qualname__}({obj}, ...)",
             explanation=f"Dynamo has no model of {objclass.__qualname__}.{name} for a "
             f"{obj.python_type().__qualname__} receiver.",
             hints=[*graph_break_hints.SUPPORTABLE],
@@ -516,9 +520,10 @@ class MethodDescriptorVariable(DescriptorVariable):
         # https://github.com/python/cpython/blob/3.13/Objects/methodobject.c#L40
         if obj is None:
             return self
-        _check_descriptor_obj_type(tx, self.descriptor, obj)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        _check_descriptor_obj_type(tx, py_value, obj)
         # PyCFunction_NewEx creates a fresh object; see ClassMethodDescriptorVariable.
-        return BoundBuiltinMethodVariable(self.descriptor, obj)
+        return BoundBuiltinMethodVariable(py_value, obj)
 
 
 @functools.cache
@@ -799,17 +804,18 @@ class ClassMethodDescriptorVariable(DescriptorVariable):
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # method_repr: https://github.com/python/cpython/blob/v3.13.3/Objects/descrobject.c#L50-L55
-        return descr_repr(tx, self.descriptor, "method")
+        return descr_repr(tx, self.get_python_backed_value().unsafe_raw(), "method")
 
     def __repr__(self) -> str:
-        cls_name = self.descriptor.__objclass__.__name__
-        return f"ClassMethodDescriptorVariable({cls_name}.{self.descriptor.__name__})"
+        value = self.descriptor
+        cls_name = value.__objclass__.__name__
+        return f"ClassMethodDescriptorVariable({cls_name}.{value.__name__})"
 
     def python_type(self) -> type:
         return types.ClassMethodDescriptorType
 
     def as_python_constant(self) -> types.ClassMethodDescriptorType:
-        return self.descriptor
+        return self.get_python_backed_value().unsafe_raw()
 
     def get_real_python_backed_value(self) -> types.ClassMethodDescriptorType:
         return self.descriptor
@@ -836,14 +842,15 @@ class ClassMethodDescriptorVariable(DescriptorVariable):
         if obj is not None and owner.is_constant_none():
             owner = obj.tp_getattro_impl(tx, "__class__")
         owner_type = owner.python_type()
+        py_value = self.get_python_backed_value().unsafe_raw()
         if not issubclass(owner_type, type):
             raise_type_error(
                 tx,
-                f"descriptor '{self.descriptor.__name__}' for type "
-                f"'{self.descriptor.__objclass__.__name__}' needs a type, not a "
+                f"descriptor '{py_value.__name__}' for type "
+                f"'{py_value.__objclass__.__name__}' needs a type, not a "
                 f"'{owner_type.__name__}' as arg 2",
             )
-        owner_value = owner.get_real_python_backed_value()
+        owner_value = owner.get_python_backed_value().unsafe_raw()
         if not isinstance(owner_value, type):
             unimplemented(
                 gb_type="Unresolved classmethod descriptor owner",
@@ -851,14 +858,14 @@ class ClassMethodDescriptorVariable(DescriptorVariable):
                 explanation="Dynamo cannot resolve the class this classmethod descriptor is bound to.",
                 hints=[*graph_break_hints.DYNAMO_BUG],
             )
-        if not issubclass(owner_value, self.descriptor.__objclass__):
+        if not issubclass(owner_value, py_value.__objclass__):
             raise_type_error(
                 tx,
-                f"descriptor '{self.descriptor.__name__}' requires a subtype of "
-                f"'{self.descriptor.__objclass__.__name__}' but received "
+                f"descriptor '{py_value.__name__}' requires a subtype of "
+                f"'{py_value.__objclass__.__name__}' but received "
                 f"'{owner_value.__name__}'",
             )
-        return BoundBuiltinMethodVariable(self.descriptor, owner)
+        return BoundBuiltinMethodVariable(py_value, owner)
 
     def call_function(
         self,
@@ -870,10 +877,11 @@ class ClassMethodDescriptorVariable(DescriptorVariable):
         # the bound builtin_function_or_method with the remaining arguments.
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L302-L326
         if not args:
+            py_value = self.get_python_backed_value().unsafe_raw()
             raise_type_error(
                 tx,
-                f"descriptor '{self.descriptor.__name__}' of "
-                f"'{self.descriptor.__objclass__.__name__}' object needs an argument",
+                f"descriptor '{py_value.__name__}' of "
+                f"'{py_value.__objclass__.__name__}' object needs an argument",
             )
         bound = self.tp_descr_get_impl(tx, None, args[0])
         return bound.call_function(tx, args[1:], kwargs)
@@ -1204,7 +1212,7 @@ class MemberDescriptorVariable(DescriptorVariable):
             if isinstance(pending, variables.DeletedVariable):
                 raise_observed_exception(AttributeError, tx, args=[missing_msg])
             return pending
-        obj_value = obj.get_real_python_backed_value()
+        obj_value = obj.get_python_backed_value().unsafe_raw()
         if obj_value is NO_SUCH_SUBOBJ:
             raise _UnhandledDescriptorError(
                 f"Cannot resolve member_descriptor '{attr_name}' "
@@ -1319,11 +1327,12 @@ class GetSetDescriptorVariable(DescriptorVariable):
             objclass_source = AttrSource(self.source, "__objclass__")
             name_source = AttrSource(objclass_source, "__name__")
             install_guard(name_source.make_guard(GuardBuilder.EQUALS_MATCH))
-        return descr_repr(tx, self.descriptor, "attribute")
+        return descr_repr(tx, self.get_python_backed_value().unsafe_raw(), "attribute")
 
     def __repr__(self) -> str:
-        cls_name = self.descriptor.__objclass__.__name__
-        return f"GetSetDescriptorVariable({cls_name}.{self.descriptor.__name__})"
+        value = self.descriptor
+        cls_name = value.__objclass__.__name__
+        return f"GetSetDescriptorVariable({cls_name}.{value.__name__})"
 
     def get_real_python_backed_value(self) -> types.GetSetDescriptorType:
         return self.descriptor
@@ -1334,7 +1343,9 @@ class GetSetDescriptorVariable(DescriptorVariable):
         if self.source is None:
             return None
         source = AttrSource(self.source, "__get__")
-        return VariableTracker.build(tx, self.descriptor.__get__, source)
+        return VariableTracker.build(
+            tx, self.get_python_backed_value().unsafe_raw().__get__, source
+        )
 
     tp_getset = {
         "__get__": GetSet(_getset_descriptor_get, readonly_setter),
@@ -1344,7 +1355,7 @@ class GetSetDescriptorVariable(DescriptorVariable):
         return True
 
     def as_python_constant(self) -> types.GetSetDescriptorType:
-        return self.descriptor
+        return self.get_python_backed_value().unsafe_raw()
 
     def tp_richcompare_impl(
         self, tx: "InstructionTranslatorBase", other: "VariableTracker", op: str
@@ -1359,8 +1370,9 @@ class GetSetDescriptorVariable(DescriptorVariable):
         obj: VariableTracker,
         value: VariableTracker | None,
     ) -> VariableTracker:
-        _check_descriptor_obj_type(tx, self.descriptor, obj)
-        name = self.descriptor.__name__
+        py_value = self.get_python_backed_value().unsafe_raw()
+        _check_descriptor_obj_type(tx, py_value, obj)
+        name = py_value.__name__
         entry = obj.lookup_tp_getset_member(name)
         if entry is None:
             # No model for this getset. Dynamo cannot see whether the C setter
@@ -1377,7 +1389,7 @@ class GetSetDescriptorVariable(DescriptorVariable):
             raise_attribute_error(
                 tx,
                 f"attribute '{name}' of "
-                f"'{type_qualified_name(self.descriptor.__objclass__)}' objects "
+                f"'{type_qualified_name(py_value.__objclass__)}' objects "
                 "is not writable",
             )
         entry.setter(obj, tx, value)
@@ -1391,14 +1403,15 @@ class GetSetDescriptorVariable(DescriptorVariable):
     ) -> VariableTracker:
         # Mirrors getset_get which calls the C getter function.
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L183-L197
-        attr_name = self.descriptor.__name__
+        py_value = self.get_python_backed_value().unsafe_raw()
+        attr_name = py_value.__name__
         # Try to eagerly call the C getter when we can obtain the
         # concrete Python object (UDOV.value, or as_python_constant
         # for classes/constants). Fall back to tp_getattro_impl for
         # proxy-based VTs like TensorVariable.
         if obj is None:
             return self
-        _check_descriptor_obj_type(tx, self.descriptor, obj)
+        _check_descriptor_obj_type(tx, py_value, obj)
         # Prefer the VT's declarative table when it models this attribute
         entry = obj.lookup_tp_getset_member(attr_name)
         if entry is not None and entry.getter is not None:
@@ -1406,7 +1419,7 @@ class GetSetDescriptorVariable(DescriptorVariable):
             if result is not None:
                 return result
         # Otherwise call the C getter on the concrete Python object
-        obj_value = obj.get_real_python_backed_value()
+        obj_value = obj.get_python_backed_value().unsafe_raw()
         if obj_value is NO_SUCH_SUBOBJ:
             from .object_protocol import _UnhandledDescriptorError
 
@@ -1415,7 +1428,7 @@ class GetSetDescriptorVariable(DescriptorVariable):
                 f"on {type(obj).__name__}"
             )
         try:
-            resolved = self.descriptor.__get__(obj_value, type(obj_value))
+            resolved = py_value.__get__(obj_value, type(obj_value))
         except (AttributeError, TypeError):
             raise_observed_exception(
                 AttributeError,
@@ -1427,14 +1440,14 @@ class GetSetDescriptorVariable(DescriptorVariable):
         result_source = obj.source and AttrSource(obj.source, attr_name)
         if (
             obj.source
-            and self.descriptor.__objclass__ is type
+            and py_value.__objclass__ is type
             and attr_name in ("__annotations__", "__dict__", "__mro__")
         ):
             # Direct descriptor calls still resolve the standard type slot even
             # when a metaclass shadows the same attribute. Only attach the
             # normal attribute source when runtime attribute lookup agrees.
             static_desc = inspect.getattr_static(type(obj_value), attr_name, None)
-            if static_desc is not self.descriptor:
+            if static_desc is not py_value:
                 result_source = None
             elif attr_name == "__mro__":
                 result_source = TypeMROSource(obj.source)
