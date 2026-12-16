@@ -1059,16 +1059,8 @@ def trace_hop_function(
     with autograd_ctx, side_effects_ctx, deferred_ctx:
         output = f.call_function(tx, args, sub_kwargs)
 
-    if restore_side_effects:
-        new_side_effects = tx.output.side_effects.clone()
-        if prev_side_effects is None:
-            raise AssertionError(
-                "prev_side_effects must not be None when restoring side effects"
-            )
-        prev_side_effects.track_runahead_tensor_and_symvar_side_effects(
-            new_side_effects
-        )
-        tx.output.side_effects = prev_side_effects
+    if prev_side_effects is not None:
+        tx.output.side_effects.rollback(prev_side_effects)
     return output
 
 

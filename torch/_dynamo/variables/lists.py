@@ -504,6 +504,15 @@ class ListVariable(VariableTracker):  # noqa: RVT001
             kwargs,
         )
 
+    def _items_for_write(
+        self, tx: "InstructionTranslatorBase"
+    ) -> list[VariableTracker]:
+        """Check that this list may be written and record the write, then return
+        the items to write to. Every write goes through here, so the check
+        always comes before the write."""
+        tx.output.side_effects.mutation(self)
+        return self.items
+
     def list_append(
         self,
         tx: "InstructionTranslatorBase",
@@ -513,8 +522,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         if not self.is_mutable():
             return None
         (arg,) = args
-        tx.output.side_effects.mutation(self)
-        self.items.append(arg)
+        self._items_for_write(tx).append(arg)
         return ConstantVariable.create(None)
 
     def list_extend(
@@ -537,14 +545,13 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         )
         from .user_defined import UserDefinedObjectVariable
 
-        sz = len(self.items)
         iterable = args[0].realize()
         # CPython extends from a snapshot when the list extends itself.
         if (
             istype(iterable, (ListVariable, variables.TupleVariable))
             or iterable is self
         ):
-            self.items.extend(iterable.items)
+            items = list(iterable.items)
         elif not isinstance(args[0], UserDefinedObjectVariable) and isinstance(
             args[0],
             (
@@ -558,14 +565,12 @@ class ListVariable(VariableTracker):  # noqa: RVT001
             # Like CPython, only exact dicts and sets skip __iter__; user
             # subclasses (UserDefinedDict/SetVariable) take the generic path.
             items = [item.vt for item in args[0].items]
-            self.items.extend(items)
         elif isinstance(args[0], ConstantVariable):
             items = unpack_iterable(tx, args[0])
-            self.items.extend(items)
         elif istype(iterable, _unpack_fast_types()):
             # Builtin iterables that Dynamo unpacks directly, without the
             # iterator and the length hint, as lazily_unpack does.
-            self.items.extend(iterable.unpack_var_sequence(tx))
+            items = iterable.unpack_var_sequence(tx)
         else:
             # list_extend_iter_lock_held: get the iterator, ask the iterable for
             # a length hint, then run the iterator using the native append,
@@ -576,9 +581,10 @@ class ListVariable(VariableTracker):  # noqa: RVT001
                 pyobject_length_hint(tx, iterable, 8)
                 while (item := pyiter_next_or_none(tx, iterator)) is not None:
                     self.list_append(tx, [item], {})
+            return ConstantVariable.create(None)
 
-        if len(self.items) > sz:
-            tx.output.side_effects.mutation(self)
+        if items:
+            self._items_for_write(tx).extend(items)
         return ConstantVariable.create(None)
 
     def list_insert(
@@ -593,8 +599,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         idx, value = args
         # The Py_ssize_t clinic converter: __index__, then the ssize_t range check.
         const_idx = pylong_as_ssize_t(tx, _pynumber_index(tx, idx))
-        tx.output.side_effects.mutation(self)
-        self.items.insert(const_idx, value)
+        self._items_for_write(tx).insert(const_idx, value)
         return ConstantVariable.create(None)
 
     def list_pop(
@@ -622,8 +627,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         if not 0 <= idx < len(self.items):
             raise_observed_exception(IndexError, tx, args=["pop index out of range"])
 
-        tx.output.side_effects.mutation(self)
-        return self.items.pop(idx)
+        return self._items_for_write(tx).pop(idx)
 
     def list_clear(
         self,
@@ -633,8 +637,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker | None:
         if not self.is_mutable():
             return None
-        tx.output.side_effects.mutation(self)
-        self.items.clear()
+        self._items_for_write(tx).clear()
         return ConstantVariable.create(None)
 
     def list_copy(
@@ -655,8 +658,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker | None:
         if not self.is_mutable():
             return None
-        self.items.reverse()
-        tx.output.side_effects.mutation(self)
+        self._items_for_write(tx).reverse()
         return ConstantVariable.create(None)
 
     def list_remove(
@@ -670,8 +672,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         # list_remove deletes in place (list_ass_slice) rather than calling
         # pop, so a subclass's overridden pop is not called.
         idx = _seq_index_or_raise(self, tx, args, kwargs, self._remove_not_found_msg)
-        tx.output.side_effects.mutation(self)
-        del self.items[idx.as_python_constant()]
+        del self._items_for_write(tx)[idx.as_python_constant()]
         return ConstantVariable.create(None)
 
     def list_sort(
@@ -690,13 +691,13 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         if len(kwargs) != 0:
             raise_args_mismatch(tx, "sort", "0 kwargs", f"{len(kwargs)} kwargs")
 
-        tx.output.side_effects.mutation(self)
         # CPython's list.sort detaches the list while sorting: reads
         # during the sort observe an empty list, items added during the
         # sort are discarded, and the mutation raises ValueError after
         # the sorted result is installed.
-        saved = list(self.items)
-        self.items.clear()
+        items = self._items_for_write(tx)
+        saved = list(items)
+        items.clear()
 
         from .builder import SourcelessBuilder
 
@@ -749,12 +750,12 @@ class ListVariable(VariableTracker):  # noqa: RVT001
                 )
             new_items = [saved[i] for i in order]
         except Exception as e:
-            self.items[:] = saved
+            items[:] = saved
             if isinstance(e, (ObservedException, Unsupported)):
                 raise
             raise_observed_exception(type(e), tx, args=list(e.args))
-        modified_during_sort = bool(self.items)
-        self.items[:] = new_items
+        modified_during_sort = bool(items)
+        items[:] = new_items
         if modified_during_sort:
             raise_observed_exception(ValueError, tx, args=["list modified during sort"])
         return ConstantVariable.create(None)
@@ -859,8 +860,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
             new_items = self.items * n
         except (MemoryError, OverflowError) as e:
             raise_observed_exception(type(e), tx, args=list(e.args))
-        tx.output.side_effects.mutation(self)
-        self.items[:] = new_items
+        self._items_for_write(tx)[:] = new_items
         return self
 
     def tp_init_impl(
@@ -874,8 +874,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         # https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L2966-L2986
         no_keywords(tx, "list", kwargs)
         check_positional(tx, "list", len(args), 0, 1)
-        tx.output.side_effects.mutation(self)
-        self.items.clear()
+        self._items_for_write(tx).clear()
         if len(args) == 1:
             # list.__init__ uses the internal C-level extend, which bypasses a
             # subclass's overridden extend/append (e.g. fx immutable_list).
@@ -897,14 +896,11 @@ class ListVariable(VariableTracker):  # noqa: RVT001
             raise_observed_exception(
                 IndexError, tx, args=["list assignment index out of range"]
             )
-        try:
-            if value is None:
-                self.items.__delitem__(idx)
-            else:
-                self.items[idx] = value
-        except (IndexError, TypeError) as e:
-            raise_observed_exception(type(e), tx, args=list(e.args))
-        tx.output.side_effects.mutation(self)
+        items = self._items_for_write(tx)
+        if value is None:
+            del items[idx]
+        else:
+            items[idx] = value
         return ConstantVariable.create(None)
 
     def mp_ass_subscript_impl(
@@ -934,16 +930,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
                     ValueError, tx, args=["slice step cannot be zero"]
                 )
             if value is None:
-                # delete slice
-                try:
-                    self.items.__delitem__(key_as_const)
-                except ValueError as exc:
-                    raise_observed_exception(
-                        ValueError,
-                        tx,
-                        args=list(exc.args),
-                    )
-                tx.output.side_effects.mutation(self)
+                del self._items_for_write(tx)[key_as_const]
             else:
                 # assign slice
                 # CPython list_ass_subscript runs PySequence_Fast on value
@@ -957,15 +944,12 @@ class ListVariable(VariableTracker):  # noqa: RVT001
                     raise_type_error(tx, msg)
 
                 value_unpack = unpack_iterable(tx, value)
+                new_items = list(self.items)
                 try:
-                    self.items[key_as_const] = value_unpack
+                    new_items[key_as_const] = value_unpack
                 except ValueError as exc:
-                    raise_observed_exception(
-                        ValueError,
-                        tx,
-                        args=list(exc.args),
-                    )
-                tx.output.side_effects.mutation(self)
+                    raise_observed_exception(ValueError, tx, args=list(exc.args))
+                self._items_for_write(tx)[:] = new_items
         else:
             raise_type_error(
                 tx,

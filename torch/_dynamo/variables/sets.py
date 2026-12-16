@@ -152,6 +152,19 @@ class BaseSetVariable(VariableTracker):
     def set_items(self) -> set["HashableTracker"]:
         return set(self.items.keys())
 
+    def _items_for_write(
+        self, tx: "InstructionTranslatorBase", *, removes: bool = False
+    ) -> dict[HashableTracker, VariableTracker]:
+        """Check that this set may be written and record the write, then return
+        the items to write to. Every write goes through here, so the check
+        always comes before the write. A write that removes keys sets
+        should_reconstruct_all, because replay cannot express removals as
+        key updates."""
+        tx.output.side_effects.mutation(self)
+        if removes:
+            self.should_reconstruct_all = True
+        return self.items
+
     @staticmethod
     def _default_value() -> VariableTracker:
         # Variable to fill in the keys of the dictionary
@@ -651,8 +664,9 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         # Convert add to __setitem__ with None value
-        tx.output.side_effects.mutation(self)
-        self.items[HashableTracker(args[0])] = BaseSetVariable._default_value()
+        self._items_for_write(tx)[HashableTracker(args[0])] = (
+            BaseSetVariable._default_value()
+        )
         return ConstantVariable.create(None)
 
     def pop(
@@ -665,9 +679,8 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
             key = self.set_items.pop()
         except KeyError as e:
             raise_observed_exception(KeyError, tx, args=list(e.args))
-        tx.output.side_effects.mutation(self)
         # Reuse the selected key's cached hash for deletion.
-        self.items.pop(key)
+        self._items_for_write(tx, removes=True).pop(key)
         return key.vt
 
     def intersection_update(
@@ -680,9 +693,9 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         for other in args:
             other_keys = set(self._operand_keys(tx, other))
             kept = {k: v for k, v in kept.items() if k in other_keys}
-        tx.output.side_effects.mutation(self)
-        self.items.clear()
-        self.items.update(kept)
+        items = self._items_for_write(tx, removes=True)
+        items.clear()
+        items.update(kept)
         return ConstantVariable.create(None)
 
     def difference_update(
@@ -691,10 +704,10 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        tx.output.side_effects.mutation(self)
+        items = self._items_for_write(tx, removes=True)
         for other in args:
             for key in self._operand_keys(tx, other):
-                self.items.pop(key, None)
+                items.pop(key, None)
         return ConstantVariable.create(None)
 
     def symmetric_difference_update(
@@ -708,9 +721,9 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         )
         new_items = {k: v for k, v in self.items.items() if k not in other}
         new_items.update({k: v for k, v in other.items() if k not in self.items})
-        tx.output.side_effects.mutation(self)
-        self.items.clear()
-        self.items.update(new_items)
+        items = self._items_for_write(tx, removes=True)
+        items.clear()
+        items.update(new_items)
         return ConstantVariable.create(None)
 
     def update(
@@ -721,10 +734,10 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
     ) -> VariableTracker | None:
         if not self.is_mutable():
             return None
-        tx.output.side_effects.mutation(self)
+        items = self._items_for_write(tx)
         for other in args:
             for key in self._operand_keys(tx, other):
-                self.items.setdefault(key, BaseSetVariable._default_value())
+                items.setdefault(key, BaseSetVariable._default_value())
         return ConstantVariable.create(None)
 
     def remove(
@@ -736,11 +749,11 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         # Explicit unbound dispatch
         if not BaseSetVariable.sq_contains_impl(self, tx, args[0]).as_python_constant():
             raise_observed_exception(KeyError, tx, args=[args[0]])
-        tx.output.side_effects.mutation(self)
+        items = self._items_for_write(tx, removes=True)
         # sq_contains validated/normalized args[0]; a set key was coerced to
         # a frozenset, so pop that same normalized key.
         key = args[0] if is_hashable(args[0]) else FrozensetVariable(args[0].items)  # type: ignore[missing-attribute]
-        self.items.pop(HashableTracker(key))
+        items.pop(HashableTracker(key))
         return ConstantVariable.create(None)
 
     def discard(
@@ -750,13 +763,13 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         if BaseSetVariable.sq_contains_impl(self, tx, args[0]).as_python_constant():
-            tx.output.side_effects.mutation(self)
+            items = self._items_for_write(tx, removes=True)
             # sq_contains validated/normalized args[0]; a set key was coerced
             # to a frozenset, so pop that same normalized key.
             key = (
                 args[0] if is_hashable(args[0]) else FrozensetVariable(args[0].items)  # type: ignore[missing-attribute]
             )
-            self.items.pop(HashableTracker(key))
+            items.pop(HashableTracker(key))
         return ConstantVariable.create(None)
 
     def clear(
@@ -765,8 +778,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        tx.output.side_effects.mutation(self)
-        self.items.clear()
+        self._items_for_write(tx, removes=True).clear()
         return ConstantVariable.create(None)
 
     def tp_init_impl(
@@ -778,9 +790,9 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         from .builtin import SetBuiltinVariable
 
         temp_set_vt = SetBuiltinVariable().call_function(tx, args, kwargs)  # noqa: RVT001
-        tx.output.side_effects.mutation(self)
-        self.items.clear()
-        self.items.update(temp_set_vt.items)  # type: ignore[attr-defined]
+        items = self._items_for_write(tx)
+        items.clear()
+        items.update(temp_set_vt.items)  # type: ignore[attr-defined]
         return ConstantVariable.create(None)
 
     def nb_inplace_or_impl(
@@ -790,8 +802,7 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         if not pyanyset_check(other):
             return ConstantVariable.create(NotImplemented)
 
-        tx.output.side_effects.mutation(self)
-        self.items.update(other.items)  # type: ignore[missing-attribute]
+        self._items_for_write(tx).update(other.items)  # type: ignore[missing-attribute]
         return self
 
     def nb_inplace_subtract_impl(
@@ -801,9 +812,11 @@ class SetVariable(BaseSetVariable):  # noqa: RVT001
         if not pyanyset_check(other):
             return ConstantVariable.create(NotImplemented)
 
-        tx.output.side_effects.mutation(self)
+        # Removal-only, so has_new_items() alone would miss it and the
+        # mutation replay would be skipped (difference_update sets this too).
+        items = self._items_for_write(tx, removes=True)
         for k in list(other.items.keys()):  # type: ignore[missing-attribute]
-            self.items.pop(k, None)
+            items.pop(k, None)
         return self
 
     def nb_inplace_and_impl(
@@ -1023,8 +1036,7 @@ class OrderedSetVariable(BaseSetVariable):  # noqa: RVT001
         # not the arbitrary one set.pop returns.
         if not self.items:
             raise_observed_exception(KeyError, tx, args=["pop from an empty set"])
-        tx.output.side_effects.mutation(self)
-        key, _ = self.items.popitem()
+        key, _ = self._items_for_write(tx, removes=True).popitem()
         return key.vt
 
     # ``reverse`` is deliberately ignored by the |, & and ^ slots: in
@@ -1145,9 +1157,9 @@ class OrderedSetVariable(BaseSetVariable):  # noqa: RVT001
             new_items[HashableTracker(item.realize())] = (
                 BaseSetVariable._default_value()
             )
-        tx.output.side_effects.mutation(self)
-        self.items.clear()
-        self.items.update(new_items)
+        items = self._items_for_write(tx, removes=True)
+        items.clear()
+        items.update(new_items)
         return ConstantVariable.create(None)
 
     tp_methods = {
