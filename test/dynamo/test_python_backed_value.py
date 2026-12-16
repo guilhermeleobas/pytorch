@@ -175,6 +175,35 @@ class PythonBackedValueTests(torch._dynamo.test_case.TestCase):
         "user_defined.UserDefinedVariable._maybe_get_baseclass_method",
     }
 
+    def test_class_eq_traces_the_other_side(self):
+        # C == k used to run k.__eq__ on the live objects at trace time, so it
+        # missed the pending write to Flag.on and folded the old answer.
+        class Flag:
+            on = False
+
+            def __eq__(self, other):
+                return Flag.on
+
+        class C:
+            pass
+
+        def fn(x, k):
+            Flag.on = True
+            return x + 1 if C == k else x - 1
+
+        k = Flag()
+        out = torch.compile(fn, backend="eager")(torch.zeros(1), k)
+        self.assertEqual(out, torch.ones(1))
+        self.assertTrue(
+            torch.compile(lambda: C == C, backend="eager", fullgraph=True)()
+        )
+        self.assertFalse(
+            torch.compile(lambda: C == int, backend="eager", fullgraph=True)()
+        )
+        self.assertTrue(
+            torch.compile(lambda: C != int, backend="eager", fullgraph=True)()
+        )
+
     def test_no_direct_live_reads(self):
         """VTs read their live object through get_python_backed_value()."""
         reads = set()
