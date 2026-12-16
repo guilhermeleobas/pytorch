@@ -290,7 +290,7 @@ class CondHigherOrderVariable(TorchHigherOrderOperatorVariable):
                 operands_seq,
                 {},
                 self._HOP_NAME,
-                source_target=self.value,
+                source_target=self.get_python_backed_value().unsafe_raw(),
                 should_flatten_outputs=True,
                 # TODO - removing consts from control flow ops need more work
                 remove_consts_from_outputs=False,
@@ -516,7 +516,7 @@ class SwitchHigherOrderVariable(TorchHigherOrderOperatorVariable):
                 operands_seq,
                 {},
                 self._HOP_NAME,
-                source_target=self.value,
+                source_target=self.get_python_backed_value().unsafe_raw(),
                 should_flatten_outputs=True,
                 remove_consts_from_outputs=False,
                 supports_input_mutation=self.supports_input_mutation,

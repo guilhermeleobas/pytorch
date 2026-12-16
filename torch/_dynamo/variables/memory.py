@@ -95,7 +95,7 @@ class CUDAMemPoolVariable(VariableTracker):
     def _id(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         if self.source:
             install_guard(self.source.make_guard(GuardBuilder.ID_MATCH))
-        return ConstantVariable.create(self.value.id)
+        return ConstantVariable.create(self.get_python_backed_value().unsafe_raw().id)
 
     tp_members = {
         "id": Member(_id, readonly_setter),

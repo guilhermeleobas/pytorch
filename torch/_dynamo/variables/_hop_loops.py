@@ -155,6 +155,7 @@ def _call_while_loop(
     stack_output: bool,
     hop_name: str,
 ) -> VariableTracker:
+    py_value = self.get_python_backed_value().unsafe_raw()
     from torch._higher_order_ops.while_loop import _create_unbacked_symint
     from torch._subclasses.fake_tensor import maybe_clear_fake_constant
 
@@ -261,7 +262,7 @@ def _call_while_loop(
         cond_operands_seq + additional_inputs_seq,
         {},
         hop_name,
-        source_target=self.value,
+        source_target=py_value,
         # NOTE [why we cannot use "automatic" for while_loop]:
         # The reason is that we want to enforce
         # the ordering of inputs and outputs to be consistent and the ordering
@@ -336,7 +337,7 @@ def _call_while_loop(
         body_operands_seq + additional_inputs_seq,
         {},
         hop_name,
-        source_target=self.value,
+        source_target=py_value,
         set_subgraph_inputs="flatten_manual",
         should_flatten_outputs=True,
         supports_input_mutation=self.supports_input_mutation,
@@ -409,7 +410,7 @@ def _call_while_loop(
     )
     return _call_function_and_unflatten_output(
         tx,
-        self.value,
+        py_value,
         p_args,
         hop_kwargs,
         None,
@@ -539,7 +540,7 @@ class MapHigherOrderVariable(TorchHigherOrderOperatorVariable):
             ],
             {},
             self._HOP_NAME,
-            source_target=self.value,
+            source_target=self.get_python_backed_value().unsafe_raw(),
             set_subgraph_inputs="flatten_manual",
             should_flatten_outputs=True,
             # TODO - removing consts from control flow ops need more work
@@ -786,7 +787,7 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             sub_args,
             sub_kwargs={},
             description=self._HOP_NAME,
-            source_target=self.value,
+            source_target=self.get_python_backed_value().unsafe_raw(),
             set_subgraph_inputs="flatten_manual",
             supports_input_mutation=self.supports_input_mutation,
             supports_aliasing=self.supports_aliasing,
@@ -1046,7 +1047,7 @@ class AssociativeScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             sub_args,
             sub_kwargs={},
             description=self._HOP_NAME,
-            source_target=self.value,
+            source_target=self.get_python_backed_value().unsafe_raw(),
             set_subgraph_inputs="flatten_manual",
             supports_input_mutation=self.supports_input_mutation,
             supports_aliasing=self.supports_aliasing,

@@ -101,7 +101,7 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
                 new_args,
                 {},  # expect only args no kwargs for now
                 description=f"{self._HOP_NAME}: {fn_name}",
-                source_target=self.value,
+                source_target=self.get_python_backed_value().unsafe_raw(),
                 set_subgraph_inputs="flatten_manual",
                 supports_aliasing=(fn_name == "score_mod"),
                 supports_input_input_aliasing=(fn_name == "mask_fn"),
@@ -130,6 +130,7 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        py_value = self.get_python_backed_value().unsafe_raw()
         from .builder import wrap_fx_proxy
 
         kwargs = dict(kwargs)
@@ -178,12 +179,12 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
         # - lifted args from tracing subgraph: [score_mod_other_buffers, mask_fn_other_buffers]
         _, _, _, inp_arg_block_mask, inp_arg_scale, inp_arg_kernel_options = inp_args
         block_mask = tuple(inp_arg_block_mask + (mask_fn_node,))
-        with torch.fx.experimental.proxy_tensor.set_original_aten_op(self.value):
+        with torch.fx.experimental.proxy_tensor.set_original_aten_op(py_value):
             proxy = wrap_fx_proxy(
                 tx=tx,
                 proxy=tx.output.create_proxy(
                     "call_function",
-                    self.value,
+                    py_value,
                     args=inp_args[:3]
                     + (
                         score_mod_node,
@@ -278,7 +279,7 @@ class FlexAttentionBackwardHighOrderVariable(TorchHigherOrderOperatorVariable):
                 new_args,
                 {},
                 description=f"{self._HOP_NAME}: {fn_name}",
-                source_target=self.value,
+                source_target=self.get_python_backed_value().unsafe_raw(),
                 set_subgraph_inputs="flatten_manual",
                 supports_aliasing=(fn_name == "score_mod"),
                 supports_input_input_aliasing=(fn_name == "mask_fn"),
@@ -425,12 +426,13 @@ class FlexAttentionBackwardHighOrderVariable(TorchHigherOrderOperatorVariable):
 
         block_mask_proxy = tuple(inp_block_mask + (mask_fn_node,))
 
-        with torch.fx.experimental.proxy_tensor.set_original_aten_op(self.value):
+        py_value = self.get_python_backed_value().unsafe_raw()
+        with torch.fx.experimental.proxy_tensor.set_original_aten_op(py_value):
             return wrap_fx_proxy(
                 tx=tx,
                 proxy=tx.output.create_proxy(
                     "call_function",
-                    self.value,
+                    py_value,
                     args=(
                         inp_q,
                         inp_k,
@@ -492,7 +494,7 @@ class FlexAttentionBackwardHighOrderVariable(TorchHigherOrderOperatorVariable):
             tx=tx,
             proxy=tx.output.create_proxy(
                 "call_function",
-                self.value,
+                self.get_python_backed_value().unsafe_raw(),
                 args=p_args,
                 kwargs=p_kwargs,
             ),
@@ -604,7 +606,7 @@ class FlexGemmHigherOrderVariable(WrapHigherOrderVariable):
             VariableTracker,
             _call_function_with_auto_output_flattening(
                 tx,
-                self.value,
+                self.get_python_backed_value().unsafe_raw(),
                 p_args,
                 {},
                 example_value,

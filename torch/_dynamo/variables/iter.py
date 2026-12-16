@@ -126,7 +126,7 @@ class ItertoolsVariable(VariableTracker):
         return f"ItertoolsVariable({self.value})"
 
     def as_python_constant(self) -> Any:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
     def get_real_python_backed_value(self) -> Any:
         return self.value
@@ -141,7 +141,7 @@ class ItertoolsVariable(VariableTracker):
 
         # Only itertools.chain has from_iterable; declining (None) falls
         # through to the generic protocol for other itertools callables.
-        if self.value is not itertools.chain:
+        if self.get_python_backed_value().unsafe_raw() is not itertools.chain:
             return None
         return SourcelessBuilder.create_internal_itertools(
             _CHAIN_FROM_ITERABLE
@@ -162,7 +162,8 @@ class ItertoolsVariable(VariableTracker):
     ) -> "VariableTracker":
         # See also: module `torch._dynamo.polyfills.itertools`
 
-        if self.value is itertools.chain and not kwargs:
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if py_value is itertools.chain and not kwargs:
             # Wrap args in a ListIteratorVariable so sub-iterables are pulled lazily.
             # generic_getiter on each sub-iterable is deferred to tp_iternext_impl,
             # matching CPython's behavior (iter() on each arg is lazy, not at construction).
@@ -170,11 +171,11 @@ class ItertoolsVariable(VariableTracker):
                 list(args), mutation_type=ValueMutationNew()
             )
             return ChainVariable.create(source)
-        elif self.value is _CHAIN_FROM_ITERABLE and not kwargs and len(args) == 1:
+        elif py_value is _CHAIN_FROM_ITERABLE and not kwargs and len(args) == 1:
             # Convert outer iterable to iterator; each sub-iterable converted lazily.
             source = generic_getiter(tx, args[0])
             return ChainVariable.create(source)
-        elif self.value is itertools.zip_longest:
+        elif py_value is itertools.zip_longest:
             fillvalue_vt = kwargs.pop("fillvalue", ConstantVariable.create(None))
             if kwargs:
                 unimplemented(
@@ -186,7 +187,7 @@ class ItertoolsVariable(VariableTracker):
                 )
             iterables = [generic_getiter(tx, arg) for arg in args]
             return ZipLongestVariable.create(iterables, fillvalue=fillvalue_vt)
-        elif self.value is itertools.product:
+        elif py_value is itertools.product:
             # product_new parses kwargs with PyArg_ParseTupleAndKeywords("|n").
             if len(kwargs) > 1:
                 raise_type_error(
@@ -219,7 +220,7 @@ class ItertoolsVariable(VariableTracker):
                 items,  # type: ignore[arg-type]
                 mutation_type=ValueMutationNew(),
             )
-        elif self.value is itertools.groupby:
+        elif py_value is itertools.groupby:
             if any(kw != "key" for kw in kwargs):
                 unimplemented(
                     gb_type="Unsupported kwargs for itertools.groupby",
@@ -307,7 +308,7 @@ class ItertoolsVariable(VariableTracker):
                 result,  # type: ignore[arg-type]
                 mutation_type=ValueMutationNew(),
             )
-        elif self.value is itertools.repeat:
+        elif py_value is itertools.repeat:
             # ref: repeat_new in itertoolsmodule.c. A user-supplied negative
             # `times` is clamped to 0; an absent `times` means unbounded.
             try:
@@ -332,7 +333,7 @@ class ItertoolsVariable(VariableTracker):
                     "as an integer",
                 )
             return RepeatIteratorVariable.create(item, times=max(times_val, 0))
-        elif self.value is itertools.count:
+        elif py_value is itertools.count:
             # count(start=0, step=1): let Python's own argument binding validate
             # the call. Anything it rejects (extra args, duplicate/unknown
             # kwargs) falls through to a graph break so eager raises the

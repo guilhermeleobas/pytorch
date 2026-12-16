@@ -62,8 +62,9 @@ def handle_tracing_state_functions(
         raise AssertionError(
             f"Tracing state functions expect no kwargs, got {len(kwargs)}"
         )
+    py_value = self.get_python_backed_value().unsafe_raw()
     # See: https://github.com/pytorch/pytorch/issues/110765
-    if self.value in (
+    if py_value in (
         # pyrefly: ignore [deprecated]
         torch._utils.is_compiling,
         # pyrefly: ignore [deprecated]
@@ -76,9 +77,12 @@ def handle_tracing_state_functions(
         tx.mark_inconsistent_side_effects()
     # Read dynamically: the cached dict always has True, but
     # is_exporting() should only be True during torch.export.
-    if self.value is torch.compiler.is_exporting:
+    if py_value is torch.compiler.is_exporting:
         return VariableTracker.build(tx, torch.compiler.is_exporting())
-    return VariableTracker.build(tx, tracing_state_functions()[self.value])
+    return VariableTracker.build(
+        tx,
+        tracing_state_functions()[py_value],
+    )
 
 
 @register(torch.compile)
