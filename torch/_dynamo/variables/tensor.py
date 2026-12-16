@@ -4089,7 +4089,8 @@ class TensorSubclassVariable(UserDefinedClassVariable):
         # Handle `Subclass(existing_tensor, ...)` calls.
         from .torch_function import TensorWithTFOverrideVariable
 
-        new_func = self.value.__new__
+        py_value = self.get_python_backed_value().unsafe_raw()
+        new_func = py_value.__new__
         if new_func is torch.Tensor.__new__:
             var = None
             if len(args) == 1 and args[0].is_tensor() and len(kwargs) == 0:
@@ -4097,12 +4098,12 @@ class TensorSubclassVariable(UserDefinedClassVariable):
                 # Simulate `torch.Tensor.__new__` as shallow-copying the input
                 # tensor data with a new type. TODO polyfill?
                 var = TensorWithTFOverrideVariable.from_tensor_var(
-                    tx, data, self.value, self.source
+                    tx, data, py_value, self.source
                 )
             else:
                 unimplemented(
                     gb_type="Calling subclass default constructor with more than tensor argument",
-                    context=f"{self.value}(args={args}, kwargs={kwargs})",
+                    context=f"{py_value}(args={args}, kwargs={kwargs})",
                     explanation="Currently not supported",
                     hints=[
                         "Avoid this constructor call or move it outside "
@@ -4118,7 +4119,7 @@ class TensorSubclassVariable(UserDefinedClassVariable):
         if var is None:
             raise AssertionError("__new__ must return a non-None variable")
         # Let Dynamo trace through custom `__init__`
-        init_func = self.value.__init__
+        init_func = py_value.__init__
         # TODO builder should be able to handle `torch.Tensor.__init__`,
         # which is `object.__init__`, so that we can remove this check.
         if init_func is not torch.Tensor.__init__:
@@ -4131,7 +4132,7 @@ class TensorSubclassVariable(UserDefinedClassVariable):
         return var
 
     def as_python_constant(self) -> type:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
 
 class UntypedStorageVariable(VariableTracker):

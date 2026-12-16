@@ -84,6 +84,7 @@ from ..utils import (
     base_exception_methods,
     check_constant_args,
     check_positional,
+    class_has_getattribute,
     cmp_name_to_op_mapping,
     complex_methods,
     defaultdict_methods,
@@ -106,7 +107,6 @@ from ..utils import (
     namedtuple_fields,
     no_keywords,
     no_positional,
-    object_has_getattribute,
     proxy_args_kwargs,
     raise_args_mismatch,
     set_methods,
@@ -526,21 +526,22 @@ class UserDefinedClassVariable(UserDefinedVariable):
         name: VariableTracker,
         value: VariableTracker | None,
     ) -> VariableTracker:
-        raise_if_immutable_type(tx, self.value, name)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        raise_if_immutable_type(tx, py_value, name)
         if self.ban_mutation:
             unimplemented(
                 gb_type="Class attribute mutation when the __dict__ was already materialized",
-                context=str(self.value),
+                context=str(py_value),
                 explanation="Dynamo does not support tracing mutations on a class when its __dict__ is materialized",
                 hints=graph_break_hints.SUPPORTABLE,
             )
-        mod = getattr(self.value, "__module__", None) or ""
+        mod = getattr(py_value, "__module__", None) or ""
         if mod == "torch" or mod.startswith(("torch.", "torch_")):
             # Writing a class attribute of a torch-owned class mutates library
             # state for every user of it, not just the compiled region.
             unimplemented(
                 gb_type="Class attribute mutation on a torch-owned class",
-                context=f"class={self.value}, name={name}, value={value}",
+                context=f"class={py_value}, name={name}, value={value}",
                 explanation="Dynamo does not support mutating attributes of "
                 "classes owned by torch.",
                 hints=[*graph_break_hints.SUPPORTABLE],
@@ -553,13 +554,14 @@ class UserDefinedClassVariable(UserDefinedVariable):
         return None
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
+        py_value = self.get_python_backed_value().unsafe_raw()
         if self.source:
             try:
                 install_guard(self.source.make_guard(GuardBuilder.CLASS_MATCH))
-                return hash(self.value), False
+                return hash(py_value), False
             except NotImplementedError:
                 pass
-        return hash(self.value), True
+        return hash(py_value), True
 
     def tp_richcompare_impl(
         self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
@@ -570,10 +572,11 @@ class UserDefinedClassVariable(UserDefinedVariable):
             return ConstantVariable.create(NotImplemented)
         if op in ("__eq__", "__ne__"):
             try:
+                py_value = self.get_python_backed_value().unsafe_raw()
                 result = (
-                    (self.value == other.value)
+                    (py_value == other.value)
                     if op == "__eq__"
-                    else (self.value != other.value)
+                    else (py_value != other.value)
                 )
                 return ConstantVariable.create(result)
             except Exception:
@@ -581,10 +584,10 @@ class UserDefinedClassVariable(UserDefinedVariable):
         return ConstantVariable.create(NotImplemented)
 
     def as_python_constant(self) -> type[object]:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
     def as_proxy(self) -> object:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}({self.value})"
@@ -684,15 +687,16 @@ class UserDefinedClassVariable(UserDefinedVariable):
         return isinstance(owner, type) and is_structseq_class(owner)
 
     def can_constant_fold_through(self) -> bool:
-        if self.value in self._constant_fold_classes():
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if py_value in self._constant_fold_classes():
             return True
         # Enum class calls (e.g., Color(1)) are value lookups that return
         # existing singleton members, so they can always be constant-folded.
-        return isinstance(self.value, type) and issubclass(self.value, enum.Enum)
+        return isinstance(py_value, type) and issubclass(py_value, enum.Enum)
 
     def lookup_cls_mro_attr(self, name: str) -> object:
         """Walk cls.__mro__ only (not the metaclass chain) to find *name*."""
-        return mro_lookup(self.value, name)
+        return mro_lookup(self.get_python_backed_value().unsafe_raw(), name)
 
     def get_source_by_walking_mro(
         self, tx: "InstructionTranslatorBase", name: str
@@ -701,14 +705,15 @@ class UserDefinedClassVariable(UserDefinedVariable):
         if source is None:
             raise RuntimeError("get_source_by_walking_mro requires source")
 
-        out_source = mro_attr_source(tx, self.value, source, name)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        out_source = mro_attr_source(tx, py_value, source, name)
         if out_source is None:
-            raise RuntimeError(f"Attribute {name} not found in MRO of {self.value}")
+            raise RuntimeError(f"Attribute {name} not found in MRO of {py_value}")
         return out_source
 
     def lookup_metaclass_attr(self, name: str) -> object:
         """Walk type(cls).__mro__ (the metaclass chain) to find *name*."""
-        return mro_lookup(type(self.value), name)
+        return mro_lookup(self.get_python_backed_value().type(), name)
 
     def nb_bool_impl(
         self,
@@ -718,16 +723,17 @@ class UserDefinedClassVariable(UserDefinedVariable):
 
         # bool() on a class consults the metaclass __bool__.
         # If the metaclass is the default `type`, all classes are truthy.
-        metaclass = type(self.value)
+        metaclass = self.get_python_backed_value().type()
         if hasattr(metaclass, "__bool__") and metaclass is not type:
             return self.call_method(tx, "__bool__", [], {})
         return ConstantVariable.create(True)
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # https://github.com/python/cpython/blob/3.13/Objects/typeobject.c#L2379-L2408
-        metaclass = type(self.value)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        metaclass = type(py_value)
         if metaclass is type or metaclass.__repr__ is type.__repr__:
-            return VariableTracker.build(tx, repr(self.value))
+            return VariableTracker.build(tx, repr(py_value))
 
         type_attr = self.lookup_metaclass_attr("__repr__")
         if type_attr is None:
@@ -737,7 +743,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
     def tp_str_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # type has no tp_str of its own: unless the metaclass defines __str__,
         # this is object_str, which calls tp_repr.
-        metaclass = type(self.value)
+        metaclass = self.get_python_backed_value().type()
         if metaclass.__str__ is object.__str__:
             return super().tp_str_impl(tx)
 
@@ -757,8 +763,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
             other_val = other.as_python_constant()
         except NotImplementedError:
             return VariableTracker.build(tx, NotImplemented)
+        py_value = self.get_python_backed_value().unsafe_raw()
         # pyrefly: ignore[bad-argument-count]
-        result = type(self.value).__or__(self.value, other_val)
+        result = type(py_value).__or__(py_value, other_val)
         if result is NotImplemented:
             return VariableTracker.build(tx, NotImplemented)
         return VariableTracker.build(tx, result)
@@ -775,8 +782,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
         ``__bases__`` can be reassigned between calls.
         """
         side_effects = tx.output.side_effects
-        for idx, (klass, namespace) in enumerate(iter_mro_static_dicts(self.value)):
-            if klass is self.value:
+        py_value = self.get_python_backed_value().unsafe_raw()
+        for idx, (klass, namespace) in enumerate(iter_mro_static_dicts(py_value)):
+            if klass is py_value:
                 klass_vt = self
             elif klass in side_effects:
                 klass_vt = side_effects[klass]
@@ -786,7 +794,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 klass_vt, name
             ):
                 if self.source is not None:
-                    guard_mro_absent(tx, self.value, self.source, name, idx)
+                    guard_mro_absent(tx, py_value, self.source, name, idx)
                     if klass_vt is not self:
                         mro_entry = GetItemSource(TypeMROSource(self.source), idx)
                         install_guard(mro_entry.make_guard(GuardBuilder.CLASS_MATCH))
@@ -814,15 +822,16 @@ class UserDefinedClassVariable(UserDefinedVariable):
 
         # --- Dynamo-specific pre-checks ---
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         # Custom metaclasses that override __getattribute__ replace the entire
         # lookup algorithm; bail out for those. Standard metaclasses (ABCMeta,
         # EnumType, etc.) that don't override __getattribute__ use
         # type.__getattribute__ which is the algorithm we implement below.
-        metacls = type(self.value)
+        metacls = type(py_value)
         if self.lookup_metaclass_attr("__getattribute__") is not _type_getattribute:
             unimplemented(
                 gb_type="Custom metaclass with __getattribute__",
-                context=f"type({self.value}) = {metacls}",
+                context=f"type({py_value}) = {metacls}",
                 explanation="Dynamo does not trace attribute access on classes whose "
                 "metaclass overrides __getattribute__",
                 hints=graph_break_hints.SUPPORTABLE,
@@ -878,7 +887,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # which routes call_function through call_method at runtime.
         if meta_attr is not NO_SUCH_SUBOBJ:
             metacls_source = TypeSource(self.source) if self.source else None
-            metacls_vt = VariableTracker.build(tx, type(self.value), metacls_source)
+            metacls_vt = VariableTracker.build(tx, type(py_value), metacls_source)
             result = _resolve_descriptor_get(
                 tx, meta_attr, self, metacls_vt, source, name
             )
@@ -888,7 +897,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
 
         # __getattr__ on metaclass (not part of type_getattro proper —
         # CPython handles this via slot_tp_getattr_hook).
-        metacls = type(self.value)
+        metacls = type(py_value)
         if metacls is not type:
             meta_getattr = self.lookup_metaclass_attr("__getattr__")
             if meta_getattr is not NO_SUCH_SUBOBJ and isinstance(
@@ -906,7 +915,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         raise_observed_exception(
             AttributeError,
             tx,
-            args=[f"type object '{self.value.__name__}' has no attribute '{name}'"],
+            args=[f"type object '{py_value.__name__}' has no attribute '{name}'"],
         )
 
     def resolve_meta_data_descriptor(
@@ -917,10 +926,11 @@ class UserDefinedClassVariable(UserDefinedVariable):
         source: Source | None,
     ) -> VariableTracker:
         """Handle data descriptors from the metaclass MRO (type.__dict__ slots)."""
+        py_value = self.get_python_backed_value().unsafe_raw()
         if name == "__dict__":
             return VariableTracker.build(
                 tx,
-                self.value.__dict__,
+                py_value.__dict__,
                 source=self.source and AttrSource(self.source, "__dict__"),
             )
         if name == "__mro__":
@@ -928,16 +938,16 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 attr_source = self.source and TypeMROSource(self.source)
             else:
                 attr_source = source
-            return VariableTracker.build(tx, self.value.__mro__, attr_source)
+            return VariableTracker.build(tx, py_value.__mro__, attr_source)
         if name == "__bases__":
-            bases = self.value.__bases__
+            bases = py_value.__bases__
             items = [
                 VariableTracker.build(tx, b, source and GetItemSource(source, i))
                 for i, b in enumerate(bases)
             ]
             return variables.TupleVariable(items, source=source)
         if name == "__base__":
-            return VariableTracker.build(tx, self.value.__base__, source)
+            return VariableTracker.build(tx, py_value.__base__, source)
         entry = self.lookup_tp_getset_member(name)
         if entry is not None and meta_attr is type.__dict__.get(name):
             result = entry.getter(self, tx)
@@ -953,7 +963,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # __name__, __qualname__, __doc__, __module__,
         # __abstractmethods__, etc. — all C-level getset descriptors on type.
         try:
-            resolved = type.__getattribute__(self.value, name)
+            resolved = type.__getattribute__(py_value, name)
         except AttributeError as e:
             raise_observed_exception(
                 AttributeError,
@@ -999,7 +1009,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             assert Foo.__neg__.__objclass__ is int
         """
         objclass = descriptor.__objclass__
-        if objclass is self.value:
+        if objclass is self.get_python_backed_value().unsafe_raw():
             return self
         return VariableTracker.build(tx, objclass)
 
@@ -1013,6 +1023,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         """Handle descriptors found in cls.__mro__."""
         from .builder import VariableBuilder
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         if (
             source is not None
             and name == "from_tensor"
@@ -1023,8 +1034,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
             if has_triton_tensor_descriptor_host_tma():
                 from triton.tools.tensor_descriptor import TensorDescriptor
 
-                if issubclass(self.value, TensorDescriptor):
-                    factory = cls_attr.__get__(None, self.value)
+                if issubclass(py_value, TensorDescriptor):
+                    factory = cls_attr.__get__(None, py_value)
                     return VariableTracker.build(tx, factory, source)
 
         if isinstance(cls_attr, staticmethod):
@@ -1108,7 +1119,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L206-L207
         if (
             isinstance(cls_attr, types.WrapperDescriptorType)
-            and not is_torch_class(self.value)
+            and not is_torch_class(py_value)
             and name not in ("__get__", "__set__", "__delete__")
         ):
             return VariableBuilder.create_internal_wrapper_descriptor(
@@ -1120,7 +1131,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # https://github.com/python/cpython/blob/3.13/Objects/descrobject.c#L140-L141
         if (
             isinstance(cls_attr, types.MethodDescriptorType)
-            and not is_torch_class(self.value)
+            and not is_torch_class(py_value)
             and name not in ("__get__", "__set__", "__delete__")
         ):
             return VariableBuilder.create_internal_method_descriptor(
@@ -1137,8 +1148,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
         get_fn = inspect.getattr_static(type(cls_attr), "__get__", None)
         if isinstance(get_fn, types.FunctionType):
             if source and (
-                self.value.__module__.startswith("torch.")
-                or self.value.__module__ == "torch"
+                py_value.__module__.startswith("torch.")
+                or py_value.__module__ == "torch"
             ):
                 return VariableTracker.build(tx, cls_attr, source)
             return self.invoke_cls_descriptor_get(tx, name, cls_attr, source)
@@ -1150,11 +1161,11 @@ class UserDefinedClassVariable(UserDefinedVariable):
         if inspect.ismethoddescriptor(cls_attr):
             if (
                 source
-                and self.value is not collections.OrderedDict
+                and py_value is not collections.OrderedDict
                 and (
-                    name in getattr(self.value, "__dict__", {})
-                    or self.value.__module__.startswith("torch.")
-                    or self.value.__module__ == "torch"
+                    name in getattr(py_value, "__dict__", {})
+                    or py_value.__module__.startswith("torch.")
+                    or py_value.__module__ == "torch"
                 )
             ):
                 return VariableTracker.build(tx, cls_attr, source)
@@ -1175,7 +1186,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             cls_attr
         ):
             return variables.GetAttrVariable(self, name, source=source)
-        if self.value is collections.OrderedDict:
+        if self.get_python_backed_value().unsafe_raw() is collections.OrderedDict:
             return variables.GetAttrVariable(self, name, py_type=type(cls_attr))
         return VariableTracker.build(tx, cls_attr, source)
 
@@ -1448,21 +1459,22 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # pybind11 extension type's own __new__) gracefully graph-break
         # instead of reaching track_new_user_defined_object with a
         # base_cls whose __new__ get_example_value cannot safely invoke.
-        if not UserDefinedClassVariable.is_supported_new_method(self.value.__new__):
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if not UserDefinedClassVariable.is_supported_new_method(py_value.__new__):
             unimplemented(
                 gb_type="unsupported __new__ method",
-                context=f"tp_new_impl for {self.value}",
+                context=f"tp_new_impl for {py_value}",
                 explanation=(
-                    f"Dynamo does not know how to construct `{self.value}` "
-                    f"via `{self.value.__new__}`, which is not a supported "
+                    f"Dynamo does not know how to construct `{py_value}` "
+                    f"via `{py_value.__new__}`, which is not a supported "
                     "constructor (not a plain Python __new__, and not one "
                     "of the recognized C-level __new__ methods)."
                 ),
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
-        if self.value is collections.OrderedDict:
+        if py_value is collections.OrderedDict:
             return OrderedDictVariable({}, mutation_type=ValueMutationNew())
-        owner = self.new_slot_owner(self.value)
+        owner = self.new_slot_owner(py_value)
         if owner in self._new_slot_owners_with_choke_points:
             # Delegate to the VariableTracker that already implements this
             # type's real tp_new (arg handling + track_new_user_defined_object
@@ -1493,17 +1505,18 @@ class UserDefinedClassVariable(UserDefinedVariable):
     ) -> VariableTracker:
         from .builder import SourcelessBuilder, VariableBuilder
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         if (
             name == "__subclasses__"
             and len(args) == 0
             and not kwargs
-            and "__subclasses__" not in self.value.__dict__
+            and "__subclasses__" not in py_value.__dict__
         ):
             source = self.source
             if self.source:
                 source = AttrSource(self.source, "__subclasses__")
                 source = CallFunctionNoArgsSource(source)
-            return VariableTracker.build(tx, self.value.__subclasses__(), source)
+            return VariableTracker.build(tx, py_value.__subclasses__(), source)
         elif (
             name == "mro"
             and len(args) == 0
@@ -1521,7 +1534,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             if self.source is not None:
                 # cls.mro is type.mro while no class in the MRO defines mro.
                 guard_mro_absent(
-                    tx, self.value, self.source, "mro", len(self.value.__mro__)
+                    tx, py_value, self.source, "mro", len(py_value.__mro__)
                 )
                 metaclass = type(self.value)
                 if metaclass is not type:
@@ -1533,20 +1546,20 @@ class UserDefinedClassVariable(UserDefinedVariable):
                         metaclass.__mro__.index(type),
                     )
             mro_source = self.source and TypeMROSource(self.source)
-            mro = VariableTracker.build(tx, self.value.__mro__, mro_source)
+            mro = VariableTracker.build(tx, py_value.__mro__, mro_source)
             items = mro.unpack_var_sequence(tx)
             return variables.ListVariable(items, mutation_type=ValueMutationNew())
-        elif name == "fromkeys" and issubclass(self.value, dict):
-            if not issubclass(self.value, collections.OrderedDict):
-                no_keywords(tx, f"{self.value.__name__}.fromkeys", kwargs)
+        elif name == "fromkeys" and issubclass(py_value, dict):
+            if not issubclass(py_value, collections.OrderedDict):
+                no_keywords(tx, f"{py_value.__name__}.fromkeys", kwargs)
                 check_positional(tx, "fromkeys", len(args), 1, 2)
             return variables.DictBuiltinVariable.call_custom_dict_fromkeys(
                 tx, self, *args, **kwargs
             )
-        elif self.value is collections.OrderedDict and name == "move_to_end":
+        elif py_value is collections.OrderedDict and name == "move_to_end":
             return args[0].call_method(tx, name, [*args[1:]], kwargs)
         elif (
-            self.value in {collections.defaultdict, collections.deque}
+            py_value in {collections.defaultdict, collections.deque}
             and name == "__copy__"
             and len(args) == 1
             and not kwargs
@@ -1559,7 +1572,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         elif (
             name == "__replace__"
             and args
-            and issubclass(self.value, types.SimpleNamespace)
+            and issubclass(py_value, types.SimpleNamespace)
         ):
             # copy.replace(ns) resolves type(ns).__replace__ and calls it with
             # the instance as the sole positional argument.
@@ -1572,12 +1585,12 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # call to a descriptor inherited into self.value's own MRO (e.g.
             # `x in SomeStrEnum` hitting `str.__contains__` via the StrEnum
             # mixin instead of EnumMeta.__contains__).
-            and type(self.value) is type
+            and type(py_value) is type
             and isinstance(
-                inspect.getattr_static(self.value, name, None),
+                inspect.getattr_static(py_value, name, None),
                 (types.WrapperDescriptorType, types.MethodDescriptorType),
             )
-            and any(name in klass.__dict__ for klass in self.value.__mro__)
+            and any(name in klass.__dict__ for klass in py_value.__mro__)
         ):
             if isinstance(args[0], UserDefinedObjectVariable):
                 return args[0].call_base_method(tx, name, args[1:], kwargs)
@@ -1586,12 +1599,12 @@ class UserDefinedClassVariable(UserDefinedVariable):
             from .object_protocol import generic_size
 
             return generic_size(tx, args[0])
-        elif issubclass(self.value, dict) and name != "__new__":
+        elif issubclass(py_value, dict) and name != "__new__":
             # __new__ is handled below
             return SourcelessBuilder.create(tx, dict).call_method(
                 tx, name, args, kwargs
             )
-        elif issubclass(self.value, (set, frozenset)) and name != "__new__":
+        elif issubclass(py_value, (set, frozenset)) and name != "__new__":
             # __new__ is handled below
             return SourcelessBuilder.create(tx, set).call_method(tx, name, args, kwargs)
         elif (
@@ -1610,21 +1623,21 @@ class UserDefinedClassVariable(UserDefinedVariable):
         # type is exactly that class may reach here: obj.call_method resolves
         # from type(obj) and would run a subclass override instead.
         if name == "__length_hint__" and args:
-            descriptor = inspect.getattr_static(self.value, name, None)
+            descriptor = inspect.getattr_static(py_value, name, None)
             if (
                 isinstance(descriptor, types.MethodDescriptorType)
-                and descriptor.__objclass__ is self.value
+                and descriptor.__objclass__ is py_value
             ):
                 try:
                     obj_type = args[0].python_type()
                 except NotImplementedError:
                     obj_type = None
-                if obj_type is self.value:
+                if obj_type is py_value:
                     return args[0].call_method(tx, name, args[1:], kwargs)
 
         # Dispatch dunder methods defined on the metaclass (e.g., EnumType.__contains__).
         # In Python, `x in Color` calls `type(Color).__contains__(Color, x)`.
-        metaclass = type(self.value)
+        metaclass = type(py_value)
         if metaclass is not type:
             # Look up the method on the metaclass MRO, not the class MRO
             for klass in metaclass.__mro__:
@@ -1655,8 +1668,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
     ) -> list["VariableTracker"]:
-        if isinstance(self.value, type) and issubclass(self.value, enum.Enum):
-            return [VariableTracker.build(tx, item) for item in self.value]
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if isinstance(py_value, type) and issubclass(py_value, enum.Enum):
+            return [VariableTracker.build(tx, item) for item in py_value]
         raise NotImplementedError
 
     def call_function(
@@ -1686,10 +1700,11 @@ class UserDefinedClassVariable(UserDefinedVariable):
 
         constant_args = check_constant_args(args, kwargs)
 
-        if isinstance(self.value, type) and type_disallows_instantiation(self.value):
-            raise_type_error(tx, f"cannot create '{self.value.__name__}' instances")
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if isinstance(py_value, type) and type_disallows_instantiation(py_value):
+            raise_type_error(tx, f"cannot create '{py_value.__name__}' instances")
 
-        if torch.distributed.is_available() and self.value is torch.distributed.P2POp:
+        if torch.distributed.is_available() and py_value is torch.distributed.P2POp:
             if not config.enable_p2p_compilation:
                 unimplemented(
                     gb_type="P2P compilation disabled for P2POp construction",
@@ -1708,7 +1723,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             var.call_method(tx, "__init__", list(args), kwargs)  # type: ignore[arg-type]
             return var
 
-        if self.value is torch.device:
+        if py_value is torch.device:
             # The torch.device constructor consults torch function modes.
             if can_dispatch_torch_function(tx, args, kwargs):
                 return dispatch_torch_function(tx, self, args, kwargs)
@@ -1734,22 +1749,22 @@ class UserDefinedClassVariable(UserDefinedVariable):
                         tx,
                         recompile_hint=(
                             f"`Dynamo specialized on the result of the "
-                            f"`{self.value.__qualname__}(...)` call evaluated with `{name}`. "
+                            f"`{py_value.__qualname__}(...)` call evaluated with `{name}`. "
                             f"`{name}` must keep the same keys in the same order for that "
                             "specialization to apply."
                         ),
                     )
             # constant_fold raises a failing call such as Color(3) as an
             # observed exception the traced code can catch.
-            return constant_fold(self.value, tx, args, kwargs)
-        elif self.value is torch.nn.CrossEntropyLoss:
+            return constant_fold(py_value, tx, args, kwargs)
+        elif py_value is torch.nn.CrossEntropyLoss:
             return self._call_cross_entropy_loss(tx, args, kwargs)
-        elif self.value is contextlib.nullcontext:
+        elif py_value is contextlib.nullcontext:
             # import here to avoid circular dependency
             from .ctx_manager import NullContextVariable
 
             return NullContextVariable(*args, **kwargs)  # noqa: RVT001
-        elif self.value is collections.defaultdict:
+        elif py_value is collections.defaultdict:
             # defaultdict construction — use track_new_user_defined_object
             # which creates DefaultDictVariable. __init__ handler extracts
             # default_factory and populates items.
@@ -1763,11 +1778,11 @@ class UserDefinedClassVariable(UserDefinedVariable):
             )
             result.call_method(tx, "__init__", list(args), kwargs)
             return result
-        elif is_typeddict(self.value):
-            if self.value.__optional_keys__:  # type: ignore[attr-defined]
+        elif is_typeddict(py_value):
+            if py_value.__optional_keys__:  # type: ignore[attr-defined]
                 unimplemented(
                     gb_type="TypedDict with optional keys",
-                    context=str(self.value),
+                    context=str(py_value),
                     explanation="Dynamo does not support tracing TypedDict with optional keys",
                     hints=[
                         "Avoid using TypedDict with optional keys",
@@ -1777,7 +1792,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             return variables.DictBuiltinVariable.call_custom_dict(
                 tx, dict, *args, **kwargs
             )
-        elif self.value is collections.deque:
+        elif py_value is collections.deque:
             maxlen = variables.ConstantVariable.create(None)
 
             def deque_signature(
@@ -1805,13 +1820,13 @@ class UserDefinedClassVariable(UserDefinedVariable):
             return variables.lists.DequeVariable(
                 items, maxlen=maxlen, mutation_type=ValueMutationNew()
             )
-        elif self.value in (
+        elif py_value in (
             deque_iterator,
             deque_rev_iterator,
         ):
             # _deque_iterator(deque[, index]) / _deque_reverse_iterator(deque[, index])
             # ref: dequeiter_new in Modules/_collectionsmodule.c
-            name = self.value.__name__
+            name = py_value.__name__
 
             def deque_iterator_sig(deque: Any, index: Any = 0, /) -> tuple[Any, Any]:
                 return deque, index
@@ -1828,7 +1843,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 )
             if not isinstance(index, int):
                 index = index.as_python_constant()
-            if self.value is deque_rev_iterator:
+            if py_value is deque_rev_iterator:
                 cls = variables.lists.DequeReverseIteratorVariable
                 snapshot = list(reversed(deque_arg.items))
             else:
@@ -1841,19 +1856,19 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 index=index,
                 mutation_type=ValueMutationNew(),
             )
-        elif self.value is types.MethodType and len(args) == 2 and not kwargs:
+        elif py_value is types.MethodType and len(args) == 2 and not kwargs:
             if args[1].is_constant_none():
                 raise_observed_exception(
                     TypeError, tx, args=["instance must not be None"]
                 )
             return variables.MethodTypeVariable(*args)
-        elif self.value is weakref.ref:
+        elif py_value is weakref.ref:
             if len(args) > 1:
                 callback = args[1]
             else:
                 callback = variables.ConstantVariable.create(None)
             return variables.WeakRefVariable.create(args[0], callback)
-        elif self.value is functools.partial:
+        elif py_value is functools.partial:
             if not args:
                 unimplemented(
                     gb_type="missing args to functools.partial",
@@ -1909,14 +1924,14 @@ class UserDefinedClassVariable(UserDefinedVariable):
             return variables.functions.FunctoolsPartialVariable(  # noqa: RVT001
                 fn, args=rest_args, keywords=kwargs, flattenable=True
             )
-        elif self.value is warnings.catch_warnings and not args:
+        elif py_value is warnings.catch_warnings and not args:
             return variables.CatchWarningsCtxManagerVariable.create(tx, kwargs)
         elif (
             not kwargs
             and len(args) == 1
-            and (variable_cls := get_device_context_manager(self.value)) is not None
+            and (variable_cls := get_device_context_manager(py_value)) is not None
         ):
-            name = f"{self.value.__module__}.{self.value.__qualname__}"
+            name = f"{py_value.__module__}.{py_value.__qualname__}"
             if variable_cls._accepts_device_object and isinstance(
                 args[0], CurrentDeviceVariable
             ):
@@ -1924,9 +1939,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 # context manager, as eager does. The index it returns is the
                 # compiling rank's, so it must not be captured.
                 variable_cls._get_device_index_fn(args[0].value, optional=True)
-                return CurrentDeviceContextVariable.create(
-                    args[0].value.type, self.value
-                )
+                return CurrentDeviceContextVariable.create(args[0].value.type, py_value)
             if not args[0].is_python_constant():
                 raise_type_error(tx, f"{name} requires a constant argument")
             arg = args[0].as_python_constant()
@@ -1951,7 +1964,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     cur is not None
                     and variable_cls._accepts_device_object
                     and getattr(torch.get_device_module(cur.type), "device", None)
-                    is self.value
+                    is py_value
                 ):
                     # Validation only, as in the CurrentDeviceVariable case above.
                     variable_cls._get_device_index_fn(arg, optional=True)
@@ -1959,20 +1972,16 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     # graph. Dynamo's own reconstruct at a graph break re-enters
                     # through here, so this is what stops a resumed frame from
                     # pinning the compiling rank.
-                    return CurrentDeviceContextVariable.create(cur.type, self.value)
+                    return CurrentDeviceContextVariable.create(cur.type, py_value)
             return variable_cls.create(tx, arg)
         elif (
-            issubclass(type(self.value), type)
-            and hasattr(
-                self.value, "__enter__"
-            )  # TODO(voz): These can invoke user code!
-            and hasattr(
-                self.value, "__exit__"
-            )  # TODO(voz): These can invoke user code!
+            issubclass(type(py_value), type)
+            and hasattr(py_value, "__enter__")  # TODO(voz): These can invoke user code!
+            and hasattr(py_value, "__exit__")  # TODO(voz): These can invoke user code!
             and self.is_standard_new()
-            and SideEffects.cls_supports_mutation_side_effects(self.value)
+            and SideEffects.cls_supports_mutation_side_effects(py_value)
             and self.source
-            and not is_forbidden_context_manager(self.value)
+            and not is_forbidden_context_manager(py_value)
         ):
             from . import TorchCtxManagerClassVariable
             from .functions import (
@@ -1983,7 +1992,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
             # graph break on any contextlib.* that it is not contextlib.contextmanager
             # Some of the APIs below are not supported because they rely on features
             # that Dynamo doesn't play well with today (i.e. contextlib.suppress)
-            if self.value in (
+            if py_value in (
                 contextlib._AsyncGeneratorContextManager,
                 contextlib.redirect_stdout,
                 contextlib.redirect_stderr,
@@ -1993,8 +2002,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 # already ignored on trace_rules.py before #136033 landed
                 unimplemented(
                     gb_type="unsupported contextlib.* API",
-                    context=f"{self.value}",
-                    explanation=f"{self.value} not supported. This may be due to its use of "
+                    context=f"{py_value}",
+                    explanation=f"{py_value} not supported. This may be due to its use of "
                     "context-specific operations that are not supported in "
                     "Dynamo yet (i.e. Exception handling)",
                     hints=[
@@ -2002,7 +2011,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     ],
                 )
             arg_new = args
-            if self.value is contextlib._GeneratorContextManager and isinstance(
+            if py_value is contextlib._GeneratorContextManager and isinstance(
                 args[0], (BaseUserFunctionVariable, TorchCtxManagerClassVariable)
             ):
                 if not torch._dynamo.config.enable_trace_contextlib:
@@ -2055,8 +2064,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 [self, *arg_new],
                 kwargs,
             )
-        elif is_namedtuple_cls(self.value):
-            if is_structseq_class(self.value):
+        elif is_namedtuple_cls(py_value):
+            if is_structseq_class(py_value):
                 if kwargs or len(args) != 1:
                     raise_args_mismatch(
                         tx,
@@ -2085,33 +2094,33 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     [self, *args],
                     kwargs,
                 )
-        elif self.value is torch.Size:
+        elif py_value is torch.Size:
             # This simulates `THPSize_pynew`, the C impl for `Size.__new__`.
             from .lists import SizeVariable
 
             tup = SourcelessBuilder.create(tx, tuple).call_function(tx, args, kwargs)
             return SizeVariable(tup.items)  # type: ignore[missing-attribute]
-        elif is_pydantic_dataclass_cls(self.value):
+        elif is_pydantic_dataclass_cls(py_value):
             # Pydantic populates dataclass fields through an external validator,
             # so tracing through the constructor misses the instance mutations.
             unimplemented(
                 gb_type="Pydantic dataclass constructor",
-                context=f"{self.value}",
+                context=f"{py_value}",
                 explanation="Dynamo graph breaks on pydantic dataclass constructors "
                 "because validation mutates the instance outside traced bytecode.",
                 hints=graph_break_hints.SUPPORTABLE,
             )
         elif (
-            self.value in self._in_graph_classes()
-            or self._is_privateuse1_tensor_class(self.value)
-            or is_traceable_wrapper_subclass_type(self.value)
+            py_value in self._in_graph_classes()
+            or self._is_privateuse1_tensor_class(py_value)
+            or is_traceable_wrapper_subclass_type(py_value)
         ):
             # torch.LongTensor cannot accept a list of FakeTensors.
             # So we stack the list of FakeTensors instead.
             from .lists import ListVariable, SizeVariable
 
             if (
-                self.value is torch.Tensor
+                py_value is torch.Tensor
                 and len(args) == 1
                 and isinstance(args[0], SizeVariable)
                 and "size" not in kwargs
@@ -2123,8 +2132,8 @@ class UserDefinedClassVariable(UserDefinedVariable):
             if (
                 np
                 and (
-                    self.value in tensortype_to_dtype
-                    or self._is_privateuse1_tensor_class(self.value)
+                    py_value in tensortype_to_dtype
+                    or self._is_privateuse1_tensor_class(py_value)
                 )
                 and len(args) == 1
                 and isinstance(args[0], ListVariable)
@@ -2142,7 +2151,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 )
                 args = [stacked]
 
-            if issubclass(self.value, torch.Stream):
+            if issubclass(py_value, torch.Stream):
                 from .lists import TupleVariable
 
                 if _coor_enabled():
@@ -2155,7 +2164,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                         dev = torch.device(dev) if isinstance(dev, str) else dev
                         index = dev.index if isinstance(dev, torch.device) else dev
                     if index is not None or "device_index" in kwargs:
-                        name = f"{self.value.__module__}.{self.value.__qualname__}"
+                        name = f"{py_value.__module__}.{py_value.__qualname__}"
                         raise CompileOnOneRankUnsupported(
                             f"Cannot construct {name} with an explicit device index "
                             "under compile_on_one_rank: the index names a specific "
@@ -2179,7 +2188,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     )
                     for key, value in kwargs.items()
                 }
-                stream = self.value(
+                stream = py_value(
                     *example_args,
                     **example_kwargs,
                 )
@@ -2231,7 +2240,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 ind = register_graph_created_object(
                     stream,
                     StreamVariable.make_construct_in_graph_stream_fn(
-                        var_args, var_kwargs, self.value
+                        var_args, var_kwargs, py_value
                     ),
                 )
                 tensor_variable = wrap_fx_proxy(
@@ -2241,7 +2250,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     ),
                     current_device=current_device,
                 )
-            elif issubclass(self.value, torch.Event):
+            elif issubclass(py_value, torch.Event):
                 from .lists import TupleVariable
 
                 # Register newly created event for reconstruction
@@ -2249,7 +2258,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     {VariableTracker.build(tx, k): v for k, v in kwargs.items()}
                 )
                 var_args = TupleVariable(list(args))
-                event = self.value(
+                event = py_value(
                     *(var_args.as_python_constant()),
                     **(var_kwargs.as_python_constant()),
                 )
@@ -2259,7 +2268,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
                 ind = register_graph_created_object(
                     event,
                     EventVariable.make_construct_in_graph_event_fn(
-                        var_args, var_kwargs, self.value
+                        var_args, var_kwargs, py_value
                     ),
                 )
                 tensor_variable = wrap_fx_proxy(
@@ -2273,22 +2282,22 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     tx=tx,
                     proxy=tx.output.create_proxy(
                         "call_function",
-                        self.value,
+                        py_value,
                         *proxy_args_kwargs(args, kwargs),
                     ),
                 )
 
             return tensor_variable
-        elif self.value is random.Random:
+        elif py_value is random.Random:
             if len(args) == 1 and args[0].is_python_constant():
                 seed = args[0].as_python_constant()
             else:
                 seed = None
             random_object = random.Random(seed)
             return SourcelessUserDefinedObjectBuilder.create(tx, random_object)
-        elif self.value is typing.TypeVar and constant_args:
+        elif py_value is typing.TypeVar and constant_args:
             try:
-                type_var = self.value(
+                type_var = py_value(
                     *[x.as_python_constant() for x in args],
                     **{k: v.as_python_constant() for k, v in kwargs.items()},
                 )
@@ -2299,27 +2308,27 @@ class UserDefinedClassVariable(UserDefinedVariable):
             module: Any = tx.f_globals.get("__name__")
             type_var.__module__ = module
             return VariableTracker.build(tx, type_var)
-        elif self.value is types.MappingProxyType and len(args) == 1 and not kwargs:
+        elif py_value is types.MappingProxyType and len(args) == 1 and not kwargs:
             # mappingproxy_new: a read-only view of any mapping, so changes to
             # the mapping show through the proxy.
             # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/descrobject.c (mappingproxy_new)
             mappingproxy_check_mapping(tx, args[0])
             return variables.MappingProxyVariable(args[0])
-        elif SideEffects.cls_supports_mutation_side_effects(self.value) and (
+        elif SideEffects.cls_supports_mutation_side_effects(py_value) and (
             self.source or torch._dynamo.config.enable_trace_load_build_class
         ):
-            if self.value.__new__ is object.__new__:
+            if py_value.__new__ is object.__new__:
                 # Graph-break before inlining the class-instantiation polyfill
                 # for extension types where object.__new__ cannot allocate an
                 # example object. SideEffects keeps a matching backstop for
                 # direct construction paths. This allocates one temporary
                 # instance for classes that pass the check.
                 try:
-                    object.__new__(self.value)
+                    object.__new__(py_value)
                 except TypeError as exc:
                     unimplemented(
                         gb_type="Unsupported object.__new__ user-defined class construction",
-                        context=f"class={self.value}, error={exc}",
+                        context=f"class={py_value}, error={exc}",
                         explanation=(
                             "Dynamo could not construct an example object for "
                             "side-effect replay using object.__new__."
@@ -2340,7 +2349,9 @@ class UserDefinedClassVariable(UserDefinedVariable):
 
     def is_standard_new(self) -> bool:
         """Check for __new__ being overridden"""
-        new_fn = inspect.getattr_static(self.value, "__new__", None)
+        new_fn = inspect.getattr_static(
+            self.get_python_backed_value().unsafe_raw(), "__new__", None
+        )
         if isinstance(new_fn, staticmethod):
             new_fn = new_fn.__func__
         return new_fn is object.__new__
@@ -2366,7 +2377,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
         ):
             unimplemented(
                 gb_type="hasattr on a class attribute set earlier in the frame",
-                context=f"hasattr({self.value}, {name!r}), value {value}",
+                context=f"hasattr({self.get_python_backed_value().unsafe_raw()}, {name!r}), value {value}",
                 explanation="Dynamo cannot tell whether the lookup raises "
                 "AttributeError without running the stored value's __get__ "
                 "or the metaclass __getattribute__.",
@@ -2388,11 +2399,13 @@ class UserDefinedClassVariable(UserDefinedVariable):
                     functools.partial(GuardBuilder.HASATTR, attr=name)
                 )
             )
-        return VariableTracker.build(tx, hasattr(self.value, name))
+        return VariableTracker.build(
+            tx, hasattr(self.get_python_backed_value().unsafe_raw(), name)
+        )
 
     def const_getattr(self, tx: "InstructionTranslatorBase", name: str) -> Any:
         if name == "__name__":
-            return self.value.__name__
+            return self.get_python_backed_value().unsafe_raw().__name__
         return super().const_getattr(tx, name)
 
     def reconstruct_pycode(self, codegen) -> str:
@@ -2409,7 +2422,7 @@ class UserDefinedClassVariable(UserDefinedVariable):
 class UserDefinedExceptionClassVariable(UserDefinedClassVariable):
     @property
     def fn(self) -> type[object]:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
     def call_function(
         self,
@@ -2579,7 +2592,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if pytree.is_constant_class(self.value_type) and self.source:
             install_guard(self.source.make_guard(GuardBuilder.EQUALS_MATCH))
 
-        self._object_has_getattribute = object_has_getattribute(self.value)
+        self._object_has_getattribute = class_has_getattribute(self.value_type)
 
     def __str__(self) -> str:
         inner = self.value_type.__name__
@@ -2617,24 +2630,25 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     def as_python_constant(self) -> object:
         from ..utils import is_pybind11_enum_member
 
-        if isinstance(
-            self.value,
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if issubclass(
+            self.value_type,
             (enum.Enum, torch.DispatchKey, torch._C._functorch.TransformType),
-        ) or is_pybind11_enum_member(self.value):
-            return self.value
+        ) or is_pybind11_enum_member(py_value):
+            return py_value
 
         from torch.utils._triton import has_triton_package
 
         if has_triton_package():
             import triton.language as tl
 
-            if isinstance(self.value, tl.constexpr):
-                return self.value.value
+            if issubclass(self.value_type, tl.constexpr):
+                return py_value.value
 
         if self.is_pytree_constant_class and self.source:
             # NOTE pytree constants created in the torch.compile region will
             # NOT be guarded (even though they have a source set)
-            return self.value
+            return py_value
             # TODO else try reconstructing the object by, e.g., leveraging side
             # effects and `as_python_constant`.
 
@@ -2643,7 +2657,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Reconstruct from the tracked side-effect attribute instead.
         from torch.nn.attention.flex_attention import _MaskModWrapper
 
-        if isinstance(self.value, _MaskModWrapper):
+        if issubclass(self.value_type, _MaskModWrapper):
             from torch._dynamo.symbolic_convert import InstructionTranslator
 
             tx = InstructionTranslator.current_tx()
@@ -2658,10 +2672,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         return VariableTracker.as_python_constant(self)
 
     def as_proxy(self) -> object:
-        if isinstance(self.value, enum.Enum):
-            if isinstance(self.value, int):
-                return int(self.value)
-            return self.value
+        if issubclass(self.value_type, enum.Enum):
+            py_value = self.get_python_backed_value().unsafe_raw()
+            if issubclass(self.value_type, int):
+                return int(py_value)
+            return py_value
         # Same reason as as_python_constant above: the container base would
         # rebuild through python_type(), i.e. the user subclass.
         return VariableTracker.as_proxy(self)
@@ -2669,7 +2684,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     def guard_as_python_constant(self) -> object:
         if self.source:
             install_guard(self.source.make_guard(GuardBuilder.ID_MATCH))
-            return self.value
+            return self.get_python_backed_value().unsafe_raw()
         return super().guard_as_python_constant()
 
     def call_base_method(
@@ -2738,7 +2753,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     ) -> VariableTracker:
         # The type's tp_repr is its C base's or object_repr unless the class
         # defines __repr__, which installs slot_tp_repr.
-        cls = type(self.value)
+        cls = self.value_type
         if self.inherits_base_slot("__repr__") or cls.__repr__ is object.__repr__:
             return super().tp_repr_impl(tx)
         # slot_tp_repr: https://github.com/python/cpython/blob/3.13/Objects/typeobject.c#L10687-L10698
@@ -2754,7 +2769,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         tx: "InstructionTranslatorBase",
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Objects/typeobject.c#L9475
-        if type(self.value).__str__ is object.__str__ or self.inherits_base_slot(
+        if self.value_type.__str__ is object.__str__ or self.inherits_base_slot(
             "__str__"
         ):
             return super().tp_str_impl(tx)
@@ -3623,14 +3638,15 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         from .. import trace_rules
 
         method = self._maybe_get_baseclass_method(name)
+        py_value = self.get_python_backed_value().unsafe_raw()
         if method is not None:
             if method is object.__init__:
                 return VariableTracker.tp_init_impl(self, tx, args, kwargs)
 
-            if isinstance(self.value, types.GeneratorType):
+            if issubclass(self.value_type, types.GeneratorType):
                 unimplemented(
                     gb_type="call_method on generator",
-                    context=f"object={self.value}, method={name}, args={args}, kwargs={kwargs}",
+                    context=f"object={py_value}, method={name}, args={args}, kwargs={kwargs}",
                     explanation="Detected a method call to a user-defined generator object. "
                     "This is not fully supported.",
                     hints=[*graph_break_hints.SUPPORTABLE],
@@ -3639,7 +3655,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # torch.Generator methods like manual_seed(), get_state(), etc.
             # are stateful RNG operations that cannot be soundly traced.
             if (
-                isinstance(self.value, torch._C.Generator)
+                issubclass(self.value_type, torch._C.Generator)
                 and name in trace_rules._GENERATOR_METHODS_THAT_GRAPH_BREAK
             ):
                 unimplemented(
@@ -3695,7 +3711,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
             if method is list.__len__ and self.source and not (args or kwargs):
                 install_guard(self.source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
-                return VariableTracker.build(tx, len(self.value))  # type: ignore[arg-type]
+                return VariableTracker.build(tx, len(py_value))  # type: ignore[arg-type]
 
             if trace_rules.is_polyfilled_callable(method):  # type: ignore[arg-type]
                 from .functions import PolyfilledFunctionVariable
@@ -3713,7 +3729,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if name == "__call__":
             unimplemented(
                 gb_type="call to a callable object with no traceable __call__",
-                context=f"object={self.value}",
+                context=f"object={py_value}",
                 explanation="Dynamo could not trace a Python `__call__` method on "
                 "this object.",
                 hints=[*graph_break_hints.SUPPORTABLE],
@@ -3808,10 +3824,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             return super().tp_setattro_impl(tx, name, value)
 
         standard = _STANDARD_DELATTRS if value is None else _STANDARD_SETATTRS
-        if getattr(type(self.value), dunder) in standard:
+        if getattr(self.value_type, dunder) in standard:
             return super().tp_setattro_impl(tx, name, value)
 
-        if getattr(type(self.value), dunder) is getattr(threading.local, dunder):
+        if getattr(self.value_type, dunder) is getattr(threading.local, dunder):
             # local_setattro: __dict__ is read-only; anything else is the generic
             # setattr on the calling thread's dict (Modules/_threadmodule.c).
             if name.is_constant_match("__dict__"):
@@ -3826,8 +3842,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
     def needs_slow_setattr(self) -> bool:
         return not is_standard_setattr(
-            inspect.getattr_static(self.value, "__setattr__", None)
-        ) and not isinstance(self.value, threading.local)
+            inspect.getattr_static(
+                self.get_python_backed_value().unsafe_raw(), "__setattr__", None
+            )
+        ) and not issubclass(self.value_type, threading.local)
 
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
@@ -3836,7 +3854,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
     def is_supported_random(self) -> bool:
         try:
-            return self.value in self._supported_random_functions()
+            return (
+                self.get_python_backed_value().unsafe_raw()
+                in self._supported_random_functions()
+            )
         except (TypeError, AttributeError):
             # TypeError: unhashable type
             # AttributeError: backing object may not be fully initialized
@@ -3848,15 +3869,16 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        py_value = self.get_python_backed_value().unsafe_raw()
         if (
             self.is_supported_random()
             and all(k.is_python_constant() for k in args)
             and all(v.is_python_constant() for v in kwargs.values())
         ):
-            return call_random_fn(tx, self.value, args, kwargs)  # type: ignore[arg-type]
-        elif istype(self.value, types.MethodType):
-            func = self.value.__func__
-            obj = self.value.__self__
+            return call_random_fn(tx, py_value, args, kwargs)  # type: ignore[arg-type]
+        elif self.value_type is types.MethodType:
+            func = py_value.__func__
+            obj = py_value.__self__
             obj_source = (
                 AttrSource(self.source, "__self__") if self.source is not None else None
             )
@@ -3869,10 +3891,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if self.source is None:
                 unimplemented(
                     gb_type="attempted to call sourceless user-defined object as a method",
-                    context=f"object={self.value}, function={func}, args={args}, kwargs={kwargs}",
+                    context=f"object={py_value}, function={func}, args={args}, kwargs={kwargs}",
                     explanation="Dynamo does not support this.",
                     hints=[
-                        f"Ensure the user-defined object {self.value} is constructed outside the compiled region.",
+                        f"Ensure the user-defined object {py_value} is constructed outside the compiled region.",
                     ],
                 )
             if self.source is None:
@@ -3883,8 +3905,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             obj_var = VariableTracker.build(tx, obj, obj_src)
             return func_var.call_function(tx, [obj_var] + args, kwargs)  # type: ignore[arg-type]
         elif (
-            isinstance(self.value, CustomOpDef)
-            and type(self.value).__call__ is _CUSTOM_OP_DEF_CALL
+            isinstance(py_value, CustomOpDef)
+            and type(py_value).__call__ is _CUSTOM_OP_DEF_CALL
         ):
             # CustomOpDef.__call__ hands the call to its OpOverload from C. A
             # subclass or patched class with its own __call__ is traced as written.
@@ -3896,9 +3918,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 source_attr = AttrSource(self.cls_source, "__call__")
                 install_guard(source_attr.make_guard(GuardBuilder.TYPE_MATCH))
             source = self.source and AttrSource(self.source, "_opoverload")
-            op = VariableTracker.build(tx, self.value._opoverload, source)
+            op = VariableTracker.build(tx, py_value._opoverload, source)
             return op.call_function(tx, args, kwargs)
-        elif callable(self.value):
+        elif callable(py_value):
             if self.source:
                 if self.cls_source is None:
                     raise AssertionError(
@@ -3911,7 +3933,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         return super().call_function(tx, args, kwargs)
 
     def _check_for_getattr(self) -> object:
-        return get_custom_getattr(self.value)
+        return get_custom_getattr(self.get_python_backed_value().unsafe_raw())
 
     def _is_c_defined_property(self, subobj: object) -> bool:
         if not isinstance(subobj, property):
@@ -3929,7 +3951,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if name in self._looked_up_attrs:
             return self._looked_up_attrs[name]
 
-        subobj = inspect.getattr_static(self.value, name, NO_SUCH_SUBOBJ)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        subobj = inspect.getattr_static(py_value, name, NO_SUCH_SUBOBJ)
 
         # In some cases, we have to do dynamic lookup because getattr_static is not enough. For example, threading.local
         # has side-effect free __getattribute__ and the attribute is not visible without a dynamic lookup.
@@ -3942,16 +3965,16 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # overrides are irrelevant.  The NO_SUCH_SUBOBJ and
         # _is_c_defined_property cases DO require the absence of a custom
         # __getattribute__ because they fall back to
-        # type(self.value).__getattribute__ which could be user-overridden.
+        # self.value_type.__getattribute__ which could be user-overridden.
         if inspect.ismemberdescriptor(subobj) or inspect.isgetsetdescriptor(subobj):
-            subobj = type(self.value).__getattribute__(self.value, name)
+            subobj = self.value_type.__getattribute__(py_value, name)
         elif not self._object_has_getattribute and (
             subobj is NO_SUCH_SUBOBJ  # e.g., threading.local
             or self._is_c_defined_property(subobj)
         ):
             # Call __getattribute__, we have already checked that this is not overridden and side-effect free. We don't
             # want to call getattr because it can be user-overridden.
-            subobj = type(self.value).__getattribute__(self.value, name)
+            subobj = self.value_type.__getattribute__(py_value, name)
         elif self._object_has_getattribute and subobj is NO_SUCH_SUBOBJ:
             # If the object has an overridden getattribute method, Dynamo has
             # already tried tracing it, and encountered an AttributeError. We
@@ -3972,7 +3995,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if name in self._subobj_from_class:
             return self._subobj_from_class[name]
 
-        result = mro_lookup(type(self.value), name)
+        result = mro_lookup(self.value_type, name)
         self._subobj_from_class[name] = result
         return result
 
@@ -3985,7 +4008,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         method_source: Source | None,
         fn_source: Source | None,
     ) -> VariableTracker:
-        """Bind fn, the function that `name` resolves to on type(self.value), to self.
+        """Bind fn, the function that `name` resolves to on self.value_type, to self.
 
         An object constructed during tracing has no source of its own, so when
         fn is the entry for `name` on its class MRO, the method is sourced
@@ -4024,7 +4047,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             return not isinstance(mutated_attr, variables.DeletedVariable)
 
         # TODO(guilhermeleobas): This can trigger a side effect
-        return key in self.value.__dict__
+        return key in self.get_python_backed_value().unsafe_raw().__dict__
 
     def get_source_by_walking_mro(
         self, tx: "InstructionTranslatorBase", name: str
@@ -4032,7 +4055,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if self.cls_source is None:
             raise AssertionError("cls_source must not be None for MRO walk")
 
-        descriptor = mro_lookup(type(self.value), name)
+        descriptor = mro_lookup(self.value_type, name)
+        py_value = self.get_python_backed_value().unsafe_raw()
         if descriptor is not NO_SUCH_SUBOBJ:
             # Guard that the instance __dict__ does not shadow the
             # class attribute.  Skipped for data descriptors (those
@@ -4042,8 +4066,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # directly writing to obj.__dict__, not via setattr.
             if (
                 self.source
-                and hasattr(self.value, "__dict__")
-                and name not in self.value.__dict__
+                and hasattr(py_value, "__dict__")
+                and name not in py_value.__dict__
                 and not hasattr(descriptor, "__set__")
             ):
                 install_guard(
@@ -4054,16 +4078,16 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     )
                 )
 
-            out_source = mro_attr_source(tx, type(self.value), self.cls_source, name)
+            out_source = mro_attr_source(tx, self.value_type, self.cls_source, name)
             if out_source is not None:
                 return out_source
 
         unimplemented(
             gb_type="could not find name in object's mro",
-            context=f"name={name}, object type={type(self.value)}, mro={type(self.value).__mro__}",
-            explanation=f"Could not find name `{name}` in mro {type(self.value).__mro__}",
+            context=f"name={name}, object type={self.value_type}, mro={self.value_type.__mro__}",
+            explanation=f"Could not find name `{name}` in mro {self.value_type.__mro__}",
             hints=[
-                f"Ensure the name `{name}` is defined somewhere in {self.value}'s type hierarchy.",
+                f"Ensure the name `{name}` is defined somewhere in {py_value}'s type hierarchy.",
                 *graph_break_hints.USER_ERROR,
             ],
         )
@@ -4104,8 +4128,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if not self._dict_is_c_descriptor():
             return None
         # threading.local has tp_dictoffset == 0 but a per-thread dict.
-        if self.value_type.__dictoffset__ == 0 and not isinstance(
-            self.value, threading.local
+        if self.value_type.__dictoffset__ == 0 and not issubclass(
+            self.value_type, threading.local
         ):
             raise_attribute_error(
                 tx, f"'{self.python_type_name()}' object has no __dict__"
@@ -4161,8 +4185,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         """
         source: Source | None = AttrSource(self.source, name) if self.source else None
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         if name == "__dict__" and self._dict_is_c_descriptor():
-            if not hasattr(self.value, "__dict__"):
+            if not hasattr(py_value, "__dict__"):
                 raise_observed_exception(AttributeError, tx)
             return self.get_dict_vt(tx)
 
@@ -4244,7 +4269,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             and not has_instance_mutations
         ):
             try:
-                resolved = type(self.value).__getattribute__(self.value, name)
+                resolved = self.value_type.__getattribute__(py_value, name)
                 source = self.maybe_wrap_nn_module_source_for_instance(tx, name, source)
                 return VariableTracker.build(tx, resolved, source)
             except AttributeError:
@@ -4257,8 +4282,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 self.source
                 and self._object_has_getattribute
                 and isinstance(self, variables.UnspecializedNNModuleVariable)
-                and hasattr(self.value, "__dict__")
-                and name not in self.value.__dict__
+                and hasattr(py_value, "__dict__")
+                and name not in py_value.__dict__
             ):
                 # A pending deletion in the traced code can reach here with the
                 # name still in the live dict; guarding absence then would fail
@@ -4270,7 +4295,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         raise_observed_exception(
             AttributeError,
             tx,
-            args=[f"'{type(self.value).__name__}' object has no attribute '{name}'"],
+            args=[f"'{self.value_type.__name__}' object has no attribute '{name}'"],
             kwargs={"name": variables.ConstantVariable.create(name), "obj": self},
         )
 
@@ -4281,7 +4306,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         if self._object_has_getattribute:
             getattribute_fn = inspect.getattr_static(
-                type(self.value), "__getattribute__"
+                self.value_type, "__getattribute__"
             )
             new_source: AttrSource | None = (
                 AttrSource(self.source, "__getattribute__") if self.source else None
@@ -4339,7 +4364,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                         AttributeError,
                         tx,
                         args=[
-                            f"'{type(self.value).__name__}' object has no attribute '{name}'"
+                            f"'{self.value_type.__name__}' object has no attribute '{name}'"
                         ],
                     )
                 return result
@@ -4356,7 +4381,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                         AttributeError,
                         tx,
                         args=[
-                            f"'{type(self.value).__name__}' object has no attribute '{name}'"
+                            f"'{self.value_type.__name__}' object has no attribute '{name}'"
                         ],
                     )
                 return result
@@ -4376,14 +4401,14 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Remaining C-level data descriptors (Cython attrs, etc.)
         # -- resolve via __getattribute__.
         try:
-            resolved = type(self.value).__getattribute__(self.value, name)
+            resolved = self.value_type.__getattribute__(
+                self.get_python_backed_value().unsafe_raw(), name
+            )
         except AttributeError:
             raise_observed_exception(
                 AttributeError,
                 tx,
-                args=[
-                    f"'{type(self.value).__name__}' object has no attribute '{name}'"
-                ],
+                args=[f"'{self.value_type.__name__}' object has no attribute '{name}'"],
             )
         return VariableTracker.build(tx, resolved, source)
 
@@ -4565,7 +4590,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 descriptor
             )
 
-        owner_var = VariableTracker.build(tx, type(self.value))
+        owner_var = VariableTracker.build(tx, self.value_type)
         # descriptor_get_source is type(descriptor).__get__, which is already
         # the function; it has no __func__ to unwrap.
         get_fn = descriptor.__get__.__func__  # type: ignore[union-attr]
@@ -4616,8 +4641,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 return dict_vt.getitem(name)
             return None
 
-        if hasattr(self.value, "__dict__") and name in self.value.__dict__:
-            subobj = self.value.__dict__[name]
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if hasattr(py_value, "__dict__") and name in py_value.__dict__:
+            subobj = py_value.__dict__[name]
             source = self.maybe_wrap_nn_module_source_for_instance(tx, name, source)
             return VariableTracker.build(tx, subobj, source)
 
@@ -4627,6 +4653,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker | None:
         getattr_fn = self._check_for_getattr()
+        py_value = self.get_python_backed_value().unsafe_raw()
         if isinstance(getattr_fn, types.FunctionType):
             if not self._object_has_getattribute:
                 if self.cls_source is not None and not is_constant_source(
@@ -4638,16 +4665,16 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 if (
                     self.source
                     and not is_constant_source(self.source)
-                    and hasattr(self.value, "__dict__")
-                    and name not in self.value.__dict__
+                    and hasattr(py_value, "__dict__")
+                    and name not in py_value.__dict__
                 ):
                     install_not_in_instance_dict_guard(self.source, name)
             if (
                 getattr_fn is unpatched_nn_module_getattr
                 and isinstance(self, variables.UnspecializedNNModuleVariable)
-                and istype(self.value._parameters, dict)  # type: ignore[attr-defined]
-                and istype(self.value._buffers, dict)  # type: ignore[attr-defined]
-                and istype(self.value._modules, dict)  # type: ignore[attr-defined]
+                and istype(py_value._parameters, dict)  # type: ignore[attr-defined]
+                and istype(py_value._buffers, dict)  # type: ignore[attr-defined]
+                and istype(py_value._modules, dict)  # type: ignore[attr-defined]
             ):
                 out = self.manually_trace_nn_module_getattr(tx, name)
             else:
@@ -4681,8 +4708,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         elif getattr_fn is not None:
             unimplemented(
                 gb_type="User-defined object with non-function __getattr__",
-                context=f"object={self.value}, name={name}, getattr_fn={getattr_fn}",
-                explanation=f"Found a non-function __getattr__ {getattr_fn} from a user-defined object {self.value} "
+                context=f"object={py_value}, name={name}, getattr_fn={getattr_fn}",
+                explanation=f"Found a non-function __getattr__ {getattr_fn} from a user-defined object {py_value} "
                 f" when attempting to getattr `{name}`",
                 hints=[
                     "Ensure the object's __getattr__ is a function type.",
@@ -4716,7 +4743,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Mirrors the __hash__ is None check in tp_hash_impl's MRO walk.
         # Returns "Is this hashable in CPython?", not "can Dynamo trace the hash?".
         # Unknown C hashes are hashable but graph-break in tp_hash_impl.
-        return type(self.value).__hash__ is not None
+        return self.value_type.__hash__ is not None
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # Mirrors CPython's slot_tp_hash which looks up __hash__ via the MRO:
@@ -4728,8 +4755,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # self is-a base VT (multiple inheritance); use its hash on self.
             return super().tp_hash_impl(tx)
 
-        obj_type = type(self.value)
+        obj_type = self.value_type
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         # Walk the MRO to find the class that defines __hash__.
         for cls in obj_type.__mro__:
             if "__hash__" not in cls.__dict__:
@@ -4786,7 +4814,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if (
                 cls.__module__ == "builtins"
                 or in_allowlist
-                or is_pybind11_enum_member(self.value)
+                or is_pybind11_enum_member(py_value)
             ):
                 # C hash we know is safe to call at trace time.
                 break
@@ -4809,7 +4837,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # hash(self.value) calls the real tp_hash — handles both
         # object.__hash__ (identity) and builtin-inherited C hashes
         # (e.g. IntEnum inheriting int.__hash__).
-        return hash(self.value), False
+        return hash(py_value), False
 
     def tp_richcompare_impl(
         self, tx: "InstructionTranslatorBase", other: VariableTracker, op: str
@@ -4820,8 +4848,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         """
         from .constant import ConstantVariable
 
-        obj_type = type(self.value)
+        obj_type = self.value_type
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         for cls in obj_type.__mro__:
             if op not in cls.__dict__:
                 continue
@@ -4874,12 +4903,12 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             if (
                 cls.__module__ == "builtins"
                 or in_allowlist
-                or is_pybind11_enum_member(self.value)
+                or is_pybind11_enum_member(py_value)
             ):
-                other_val = other.get_real_python_backed_value()
+                other_val = other.get_python_backed_value().unsafe_raw()
                 if other_val is not NO_SUCH_SUBOBJ:
                     try:
-                        result = method(self.value, other_val)
+                        result = method(py_value, other_val)
                         return ConstantVariable.create(result)
                     except Exception:
                         pass
@@ -5097,19 +5126,20 @@ class FrozenDataClassVariable(UserDefinedObjectVariable):
 
         import torch.utils._pytree as pytree
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         if not istype(
-            self.value, (pytree.TreeSpec, pytree.LeafSpec, pytree.ConstantNode)
+            py_value, (pytree.TreeSpec, pytree.LeafSpec, pytree.ConstantNode)
         ):
             raise NotImplementedError(
                 "currently can't reconstruct arbitrary frozen dataclass instances"
             )
 
-        if istype(self.value, pytree.LeafSpec):
+        if istype(py_value, pytree.LeafSpec):
             return pytree.treespec_leaf()
 
         args: list[object] = []
         kwargs: dict[str, object] = {}
-        for field in fields(self.value):  # type: ignore[arg-type]
+        for field in fields(py_value):  # type: ignore[arg-type]
             if field.init:
                 data = self._get_field_vt(field.name).as_python_constant()
                 if getattr(field, "kw_only", False):
@@ -5124,7 +5154,7 @@ class FrozenDataClassVariable(UserDefinedObjectVariable):
 
         args: list[object] = []
         kwargs: dict[str, object] = {}
-        for field in fields(self.value):  # type: ignore[arg-type]
+        for field in fields(self.get_python_backed_value().unsafe_raw()):  # type: ignore[arg-type]
             proxy = self._get_field_vt(field.name).as_proxy()
             if hasattr(field, "kw_only") and field.kw_only:
                 kwargs[field.name] = proxy
@@ -5151,7 +5181,8 @@ class FrozenDataClassVariable(UserDefinedObjectVariable):
         # synthesizes the generated one via exec (co_filename "<string>"), so a
         # __hash__ from a real source file is custom -- defer to the general
         # MRO-walking tp_hash_impl, which traces it.
-        type_hash = type(self.value).__hash__
+        py_value = self.get_python_backed_value().unsafe_raw()
+        type_hash = type(py_value).__hash__
         if (
             isinstance(type_hash, types.FunctionType)
             and type_hash.__code__.co_filename != "<string>"
@@ -5169,7 +5200,7 @@ class FrozenDataClassVariable(UserDefinedObjectVariable):
 
         is_fake = False
         raw_hashes = []
-        for f in dc_fields(self.value):  # type: ignore[arg-type]
+        for f in dc_fields(py_value):  # type: ignore[arg-type]
             h, fake = generic_hash_impl(tx, self._get_field_vt(f.name))
             is_fake = is_fake or fake
             raw_hashes.append(RawHash(h))
@@ -5191,7 +5222,9 @@ class SourcelessGraphModuleVariable(UserDefinedObjectVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        fn_variable = VariableTracker.build(tx, self.value.forward.__func__)  # type: ignore[attr-defined]
+        fn_variable = VariableTracker.build(
+            tx, self.get_python_backed_value().unsafe_raw().forward.__func__
+        )  # type: ignore[attr-defined]
         args = [self] + args
         return tx.inline_user_function_return(
             fn_variable,
@@ -5279,7 +5312,9 @@ class InspectVariable(UserDefinedObjectVariable):
     def _redirect(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker | None:
-        redirects = self._PROPERTY_REDIRECTS.get(type(self.value), {})
+        redirects = self._PROPERTY_REDIRECTS.get(
+            self.get_python_backed_value().type(), {}
+        )
         if name in redirects:
             return super().tp_getattro_impl(tx, redirects[name])
         return None
@@ -5443,11 +5478,11 @@ class UserDefinedConstantVariable(UserDefinedObjectVariable):
     _constant_base: type
 
     def as_python_constant(self) -> Any:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
     def as_proxy(self) -> Any:
         # Put the plain builtin in the graph, not the user subclass instance.
-        return self._constant_base(self.value)
+        return self._constant_base(self.get_python_backed_value().unsafe_raw())
 
     @staticmethod
     def cls_for(value_type: type) -> "type[UserDefinedConstantVariable]":
@@ -5598,7 +5633,8 @@ class UserDefinedDictVariable(UserDefinedObjectVariable, ConstDictVariable):
         return super().tp_init_impl(tx, args, kwargs)
 
     def debug_repr(self) -> str:
-        if type(self.value).__repr__ is collections.Counter.__repr__:
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if type(py_value).__repr__ is collections.Counter.__repr__:
             items = list(self.items.items())
             try:
                 items = sorted(
@@ -5609,11 +5645,11 @@ class UserDefinedDictVariable(UserDefinedObjectVariable, ConstDictVariable):
             except (NotImplementedError, TypeError):
                 pass
             if not items:
-                return f"{type(self.value).__name__}()"
+                return f"{type(py_value).__name__}()"
             contents = ", ".join(
                 f"{key.vt.debug_repr()}: {value.debug_repr()}" for key, value in items
             )
-            return f"{type(self.value).__name__}({{{contents}}})"
+            return f"{type(py_value).__name__}({{{contents}}})"
         return super().debug_repr()
 
 
@@ -5672,7 +5708,7 @@ class DefaultDictVariable(ConstDictVariable):
         raises TypeError if not.  We mirror this by checking the
         underlying Python value when possible.
         """
-        val = arg.get_real_python_backed_value()
+        val = arg.get_python_backed_value().unsafe_raw()
         if val is not NO_SUCH_SUBOBJ:
             return val is None or callable(val)
         # Callables (functions, builtins, classes) are supported
@@ -6003,7 +6039,7 @@ class UserDefinedListVariable(UserDefinedObjectVariable, ListVariable):
         # overrides __new__ (tp_new != list's tp_new); otherwise it rejects
         # them. See the generated list___init__ wrapper's tp_new comparison:
         # https://github.com/python/cpython/blob/v3.13.0/Objects/clinic/listobject.c.h
-        if type(self.value).__new__ is list.__new__:
+        if self.get_python_backed_value().type().__new__ is list.__new__:
             no_keywords(tx, "list", kwargs)
         # UDOV.tp_init_impl would vectorcall the C list.__init__. Route to
         # ListVariable's, which populates this object's storage in place.
@@ -6173,7 +6209,7 @@ class UserDefinedTupleVariable(UserDefinedObjectVariable, TupleVariable):
         self, new_items: list[VariableTracker]
     ) -> "UserDefinedTupleVariable":
         return type(self)(
-            self.value,
+            self.get_python_backed_value().unsafe_raw(),
             items=new_items,
             mutation_type=ValueMutationNew(),
         )
@@ -6365,7 +6401,7 @@ class SimpleNamespaceVariable(UserDefinedObjectVariable):
 
     def _repr_name(self) -> str:
         # namespace_repr prints "namespace" for the exact type, tp_name otherwise.
-        cls = type(self.value)
+        cls = self.get_python_backed_value().type()
         return "namespace" if cls is types.SimpleNamespace else cls.__name__
 
     def _merge_args(
@@ -6439,17 +6475,18 @@ class SimpleNamespaceVariable(UserDefinedObjectVariable):
         if self._maybe_get_baseclass_method("__replace__") is not replace:
             return None
         no_positional(tx, "__replace__", args)
+        py_value = self.get_python_backed_value().unsafe_raw()
         # namespace_replace builds the copy with PyObject_CallNoArgs on the type,
         # so a subclass __init__ runs and whatever it seeds survives the updates
         # below. Allocating with __new__ instead would drop those attributes and
         # swallow the TypeError from a constructor that needs arguments.
-        cls_vt = VariableTracker.build(tx, type(self.value), self.cls_source)
+        cls_vt = VariableTracker.build(tx, type(py_value), self.cls_source)
         new_vt = cls_vt.call_function(tx, [], {})
         if not isinstance(new_vt, SimpleNamespaceVariable):
             # _PyNamespace_Check on the constructor's return value.
             unimplemented(
                 gb_type="__replace__ on a namespace whose type returned a non-namespace",
-                context=f"type={type(self.value)}, returned={new_vt}",
+                context=f"type={type(py_value)}, returned={new_vt}",
                 explanation="types.SimpleNamespace.__replace__ calls type(self)() and "
                 "requires the result to be a namespace.",
                 hints=[*graph_break_hints.SUPPORTABLE],
@@ -6471,7 +6508,13 @@ class SimpleNamespaceVariable(UserDefinedObjectVariable):
         # namespace_init grew its optional positional argument in 3.13 (gh-108191).
         if sys.version_info >= (3, 13):
             # PyArg_UnpackTuple, whose message matches _PyArg_CheckPositional's.
-            check_positional(tx, type(self.value).__name__, len(args), 0, 1)
+            check_positional(
+                tx,
+                self.get_python_backed_value().type().__name__,
+                len(args),
+                0,
+                1,
+            )
         elif args:
             raise_type_error(tx, "no positional arguments expected")
         for attr, value in self._merge_args(tx, args, kwargs).items():

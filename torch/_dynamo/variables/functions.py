@@ -1916,7 +1916,7 @@ class LocalGeneratorFunctionVariable(BaseUserFunctionVariable):
         )
 
     def get_real_python_backed_value(self) -> object:
-        return self.vt.get_real_python_backed_value()
+        return self.vt.get_python_backed_value().unsafe_raw()
 
 
 class FunctionDecoratedByContextlibContextManagerVariable(
@@ -2020,8 +2020,7 @@ class UserMethodVariable(BaseUserFunctionVariable):  # noqa: RVT001
         # CPython method_hash: hash(self) ^ hash(func)
         # https://github.com/python/cpython/blob/e76aa128fe/Objects/classobject.c#L304
         if self.source:
-            real_val = tx.output.resolve_source_value(self.source)
-            return hash(real_val), False
+            return hash(self.get_source_backed_value(tx).unsafe_raw()), False
         # Sourceless: compute method_hash from components.
         from .object_protocol import generic_hash_impl
 
@@ -3559,15 +3558,17 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         self.attr_to_trace = attr_to_trace
 
     def python_type(self) -> type:
-        return type(self.wrapper_obj)
+        return self.get_python_backed_value().type()
 
     def get_name(self) -> str:
-        return self.wrapper_obj.__name__
+        return self.get_python_backed_value().unsafe_raw().__name__
 
     def get_qualname(self) -> str:
         # Before 3.11 the base falls back to co_name, since code objects have no
         # co_qualname; the wrapper carries the real qualname either way.
-        qualname = getattr(self.wrapper_obj, "__qualname__", None)
+        qualname = getattr(
+            self.get_python_backed_value().unsafe_raw(), "__qualname__", None
+        )
         return super().get_qualname() if qualname is None else qualname
 
     def get_code(self) -> types.CodeType:
@@ -3584,13 +3585,15 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
         if name == self.attr_to_trace:
-            val = getattr(self.wrapper_obj, self.attr_to_trace)
+            val = getattr(
+                self.get_python_backed_value().unsafe_raw(), self.attr_to_trace
+            )
             source = self.source and AttrSource(self.source, name)
             return VariableTracker.build(tx, val, source)
         return super().tp_getattro_impl(tx, name)
 
     def get_function(self):
-        return getattr(self.wrapper_obj, self.attr_to_trace)
+        return getattr(self.get_python_backed_value().unsafe_raw(), self.attr_to_trace)
 
     def is_compiler_disabled(self) -> bool:
         return inspect.getattr_static(
@@ -3606,7 +3609,9 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         se_result = self._hasattr_check_side_effects(tx, name)
         if se_result is not None:
             return se_result
-        return VariableTracker.build(tx, hasattr(self.wrapper_obj, name))
+        return VariableTracker.build(
+            tx, hasattr(self.get_python_backed_value().unsafe_raw(), name)
+        )
 
     def lookup_instance_dict(
         self, tx: "InstructionTranslatorBase", name: str
@@ -3617,7 +3622,9 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         # the base impl reflects on get_function() (the inline target), which
         # would pair the inline target's value with the wrapper's source and
         # yield a self-inconsistent guard (issue: swap/getfullargspec repro).
-        wrapper_dict = getattr(self.wrapper_obj, "__dict__", None)
+        wrapper_dict = getattr(
+            self.get_python_backed_value().unsafe_raw(), "__dict__", None
+        )
         if not wrapper_dict or name not in wrapper_dict:
             return None
         source = self.get_source()
@@ -3637,11 +3644,12 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if hasattr(self.wrapper_obj, "cache_info"):
-            target_fn = getattr(self.wrapper_obj, self.attr_to_trace, None)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if hasattr(py_value, "cache_info"):
+            target_fn = getattr(py_value, self.attr_to_trace, None)
             module_name = getattr(target_fn, "__module__", "") or ""
             is_allowed_lru_cache_wrapper = (
-                is_lru_cache_wrapper_trace_without_warning_allowed(self.wrapper_obj)
+                is_lru_cache_wrapper_trace_without_warning_allowed(py_value)
             )
 
             if (
@@ -3682,11 +3690,9 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         # (the wrapper's original callable matches the root frame's code).
         is_inner_torch_compile = (
             self.attr_to_trace == "_torchdynamo_inline"
-            and inspect.getattr_static(self.wrapper_obj, "_is_torch_compile", False)
+            and inspect.getattr_static(py_value, "_is_torch_compile", False)
             and getattr(
-                inspect.getattr_static(
-                    self.wrapper_obj, "_torchdynamo_orig_callable", None
-                ),
+                inspect.getattr_static(py_value, "_torchdynamo_orig_callable", None),
                 "__code__",
                 None,
             )
@@ -3695,8 +3701,7 @@ class WrapperUserFunctionVariable(BaseUserFunctionVariable):
         polyfill = (
             polyfills.getattr_and_trace_no_nested_graph_breaks
             if (
-                is_inner_torch_compile
-                or isinstance(self.wrapper_obj, torch.jit.ScriptFunction)
+                is_inner_torch_compile or isinstance(py_value, torch.jit.ScriptFunction)
             )
             else polyfills.getattr_and_trace
         )
@@ -3812,7 +3817,7 @@ class WrapperUserMethodVariable(BaseUserFunctionVariable):
         return self.fn.call_function(tx, self.self_args() + list(args), kwargs)
 
     def get_real_python_backed_value(self) -> object:
-        return self.fn.get_real_python_backed_value()
+        return self.fn.get_python_backed_value().unsafe_raw()
 
 
 class MethodTypeVariable(VariableTracker):  # noqa: RVT001
@@ -4462,6 +4467,9 @@ class SysFunctionVariable(VariableTracker):
         super().__init__(**kwargs)
         self.value = value
 
+    def get_real_python_backed_value(self) -> object:
+        return self.value
+
     def python_type(self) -> type:
         return types.BuiltinFunctionType
 
@@ -4488,11 +4496,12 @@ class SysFunctionVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if self.value is sys.exc_info:
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if py_value is sys.exc_info:
             return self.exc_info(tx)
 
-        if self.value is not sys.exception:
-            raise AssertionError(f"expected sys.exception, got {self.value}")
+        if py_value is not sys.exception:
+            raise AssertionError(f"expected sys.exception, got {py_value}")
         return self.exception(tx)
 
 
@@ -5192,7 +5201,8 @@ class SparseTensorCreationSkipVariable(SkipFunctionVariable):
     ) -> VariableTracker:
         from .. import graph_break_hints
 
-        fn_name = getattr(self.value, "__name__", str(self.value))
+        py_value = self.get_python_backed_value().unsafe_raw()
+        fn_name = getattr(py_value, "__name__", str(py_value))
         unimplemented(
             gb_type="Sparse tensor creation not supported",
             context=f"function: {fn_name}",
@@ -5263,8 +5273,11 @@ class TritonSetAllocatorVariable(VariableTracker):
         super().__init__(**kwargs)
         self.value = value
 
+    def get_real_python_backed_value(self) -> object:
+        return self.value
+
     def python_type(self) -> type:
-        return type(self.value)
+        return self.get_python_backed_value().type()
 
     def call_function(
         self,
@@ -5280,7 +5293,9 @@ class TritonSetAllocatorVariable(VariableTracker):
 
         # Emit an invoke_leaf_function node so it runs at runtime.
         # The builder only produces this VT for triton.set_allocator itself.
-        set_allocator = cast(Callable[..., Any], self.value)
+        set_allocator = cast(
+            Callable[..., Any], self.get_python_backed_value().unsafe_raw()
+        )
 
         def real_impl():
             set_allocator(alloc_fn)

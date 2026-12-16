@@ -58,6 +58,8 @@ _RICHCOMPARE_OPS = frozenset(
 
 
 if TYPE_CHECKING:
+    import builtins
+
     from torch._guards import Guard
     from torch.fx.proxy import Node
 
@@ -1820,6 +1822,41 @@ class ImplicitRealizingVariableTrackerMeta(VariableTrackerMeta):
         return instancecheck(self, instance)
 
 
+class PythonBackedValue:
+    """Handle to the live Python object a VT wraps.
+
+    `VariableTracker.get_python_backed_value()` is the only way to reach the
+    live object. `unsafe_raw()` returns it with no guard and without seeing
+    pending side effects, so every use outside codegen/reconstruct is a
+    candidate bug; narrower accessors replace it as each VT is migrated.
+    """
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: object) -> None:
+        self._value = value
+
+    def exists(self) -> bool:
+        """Whether the VT wraps a live object at all."""
+        return self._value is not NO_SUCH_SUBOBJ
+
+    def is_(self, other: PythonBackedValue) -> bool:
+        """Python identity of the two live objects."""
+        if not (self.exists() and other.exists()):
+            raise AssertionError("is_() needs two backed values")
+        return self._value is other._value
+
+    def type(self) -> builtins.type:
+        """Exact type of the live object."""
+        if not self.exists():
+            raise AssertionError("type() needs a backed value")
+        return type(self._value)
+
+    def unsafe_raw(self) -> object:
+        """The live object, or NO_SUCH_SUBOBJ if the VT wraps none."""
+        return self._value
+
+
 class VariableTracker(metaclass=VariableTrackerMeta):
     """
     Base class for tracked locals and stack values
@@ -2116,7 +2153,7 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         """
         # object.__hash__ = Py_HashPointer(obj) — identity hash.
         if self.source:
-            real_val = tx.output.resolve_source_value(self.source)
+            real_val = self.get_source_backed_value(tx).unsafe_raw()
             if type(real_val).__hash__ is not object.__hash__:
                 unimplemented(
                     gb_type="Missing tp_hash_impl override",
@@ -2162,16 +2199,14 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         from .constant import ConstantVariable
         from .object_protocol import is_richcompare_not_implemented, vt_identity_compare
 
-        value = self.get_real_python_backed_value()
-        if value is NO_SUCH_SUBOBJ and self.source:
+        backed = self.get_python_backed_value()
+        if not backed.exists() and self.source:
             try:
-                value = tx.output.resolve_source_value(self.source)
+                backed = self.get_source_backed_value(tx)
             except Exception:
                 # Sources that need guard-scope helpers can't be resolved here.
                 pass
-        real_type = (
-            maybe_get_python_type(self) if value is NO_SUCH_SUBOBJ else type(value)
-        )
+        real_type = backed.type() if backed.exists() else maybe_get_python_type(self)
         if getattr(real_type, op) is not getattr(object, op):
             unimplemented(
                 gb_type="Missing tp_richcompare_impl override",
@@ -2991,7 +3026,7 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         that case (see generic_id in object_protocol.py).
         """
         if self.source:
-            return id(tx.output.resolve_source_value(self.source))
+            return id(self.get_source_backed_value(tx).unsafe_raw())
         return None
 
     def get_id_guard_type(self) -> Callable[..., Any] | None:
@@ -2999,9 +3034,27 @@ class VariableTracker(metaclass=VariableTrackerMeta):
             return GuardBuilder.ID_MATCH
         return None
 
-    def get_real_python_backed_value(self) -> object:
-        """Return the Python object this VT wraps, for `is` comparison.
+    def get_python_backed_value(self) -> PythonBackedValue:
+        """Return a handle to the live Python object this VT wraps."""
+        return PythonBackedValue(self.get_real_python_backed_value())
 
+    def get_source_backed_value(
+        self, tx: InstructionTranslatorBase
+    ) -> PythonBackedValue:
+        """Return a handle to the object self.source points to in the root frame.
+
+        Unlike get_python_backed_value(), this is the live object even when the
+        VT only holds a rebuilt copy (e.g. a tuple from as_python_constant()).
+        Raises if the source cannot be resolved.
+        """
+        if self.source is None:
+            raise AssertionError(f"{self} has no source")
+        return PythonBackedValue(tx.output.resolve_source_value(self.source))
+
+    def get_real_python_backed_value(self) -> object:
+        """Return the Python object this VT wraps.
+
+        Subclasses override this; callers use get_python_backed_value().
         Returns NO_SUCH_SUBOBJ if no concrete Python object is available.
         """
         if type(self) is VariableTracker:
