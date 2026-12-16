@@ -541,8 +541,18 @@ class UserDefinedClassVariable(UserDefinedVariable):
         if not hasattr(other, "value"):
             return ConstantVariable.create(NotImplemented)
         if op in ("__eq__", "__ne__"):
+            backed = self.get_python_backed_value()
+            metaclass = backed.type()
+            if metaclass.__eq__ is type.__eq__ and metaclass.__ne__ is type.__ne__:
+                # type's tp_richcompare is object_richcompare: identical
+                # objects compare equal, anything else is NotImplemented, so
+                # a user __eq__ on the other side runs (and is traced) next.
+                other_backed = other.get_python_backed_value()
+                if other_backed.exists() and backed.is_(other_backed):
+                    return ConstantVariable.create(op == "__eq__")
+                return ConstantVariable.create(NotImplemented)
             try:
-                py_value = self.get_python_backed_value().unsafe_raw()
+                py_value = backed.unsafe_raw()
                 result = (
                     (py_value == other.value)
                     if op == "__eq__"
