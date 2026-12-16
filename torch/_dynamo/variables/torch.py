@@ -361,20 +361,19 @@ class BaseTorchVariable(VariableTracker):
         self.value = value
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
+        py_value = self.get_python_backed_value().unsafe_raw()
         try:
-            name = f"{self.value.__module__}.{self.value.__name__}"
+            name = f"{py_value.__module__}.{py_value.__name__}"
         except Exception:
-            name = f"torch_obj_{id(self.value)}"
+            name = f"torch_obj_{id(py_value)}"
         unique_var_name = "__" + re.sub(r"[^a-zA-Z0-9_]+", "_", name)
-        codegen.extend_output(
-            codegen.setup_globally_cached(unique_var_name, self.value)
-        )
+        codegen.extend_output(codegen.setup_globally_cached(unique_var_name, py_value))
 
     def as_proxy(self) -> Any:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
     def as_python_constant(self) -> Any:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
     def get_real_python_backed_value(self) -> Any:
         return self.value
@@ -411,32 +410,36 @@ class BaseTorchVariable(VariableTracker):
         reverse: bool,
     ) -> VariableTracker:
         dunder = reverse_dunder if reverse else forward
-        method = getattr(type(self.value), dunder, None)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        method = getattr(type(py_value), dunder, None)
         if method is None:
             return VariableTracker.build(tx, NotImplemented)
         try:
             other_val = other.as_python_constant()
         except NotImplementedError:
             return VariableTracker.build(tx, NotImplemented)
-        result = method(self.value, other_val)
+        result = method(py_value, other_val)
         if result is NotImplemented:
             return VariableTracker.build(tx, NotImplemented)
         return VariableTracker.build(tx, result)
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        return hash(self.value), False
+        return hash(self.get_python_backed_value().unsafe_raw()), False
 
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
-        return VariableTracker.build(tx, hasattr(self.value, name))  # type: ignore[return-value]
+        return VariableTracker.build(
+            tx, hasattr(self.get_python_backed_value().unsafe_raw(), name)
+        )  # type: ignore[return-value]
 
     def can_constant_fold_through(self) -> bool:
-        if self.value in constant_fold_functions:
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if py_value in constant_fold_functions:
             return True
 
         if (
-            self.value is torch.autograd._profiler_enabled
+            py_value is torch.autograd._profiler_enabled
             and config.constant_fold_autograd_profiler_enabled
         ):
             # The relevant flag is enabled only for export. One might wonder
@@ -454,7 +457,7 @@ class BaseTorchVariable(VariableTracker):
             # interaction with Kineto is not a valid usecase. So, this is ok.
             return True
 
-        return getattr(self.value, "__module__", None) in ("math", "cmath")
+        return getattr(py_value, "__module__", None) in ("math", "cmath")
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return python_constant_repr_impl(self, tx)
@@ -508,7 +511,8 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             VmapIncrementNestingCtxManagerVariable,
         )
 
-        if self.value is torch.no_grad:
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if py_value is torch.no_grad:
             if len(args) == 1 and isinstance(
                 args[0], variables.functions.BaseUserFunctionVariable
             ):
@@ -516,7 +520,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
                 return ctx.call_function(tx, args, kwargs)
             else:
                 return GradModeVariable.create(tx, False)
-        elif self.value is torch.cuda.use_mem_pool:
+        elif py_value is torch.cuda.use_mem_pool:
             no_grow = kwargs.pop("no_grow", None)
             if no_grow is not None and not (
                 no_grow.is_python_constant() and no_grow.as_python_constant() is False
@@ -556,18 +560,18 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             mempool = args[0] if args else kwargs["pool"]
             device = args[1] if len(args) > 1 else kwargs.get("device")
             return CUDAMemPoolContextVariable.create(tx, mempool, device)
-        elif self.value is torch.enable_grad:
+        elif py_value is torch.enable_grad:
             if len(args) == 1 and isinstance(
                 args[0], variables.functions.BaseUserFunctionVariable
             ):
                 ctx = GradModeVariable.create(tx, True)
                 return ctx.call_function(tx, args, kwargs)
             return GradModeVariable.create(tx, True)
-        elif self.value is torch.set_grad_enabled and len(args) == 1:
+        elif py_value is torch.set_grad_enabled and len(args) == 1:
             return GradModeVariable.create(
                 tx, args[0].as_python_constant(), initialized=True
             )
-        elif self.value is torch.inference_mode:
+        elif py_value is torch.inference_mode:
             if len(args) > 1:
                 raise AssertionError(
                     f"torch.inference_mode expects at most 1 arg, got {len(args)}"
@@ -578,7 +582,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
                 )
             inf_mode = args[0].as_python_constant() if len(args) == 1 else True
             return InferenceModeVariable.create(tx, inf_mode)
-        elif self.value in (
+        elif py_value in (
             torch.fx.traceback.annotate,
             torch.fx.traceback.annotate.__wrapped__,  # type: ignore[attr-defined]
         ):
@@ -636,7 +640,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             else:
                 annotation_dict = annotation.as_python_constant()
             return FxTracebackAnnotateVariable.create(annotation_dict)
-        elif self.value in (
+        elif py_value in (
             torch.fx.traceback._dynamo_annotate,
             torch.fx.traceback._dynamo_annotate.__wrapped__,  # type: ignore[attr-defined]
         ):
@@ -645,7 +649,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             return FxTracebackAnnotateVariable.create(
                 dict(args[0].as_python_constant())
             )
-        elif self.value in (
+        elif py_value in (
             torch.fx.traceback._dynamo_region_activation_memory_budget,
             torch.fx.traceback._dynamo_region_activation_memory_budget.__wrapped__,  # type: ignore[attr-defined]
         ):
@@ -662,7 +666,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             return FxTracebackAnnotateVariable.create(
                 {torch.fx.traceback.MEMORY_BUDGET_ANNOTATION_KEY: budget}
             )
-        elif inspect.isclass(self.value) and issubclass(self.value, torch.Stream):
+        elif inspect.isclass(py_value) and issubclass(py_value, torch.Stream):
             from torch._dynamo.variables.builder import wrap_fx_proxy_cls
 
             return wrap_fx_proxy_cls(
@@ -670,43 +674,43 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
                 tx,
                 tx.output.create_proxy(
                     "call_function",
-                    self.value,
+                    py_value,
                     (),
                     {},
                 ),
             )
-        elif self.value in (
+        elif py_value in (
             torch.amp.autocast_mode.autocast,
             torch.cuda.amp.autocast,
             torch.cpu.amp.autocast,
         ):
             # pyrefly: ignore [bad-argument-type]
-            return AutocastModeVariable.create(self.value, args, kwargs)
-        elif self.value in (
+            return AutocastModeVariable.create(py_value, args, kwargs)
+        elif py_value in (
             torch.profiler.record_function,
             torch.autograd.profiler.record_function,
         ):
             return ProfilerRecordFunctionContextVariable.create(
-                func=self.value, record_args=args, record_kwargs=kwargs
+                func=py_value, record_args=args, record_kwargs=kwargs
             )
-        elif self.value in (
+        elif py_value in (
             torch.profiler.profile,
             torch.autograd.profiler.profile,
         ):
-            warning_once(log, "Profiler function %s will be ignored", self.value)
+            warning_once(log, "Profiler function %s will be ignored", py_value)
             return ProfilerContextVariable()  # noqa: RVT001
         elif (
-            self.value is torch._C.DisableTorchFunctionSubclass
-            or self.value is torch._C.DisableTorchFunction
+            py_value is torch._C.DisableTorchFunctionSubclass
+            or py_value is torch._C.DisableTorchFunction
         ):
             if args or kwargs:
                 raise AssertionError(
                     "DisableTorchFunctionSubclass/DisableTorchFunction expects no args or kwargs"
                 )
             return TorchFunctionDisableVariable.create(
-                tx, only_subclass=self.value is torch._C.DisableTorchFunctionSubclass
+                tx, only_subclass=py_value is torch._C.DisableTorchFunctionSubclass
             )
-        elif self.value is torch._functorch.vmap.vmap_increment_nesting:
+        elif py_value is torch._functorch.vmap.vmap_increment_nesting:
             if len(args) != 2:
                 raise AssertionError(
                     f"vmap_increment_nesting expects 2 args, got {len(args)}"
@@ -715,13 +719,13 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
                 tx,
                 args,
             )
-        elif self.value is torch._functorch.eager_transforms.jvp_increment_nesting:
+        elif py_value is torch._functorch.eager_transforms.jvp_increment_nesting:
             if len(args) != 0:
                 raise AssertionError(
                     f"jvp_increment_nesting expects 0 args, got {len(args)}"
                 )
             return JvpIncrementNestingCtxManagerVariable.create(tx)
-        elif self.value is torch.autograd.forward_ad._set_fwd_grad_enabled:
+        elif py_value is torch.autograd.forward_ad._set_fwd_grad_enabled:
             if len(args) != 1:
                 raise AssertionError(
                     f"_set_fwd_grad_enabled expects 1 arg, got {len(args)}"
@@ -730,19 +734,17 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
                 tx,
                 [guard_if_dyn(x) for x in args],
             )
-        elif self.value is torch.autograd.forward_ad.dual_level:
+        elif py_value is torch.autograd.forward_ad.dual_level:
             if len(args) != 0:
                 raise AssertionError(f"dual_level expects 0 args, got {len(args)}")
             return DualLevelContextManager.create(tx)
-        elif self.value is torch._functorch.eager_transforms.grad_increment_nesting:
+        elif py_value is torch._functorch.eager_transforms.grad_increment_nesting:
             if len(args) != 0:
                 raise AssertionError(
                     f"grad_increment_nesting expects 0 args, got {len(args)}"
                 )
             return GradIncrementNestingCtxManagerVariable.create(tx)
-        elif (
-            self.value is torch._functorch.eager_transforms.enable_inplace_requires_grad
-        ):
+        elif py_value is torch._functorch.eager_transforms.enable_inplace_requires_grad:
             if len(args) != 1:
                 raise AssertionError(
                     f"enable_inplace_requires_grad expects 1 arg, got {len(args)}"
@@ -751,7 +753,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
                 tx,
                 [guard_if_dyn(x) for x in args],
             )
-        elif self.value is torch.autograd.graph.disable_saved_tensors_hooks:
+        elif py_value is torch.autograd.graph.disable_saved_tensors_hooks:
             if len(args) != 1:
                 raise AssertionError(
                     f"disable_saved_tensors_hooks expects 1 arg, got {len(args)}"
@@ -761,7 +763,7 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             )
         elif (
             _fsdp_param_group is not None
-            and self.value is _fsdp_param_group.FSDPParamGroup.use_training_state
+            and py_value is _fsdp_param_group.FSDPParamGroup.use_training_state
         ):
             if len(args) != 2:
                 raise AssertionError(
@@ -770,10 +772,10 @@ class TorchCtxManagerClassVariable(BaseTorchVariable):
             return FSDPParamGroupUseTrainingStateVariable.create(
                 tx, args[0], args[1].as_python_constant()
             )
-        elif self.value is torch.nn.attention.sdpa_kernel.__wrapped__:  # type: ignore[attr-defined]
+        elif py_value is torch.nn.attention.sdpa_kernel.__wrapped__:  # type: ignore[attr-defined]
             name_to_arg_map = bind_args_cached(
                 self,
-                self.value,
+                py_value,
                 tx,
                 self.source,
                 args,
@@ -823,7 +825,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         return f"TorchInGraphFunctionVariable({self.value}, kind={self.kind})"
 
     def get_function(self) -> Callable[..., Any]:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
     @staticmethod
     def _get_mutating_kwarg_names(
@@ -885,8 +887,9 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         self, tx: "InstructionTranslatorBase", name: str
     ) -> "VariableTracker":
         source = self.source and AttrSource(self.source, name)
+        py_value = self.get_python_backed_value().unsafe_raw()
         try:
-            member = getattr(self.value, name)
+            member = getattr(py_value, name)
         except AttributeError:
             raise_observed_exception(AttributeError, tx)
             raise
@@ -895,7 +898,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             member, (torch._ops.OpOverloadPacket, torch._ops.OpOverload)
         ) and torch._dynamo.trace_rules.is_aten_op_or_tensor_method(member):
             if source is not None:
-                if type(mro_lookup(type(self.value), name)) is property:
+                if type(mro_lookup(type(py_value), name)) is property:
                     # Guarding the result would call the property getter again.
                     return TorchInGraphFunctionVariable(  # noqa: RVT001
                         member, source=source
@@ -926,6 +929,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         if self.torch_function_override_enabled(tx, args, kwargs):
             return dispatch_torch_function(tx, self, args, kwargs)
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         if self.can_constant_fold_through():
             from .tensor import CurrentDeviceVariable
 
@@ -940,9 +944,9 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                 # fallback reads the running rank's.
                 unimplemented(
                     gb_type="Constant fold with a rank-relative device",
-                    context=fqn(self.value),
+                    context=fqn(py_value),
                     explanation=(
-                        f"`{fqn(self.value)}` was called with the current device, "
+                        f"`{fqn(py_value)}` was called with the current device, "
                         "whose index is only known at runtime under "
                         "compile_on_one_rank, so the result cannot be folded into "
                         "the graph."
@@ -956,7 +960,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
 
         if self.can_constant_fold_through() and check_constant_args(args, kwargs):
             # constant fold functions need to be guarded.
-            if self.value in constant_fold_functions_need_guards:
+            if py_value in constant_fold_functions_need_guards:
                 if self.source is None:
                     raise AssertionError(
                         "Expected source to be set for constant fold function needing guards"
@@ -982,7 +986,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         if self.is_tensor_method():
             from .tensor import TensorVariable
 
-            name = self.value.__name__
+            name = py_value.__name__
             # Guard against inplace view op on input tensor (not supported)
             if args and isinstance(args[0], TensorVariable):
                 tensor_var = args[0]
@@ -999,7 +1003,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
                         unimplemented(
                             gb_type="Inplace op on input tensor",
                             context="",
-                            explanation=f"Attempted to trace an inplace view op on input tensor {typestr(self.value)}.",
+                            explanation=f"Attempted to trace an inplace view op on input tensor {typestr(py_value)}.",
                             hints=[
                                 *graph_break_hints.SUPPORTABLE,
                                 "Ensure you do not modify input tensor in place.",
@@ -1016,7 +1020,7 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
             ):
                 return self.call_tensor_method(tx, list(args), kwargs)
 
-        special_handler = self._get_handlers().get(self.value)
+        special_handler = self._get_handlers().get(py_value)
         if special_handler:
             result = special_handler(self, tx, *args, **kwargs)
             if result:
@@ -1034,23 +1038,23 @@ class TorchInGraphFunctionVariable(BaseTorchVariable):
         # scalar ops to tensor ops downstream; SymInt ops flow through
         # as symbolic expressions.
         if (
-            getattr(self.value, "__module__", "") == "torch"
-            and self.value.__name__ in bin_ops
+            getattr(py_value, "__module__", "") == "torch"
+            and py_value.__name__ in bin_ops
             and any_symints_or_symfloats
             and all_ints_or_floats
             and not _is_tensorify_enabled()
         ):
             msg = f"""\
-Calling {str(self.value)} on only torch.SymInt arguments is not yet supported.
+Calling {str(py_value)} on only torch.SymInt arguments is not yet supported.
 To support this behavior, we need to allow const-propping tensors that store symint data.
 For now, dynamo will explicitly graph break when it encounters user code with this behavior.
 """
             log.warning(msg)
             unimplemented(
                 gb_type="Attempted to call torch in-graph function on only torch.SymInt arguments",
-                context=f"fn={self.value}, args={args}, kwargs={kwargs}",
+                context=f"fn={py_value}, args={args}, kwargs={kwargs}",
                 explanation=(
-                    f"Attempted to call {str(self.value)} (that should be put in the FX graph) on only torch.SymInt arguments. "
+                    f"Attempted to call {str(py_value)} (that should be put in the FX graph) on only torch.SymInt arguments. "
                     "Dynamo does not support this."
                 ),
                 hints=[
@@ -1061,10 +1065,10 @@ For now, dynamo will explicitly graph break when it encounters user code with th
         # TODO(voz): Replace w/ dynamic shape rewrite table.
         # Ideally, we would be able to do this at ctor time, but alas we need a combination
         # of value + args to determine this.
-        fn_ = self.value
+        fn_ = py_value
         if any_symints_or_symfloats:
-            torch_sym_op = f"_sym_{self.value.__name__}"
-            if getattr(self.value, "__module__", None) == "math" and hasattr(
+            torch_sym_op = f"_sym_{py_value.__name__}"
+            if getattr(py_value, "__module__", None) == "math" and hasattr(
                 torch, torch_sym_op
             ):
                 fn_ = getattr(torch, torch_sym_op)
@@ -1082,16 +1086,16 @@ For now, dynamo will explicitly graph break when it encounters user code with th
         # changed. If it has, graph break.
         out_arg_names: list[str] = ["out"] if "out" in kwargs else []
         selected_overload: torch._ops.OpOverload | None = None
-        if isinstance(self.value, torch._ops.OpOverload):
-            selected_overload = self.value
-        elif isinstance(self.value, torch._ops.OpOverloadPacket) and kwargs:
-            possible_out_args = self._get_mutating_kwarg_names(self.value)
+        if isinstance(py_value, torch._ops.OpOverload):
+            selected_overload = py_value
+        elif isinstance(py_value, torch._ops.OpOverloadPacket) and kwargs:
+            possible_out_args = self._get_mutating_kwarg_names(py_value)
             if any(name in kwargs for name in possible_out_args):
                 from .._pt2_compliant_ops import resolve_op_overload
 
                 proxy_args, proxy_kwargs = proxy_args_kwargs(args, kwargs)
                 selected_overload = resolve_op_overload(
-                    tx.output, self.value, proxy_args, proxy_kwargs
+                    tx.output, py_value, proxy_args, proxy_kwargs
                 )
 
         if selected_overload is not None:
@@ -1159,7 +1163,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
         ):
             unimplemented(
                 gb_type="Attempted to use tensor creation function with requires_grad=True",
-                context=f"fn={self.value}, args={args}, kwargs={kwargs}",
+                context=f"fn={py_value}, args={args}, kwargs={kwargs}",
                 explanation="Dynamo does not support this.",
                 hints=[
                     "Create the tensor outside the compiled region.",
@@ -1203,9 +1207,9 @@ For now, dynamo will explicitly graph break when it encounters user code with th
                         # properly across dynamo/aot/inductor, just fall back.
                         unimplemented(
                             gb_type="Shape mismatch with out= list of tensor variants",
-                            context=f"fn={self.value}, args={args}, kwargs={kwargs}",
+                            context=f"fn={py_value}, args={args}, kwargs={kwargs}",
                             explanation=(
-                                f"Shape mismatch when calling {self.value} with `out=`. "
+                                f"Shape mismatch when calling {py_value} with `out=`. "
                                 f"Provided `out=` shape: {saved_out_shape}. Actual shape: {fake_out.shape}."
                             ),
                             hints=[
@@ -1219,7 +1223,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
                         # when calling an out= op with a non-contiguous out argument
                         unimplemented(
                             gb_type="Attempted to call op with non-contiguous `out=` list of tensors",
-                            context=f"self.value={self.value}, args={args}, kwargs={kwargs}",
+                            context=f"self.value={py_value}, args={args}, kwargs={kwargs}",
                             explanation="Dynamo does not support this.",
                             hints=[
                                 *graph_break_hints.SUPPORTABLE,
@@ -1238,9 +1242,9 @@ For now, dynamo will explicitly graph break when it encounters user code with th
                     # properly across dynamo/aot/inductor, just fall back.
                     unimplemented(
                         gb_type="Shape mismatch with out= tensor variant",
-                        context=f"fn={self.value}, args={args}, kwargs={kwargs}",
+                        context=f"fn={py_value}, args={args}, kwargs={kwargs}",
                         explanation=(
-                            f"Shape mismatch when calling {self.value} with `out=`. "
+                            f"Shape mismatch when calling {py_value} with `out=`. "
                             f"Provided `out=` shape: {saved_out_shapes}. Actual shape: {fake_out.shape}."
                         ),
                         hints=[
@@ -1254,7 +1258,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
                     # when calling an out= op with a non-contiguous out argument
                     unimplemented(
                         gb_type="Attempted to call op with non-contiguous `out=` tensor",
-                        context=f"self.value={self.value}, args={args}, kwargs={kwargs}",
+                        context=f"self.value={py_value}, args={args}, kwargs={kwargs}",
                         explanation="Dynamo does not support this.",
                         hints=[
                             *graph_break_hints.SUPPORTABLE,
@@ -1375,7 +1379,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
                     from_exc=e,
                 )
 
-        fn = self.value
+        fn = self.get_python_backed_value().unsafe_raw()
 
         def patched_fn(
             *args: VariableTracker, **kwargs: VariableTracker
@@ -1568,7 +1572,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
 
         from .builder import wrap_fx_proxy
 
-        decorated_fn = self.value
+        decorated_fn = self.get_python_backed_value().unsafe_raw()
         real_impl = decorated_fn._torchdynamo_leaf_real_fn
         fake_impl = decorated_fn._torchdynamo_leaf_fake_fn
         mutates_args = decorated_fn._torchdynamo_leaf_mutates_args
@@ -1660,10 +1664,11 @@ For now, dynamo will explicitly graph break when it encounters user code with th
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         """inline behavior of torch.nn.modules.utils._ntuple"""
-        if self.value is torch.nn.modules.utils._ntuple:
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if py_value is torch.nn.modules.utils._ntuple:
             count = args[0].as_python_constant()
         else:
-            count = self.value.__closure__[0].cell_contents
+            count = py_value.__closure__[0].cell_contents
         if not isinstance(count, int):
             raise AssertionError(
                 f"Expected count to be an int in _ntuple, got {type(count)}"
@@ -1690,7 +1695,7 @@ For now, dynamo will explicitly graph break when it encounters user code with th
                     ],
                 )
 
-        if self.value is torch.nn.modules.utils._ntuple:
+        if py_value is torch.nn.modules.utils._ntuple:
             return variables.LambdaVariable(handle_ntuple)
         else:
             return handle_ntuple(args[0])
@@ -1941,7 +1946,9 @@ class DispatchKeySetVariable(BaseTorchVariable):
             return None
         return VariableTracker.build(
             tx,
-            self.value.has(
+            self.get_python_backed_value()
+            .unsafe_raw()
+            .has(
                 *[x.as_python_constant() for x in args],
                 **{k: v.as_python_constant() for k, v in kwargs.items()},
             ),
@@ -1953,7 +1960,9 @@ class DispatchKeySetVariable(BaseTorchVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return VariableTracker.build(tx, self.value.highestPriorityTypeId())
+        return VariableTracker.build(
+            tx, self.get_python_backed_value().unsafe_raw().highestPriorityTypeId()
+        )
 
     tp_methods = {
         "has": Method(has),
@@ -1977,7 +1986,9 @@ class FuncTorchInterpreterVariable(BaseTorchVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return VariableTracker.build(tx, self.value.key())
+        return VariableTracker.build(
+            tx, self.get_python_backed_value().unsafe_raw().key()
+        )
 
     def process(
         self,
@@ -1986,7 +1997,9 @@ class FuncTorchInterpreterVariable(BaseTorchVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         return tx.inline_user_function_return(
-            VariableTracker.build(tx, self.value.process.__func__),
+            VariableTracker.build(
+                tx, self.get_python_backed_value().unsafe_raw().process.__func__
+            ),
             [self] + args,
             kwargs,
         )
@@ -1997,7 +2010,9 @@ class FuncTorchInterpreterVariable(BaseTorchVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return VariableTracker.build(tx, self.value.level())
+        return VariableTracker.build(
+            tx, self.get_python_backed_value().unsafe_raw().level()
+        )
 
     def batch_size(
         self,
@@ -2005,7 +2020,9 @@ class FuncTorchInterpreterVariable(BaseTorchVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return VariableTracker.build(tx, self.value.batch_size())
+        return VariableTracker.build(
+            tx, self.get_python_backed_value().unsafe_raw().batch_size()
+        )
 
     def randomness(
         self,
@@ -2013,7 +2030,9 @@ class FuncTorchInterpreterVariable(BaseTorchVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return VariableTracker.build(tx, self.value.randomness())
+        return VariableTracker.build(
+            tx, self.get_python_backed_value().unsafe_raw().randomness()
+        )
 
     def lower(
         self,

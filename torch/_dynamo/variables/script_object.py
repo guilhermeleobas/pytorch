@@ -98,8 +98,11 @@ class CustomClassVariable(UserDefinedVariable):
         super().__init__(**kwargs)
         self.value = value
 
-    def as_python_constant(self) -> Any:
+    def get_real_python_backed_value(self) -> object:
         return self.value
+
+    def as_python_constant(self) -> Any:
+        return self.get_python_backed_value().unsafe_raw()
 
     def is_python_constant(self) -> bool:
         # prevents constant folding of attribute accesses on
@@ -110,7 +113,7 @@ class CustomClassVariable(UserDefinedVariable):
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # CustomClassVariable wraps the CLASS, not an instance.
         # Classes are always hashable in CPython (type.__hash__ = object.__hash__).
-        return hash(self.value), False
+        return hash(self.get_python_backed_value().unsafe_raw()), False
 
     def nb_or_impl(
         self,
@@ -122,14 +125,15 @@ class CustomClassVariable(UserDefinedVariable):
             other_val = other.as_python_constant()
         except NotImplementedError:
             return VariableTracker.build(tx, NotImplemented)
+        py_value = self.get_python_backed_value().unsafe_raw()
         # pyrefly: ignore[bad-argument-count]
-        result = type(self.value).__or__(self.value, other_val)
+        result = type(py_value).__or__(py_value, other_val)
         if result is NotImplemented:
             return VariableTracker.build(tx, NotImplemented)
         return VariableTracker.build(tx, result)
 
     def as_proxy(self) -> Any:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
     def __repr__(self) -> str:
         return f"{self.__class__.__name__}({self.value})"
@@ -138,31 +142,32 @@ class CustomClassVariable(UserDefinedVariable):
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
         obj = None
+        py_value = self.get_python_backed_value().unsafe_raw()
         try:
-            obj = inspect.getattr_static(self.value, name)
+            obj = inspect.getattr_static(py_value, name)
         except AttributeError:
             unimplemented(
                 gb_type="Attribute not found on opaque class",
-                context=f"class={self.value}, attr={name}",
-                explanation=f"The attribute '{name}' does not exist on opaque class {self.value}.",
+                context=f"class={py_value}, attr={name}",
+                explanation=f"The attribute '{name}' does not exist on opaque class {py_value}.",
                 hints=[
-                    f"Ensure '{name}' is a valid attribute of {type(self.value)}.",
+                    f"Ensure '{name}' is a valid attribute of {type(py_value)}.",
                 ],
             )
 
         if isinstance(obj, staticmethod):
-            obj = obj.__get__(self.value)
+            obj = obj.__get__(py_value)
         elif isinstance(obj, property):
-            obj = obj.__get__(None, self.value)  # pyrefly: ignore[no-matching-overload]
+            obj = obj.__get__(None, py_value)  # pyrefly: ignore[no-matching-overload]
         elif hasattr(obj, "__get__"):
             if not isinstance(type(obj).__dict__.get("__get__"), types.FunctionType):
                 # C-level descriptors are safe to resolve dynamically.
-                obj = getattr(self.value, name)
+                obj = getattr(py_value, name)
             else:
                 type_name = type(obj).__name__
                 unimplemented(
                     gb_type="Unsupported descriptor on opaque class",
-                    context=f"class={self.value}, attr={name}, descriptor={type_name}",
+                    context=f"class={py_value}, attr={name}, descriptor={type_name}",
                     explanation=f"The attribute '{name}' is a descriptor of type '{type_name}' which is not supported.",
                     hints=[
                         "Only staticmethod, property, and pybind11_static_property are supported.",
@@ -184,16 +189,17 @@ class CustomClassVariable(UserDefinedVariable):
     ) -> VariableTracker:
         # disallow creating reference-type opaque objects in the middle of the
         # program
-        if is_opaque_symbolic_type(self.value):
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if is_opaque_symbolic_type(py_value):
             # Skip __init__ to prevent dynamo from tracing it during resume.
             # C extension types (e.g. torch._C.Generator) have wrapper_descriptor
             # __init__ without __code__, so guard the skip_code call.
-            if hasattr(self.value.__init__, "__code__"):
-                skip_code(self.value.__init__.__code__)
+            if hasattr(py_value.__init__, "__code__"):
+                skip_code(py_value.__init__.__code__)
 
             unimplemented(
                 gb_type="An opaque object was created in the middle of the program.",
-                context=f"Opaque object type: {self.value}.",
+                context=f"Opaque object type: {py_value}.",
                 explanation=(
                     "Opaque objects cannot be created inside the torch.compile region. "
                     "They must be created before entering the compiled function."
@@ -208,14 +214,14 @@ class CustomClassVariable(UserDefinedVariable):
         var_kwargs = ConstDictVariable(
             {VariableTracker.build(tx, k): v for k, v in kwargs.items()}
         )
-        if should_hoist(self.value):
+        if should_hoist(py_value):
             with tx.output.tracing_context.guards_context.skip_guard_install():
                 constant_args = var_args.as_python_constant()
                 constant_kwargs = var_kwargs.as_python_constant()
         else:
             constant_args = var_args.as_python_constant()
             constant_kwargs = var_kwargs.as_python_constant()
-        opaque_obj = self.value(  # pyrefly: ignore[not-callable]
+        opaque_obj = py_value(  # pyrefly: ignore[not-callable]
             *constant_args, **constant_kwargs
         )
 
@@ -421,14 +427,15 @@ class CustomClassObjectVariable(UserDefinedObjectVariable):
                     ],
                 )
 
-        method = getattr(self.value, name, None)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        method = getattr(py_value, name, None)
         if method is None:
             unimplemented(
                 gb_type="FakeScriptObject missing method implementation",
-                context=f"value={self.value}, method={name}",
-                explanation=f"TorchScript object {self.value} doesn't define the method {name}.",
+                context=f"value={py_value}, method={name}",
+                explanation=f"TorchScript object {py_value} doesn't define the method {name}.",
                 hints=[
-                    f"Ensure the method {name} is implemented in {self.value}.",
+                    f"Ensure the method {name} is implemented in {py_value}.",
                     *graph_break_hints.USER_ERROR,
                 ],
             )
@@ -436,7 +443,7 @@ class CustomClassObjectVariable(UserDefinedObjectVariable):
         if not callable(method):
             unimplemented(
                 gb_type="Attempted to access non-callable attribute of TorchScript object",
-                context=f"value={self.value}, method={name}",
+                context=f"value={py_value}, method={name}",
                 explanation="Attribute accesses of TorchScript objects to non-callable attributes are not supported.",
                 hints=[
                     "Use method calls instead of attribute access.",
@@ -472,7 +479,7 @@ class CustomClassObjectVariable(UserDefinedObjectVariable):
         # A TorchScript object's attribute writes are not modeled; call_method
         # rejects them with its usual graph break. Opaque objects keep the
         # generic protocol, which checks their registered members.
-        obj = self.value
+        obj = self.get_python_backed_value().unsafe_raw()
         if isinstance(obj, FakeScriptObject):
             obj = obj.real_obj
         if not isinstance(obj, torch.ScriptObject):
@@ -572,7 +579,7 @@ class CustomClassObjectVariable(UserDefinedObjectVariable):
 
         unimplemented(
             gb_type="Weird method call on TorchScript object",
-            context=f"value={self.value}, method={name}",
+            context=f"value={self.get_python_backed_value().unsafe_raw()}, method={name}",
             explanation=(
                 f"This particular method call ({name}) is not supported (e.g. calling `__setattr__`). "
                 "Most method calls to TorchScript objects should be supported."
@@ -583,12 +590,13 @@ class CustomClassObjectVariable(UserDefinedObjectVariable):
         )
 
     def as_python_constant(self) -> Any:
-        if isinstance(self.value, FakeScriptObject):
-            return self.value.real_obj
-        elif is_opaque_constant_type(type(self.value)):
-            return self.value
-        elif isinstance(self.value, torch.ScriptObject):
-            return self.value
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if isinstance(py_value, FakeScriptObject):
+            return py_value.real_obj
+        elif is_opaque_constant_type(type(py_value)):
+            return py_value
+        elif isinstance(py_value, torch.ScriptObject):
+            return py_value
         return super().as_python_constant()
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:

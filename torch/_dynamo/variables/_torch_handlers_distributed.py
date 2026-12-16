@@ -46,6 +46,7 @@ if DistributedVariable.is_available():
     ) -> VariableTracker:
         # We desugar it at trace-time into ranks by directly calling util
         # bake the result into the trace
+        py_value = self.get_python_backed_value().unsafe_raw()
         if len(args) == 0 and len(kwargs) == 0:
             # get_rank() or get_world_size() with no args (uses default group)
             pass
@@ -80,7 +81,7 @@ if DistributedVariable.is_available():
         else:
             raise AssertionError(
                 f"Invalid group value ({args}, {kwargs}) for constant pg "
-                f"function {self.value}"
+                f"function {py_value}"
             )
 
         def get_arg_value(arg: VariableTracker) -> Any:
@@ -92,7 +93,7 @@ if DistributedVariable.is_available():
 
         args_as_value = [get_arg_value(arg) for arg in args]
         kwargs_as_value = {k: get_arg_value(v) for k, v in kwargs.items()}
-        invocation_result = self.value(*args_as_value, **kwargs_as_value)
+        invocation_result = py_value(*args_as_value, **kwargs_as_value)
 
         # Note - while we *could* cook up sources around invocations, like a FunctionSource
         # the space of invoking functions in the middle of the guard chain is very iffy. As such,

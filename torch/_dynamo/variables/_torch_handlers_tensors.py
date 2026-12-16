@@ -57,8 +57,9 @@ REWRITE_OPS_TO_TENSOR_SIZE_METHOD = dict.fromkeys(
 def handle_is_tensor(
     self, tx: "InstructionTranslatorBase", arg: VariableTracker
 ) -> VariableTracker:
+    py_value = self.get_python_backed_value().unsafe_raw()
     if arg.is_tensor() or (
-        self.value is torch.overrides.is_tensor_like
+        py_value is torch.overrides.is_tensor_like
         and isinstance(arg, UserDefinedObjectVariable)
         and hasattr(arg.value, "__torch_function__")
     ):
@@ -76,12 +77,13 @@ def handle_is_floating_point(
 ) -> VariableTracker | None:
     input_arg = input
     if input_arg.is_tensor() and input_arg.dtype is not None:
-        if self.value is torch.is_floating_point:
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if py_value is torch.is_floating_point:
             return VariableTracker.build(tx, input_arg.dtype.is_floating_point)
-        elif self.value is torch.is_complex:
+        elif py_value is torch.is_complex:
             return VariableTracker.build(tx, input_arg.dtype.is_complex)
         else:
-            raise AssertionError(f"calling {self.value}")
+            raise AssertionError(f"calling {py_value}")
     return None
 
 

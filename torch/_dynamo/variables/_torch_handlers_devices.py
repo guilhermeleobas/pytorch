@@ -129,6 +129,7 @@ def handle_current_stream(
 ) -> StreamVariable:
     from .streams import _get_stream_variable_cls
 
+    py_value = self.get_python_backed_value().unsafe_raw()
     if len(args) + len(kwargs) > 1 or (kwargs and "device" not in kwargs):
         unimplemented(
             gb_type="unsupported arguments to torch.accelerator.current_stream",
@@ -161,7 +162,7 @@ def handle_current_stream(
         # trade-off.
         if isinstance(arg, (str, torch.device)):
             requested_type = torch.device(arg).type
-        elif self.value is torch.accelerator.current_stream:
+        elif py_value is torch.accelerator.current_stream:
             # torch.accelerator dispatches dynamically; the reverse
             # lookup cannot resolve it.
             acc = torch.accelerator.current_accelerator()
@@ -169,7 +170,7 @@ def handle_current_stream(
         else:
             # no-arg call or int device index: the device type of the
             # module whose current_stream was called
-            requested_type = get_device_type_for_current_stream(self.value)
+            requested_type = get_device_type_for_current_stream(py_value)
         tracked_type = tx.symbolic_stream_state.tracked_device_type()
         if requested_type and tracked_type and requested_type != tracked_type:
             unimplemented(
@@ -186,7 +187,7 @@ def handle_current_stream(
             )
 
         stream_var = tx.symbolic_stream_state.cur_stream(device, tx=tx)
-        stream_variable_cls = _get_stream_variable_cls(self.value)
+        stream_variable_cls = _get_stream_variable_cls(py_value)
         if stream_variable_cls is not None and not isinstance(
             stream_var, stream_variable_cls
         ):
@@ -242,7 +243,8 @@ def handle_synchronize(
     device = None if device_arg is None else torch.device(device_arg)
 
     if device is None:
-        device_type = _synchronize_fn_to_device_type.get(self.value)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        device_type = _synchronize_fn_to_device_type.get(py_value)
         if device_type is None:
             # torch.accelerator.synchronize with no args
             accelerator = torch.accelerator.current_accelerator()

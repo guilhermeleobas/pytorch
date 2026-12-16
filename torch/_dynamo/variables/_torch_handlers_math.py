@@ -35,7 +35,7 @@ def handle_ceil_floor(
 ) -> VariableTracker | None:
     from .object_protocol import pyfloat_as_double
 
-    name = self.value.__name__
+    name = self.get_python_backed_value().unsafe_raw().__name__
     no_keywords(tx, f"math.{name}", kwargs)
     if len(args) != 1:
         raise_type_error(
@@ -89,7 +89,7 @@ def handle_math_2(
 
     # CPython uses the qualified name when rejecting keyword arguments,
     # while FUNC2 passes the bare name to _PyArg_CheckPositional.
-    name = self.value.__name__
+    name = self.get_python_backed_value().unsafe_raw().__name__
     no_keywords(tx, f"math.{name}", kwargs)
     check_positional(tx, name, len(args), 2, 2)
     if not any(isinstance(arg, variables.UserDefinedObjectVariable) for arg in args):

@@ -56,9 +56,10 @@ def check_impl(
     error_type: type[Exception] = RuntimeError,
 ) -> VariableTracker:
     if predicate_vt is None:
+        py_value = self.get_python_backed_value().unsafe_raw()
         raise_type_error(
             tx,
-            f"{self.value.__name__}() missing 1 required positional argument: 'cond'",
+            f"{py_value.__name__}() missing 1 required positional argument: 'cond'",
         )
 
     if predicate_vt.is_tensor():
@@ -186,7 +187,8 @@ def handle_check_with(
     *args: VariableTracker,
     **kwargs: VariableTracker,
 ) -> VariableTracker:
-    if self.value is torch._check_with:
+    py_value = self.get_python_backed_value().unsafe_raw()
+    if py_value is torch._check_with:
         error_type_vt = args[0] if args else kwargs.get("error_type")
         rest_args = args[1:] if args else ()
     else:
@@ -203,7 +205,7 @@ def handle_check_with(
     error_type = (
         error_type_vt.as_python_constant()
         if error_type_vt is not None
-        else _CHECK_ERROR_TYPES.get(self.value, RuntimeError)
+        else _CHECK_ERROR_TYPES.get(py_value, RuntimeError)
     )
 
     predicate_vt = rest_args[0] if rest_args else kwargs.get("cond")
@@ -222,7 +224,8 @@ def handle_check_tensor_all(
     *args: VariableTracker,
     **kwargs: VariableTracker,
 ) -> VariableTracker:
-    if self.value is torch._check_tensor_all_with:
+    py_value = self.get_python_backed_value().unsafe_raw()
+    if py_value is torch._check_tensor_all_with:
         error_type_vt = args[0] if args else kwargs.get("error_type")
         rest_args = args[1:] if args else ()
         error_type = (

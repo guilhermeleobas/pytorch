@@ -45,7 +45,8 @@ def handle_dispatch_key_set_functions(
         raise AssertionError(
             f"Dispatch key set functions expect no kwargs, got {len(kwargs)}"
         )
-    if self.value is torch._C._dispatch_keys:
+    py_value = self.get_python_backed_value().unsafe_raw()
+    if py_value is torch._C._dispatch_keys:
         if len(args) != 1:
             raise AssertionError(f"_dispatch_keys expects 1 arg, got {len(args)}")
         if not args[0].is_tensor():
@@ -54,7 +55,7 @@ def handle_dispatch_key_set_functions(
             )
         # pyrefly: ignore[missing-attribute]
         example_value = args[0].proxy.node.meta["example_value"]
-        dks = self.value(example_value)
+        dks = py_value(example_value)
         # Remove the keys that come from the example value being fake:
         # Python and PythonTLSSnapshot from a Python FakeTensor, Fake
         # from a C++ fake. The real tensor would not have them.
@@ -74,7 +75,7 @@ def handle_dispatch_key_set_functions(
             raise AssertionError(
                 f"Dispatch key set function expects no args, got {len(args)}"
             )
-        return DispatchKeySetVariable.create(self.value())
+        return DispatchKeySetVariable.create(py_value())
 
 
 @register(torch.overrides.get_default_nowrap_functions.__wrapped__)

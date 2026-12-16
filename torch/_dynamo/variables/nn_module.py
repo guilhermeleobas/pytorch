@@ -1436,7 +1436,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
     ) -> VariableTracker:
         from .builder import VariableBuilder
 
-        mod = self.value
+        mod = self.get_python_backed_value().unsafe_raw()
         # see comment on lazy module handling in NNModuleVariable.call_function for context
         if is_lazy_module(mod):  # type: ignore[arg-type]
             if mod.cls_to_become is not None:  # type: ignore[attr-defined]
@@ -1547,8 +1547,9 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
             return fn_vt.call_function(tx, [self] + list(args), kwargs)
 
         if not self.has_key_in_generic_dict(tx, name):
+            py_value = self.get_python_backed_value().unsafe_raw()
             try:
-                method = inspect.getattr_static(type(self.value), name)
+                method = inspect.getattr_static(type(py_value), name)
             except AttributeError:
                 method = None
 
@@ -1568,7 +1569,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 unimplemented(
                     gb_type="UnspecializedNNModuleVariable missing method",
                     context=f"call_method: {self} {name} {args} {kwargs}",
-                    explanation=f"Dynamo does not support tracing method {name} of nn.Module {self.value}",
+                    explanation=f"Dynamo does not support tracing method {name} of nn.Module {py_value}",
                     hints=[
                         "Dynamo does not really define unspecialized nn.Module very well.",
                         *graph_break_hints.DIFFICULT,
@@ -1584,7 +1585,8 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
         value: VariableTracker | None,
     ) -> VariableTracker:
         # "_parameters" in self.value.__dict__ checks that module is initialized
-        if "_parameters" in self.value.__dict__:
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if "_parameters" in py_value.__dict__:
             # Record if mutations happens on parameters/buffers/modules. The
             # mutations on these are not tracked by base class
             # UserDefinedObject vt. This will be used later to graph break
@@ -1601,10 +1603,10 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 value is not None
                 and value.is_tensor()
                 and value.python_type() is torch.nn.Parameter
-            ) or name in self.value.__dict__["_parameters"]:
+            ) or name in py_value.__dict__["_parameters"]:
                 # Handle parameters
                 self.is_state_mutated = True
-            elif name in self.value.__dict__["_buffers"]:
+            elif name in py_value.__dict__["_buffers"]:
                 # Handle buffers
                 self.is_state_mutated = True
             elif (
@@ -1615,14 +1617,14 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                         variables.UnspecializedNNModuleVariable,
                     ),
                 )
-                or name in self.value.__dict__["_modules"]
+                or name in py_value.__dict__["_modules"]
             ):
                 # Handle submodules
                 self.is_state_mutated = True
 
         if (
             value is None
-            and inspect.getattr_static(type(self.value), "__delattr__", None)
+            and inspect.getattr_static(type(py_value), "__delattr__", None)
             is torch.nn.Module.__delattr__
         ):
             # Trace through __delattr__ to track mutations on the module
@@ -1665,6 +1667,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 hints=[],
             )
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         # Allow skipping of empty hook dict guards on inbuilt nn modules
         if name in (
             "_backward_hooks",
@@ -1677,7 +1680,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
             # For empty hooks, make an EMPTY_NN_MODULE_HOOKS_DICT. This allows us to control the installation of empty
             # hooks guard via skip_nnmodule_hook_guards
             if not tx.output.side_effects.has_pending_mutation_of_attr(self, name):
-                hooks_dict = getattr(self.value, name)
+                hooks_dict = getattr(py_value, name)
                 if isinstance(hooks_dict, dict) and len(hooks_dict) == 0:
                     hooks_source = (
                         AttrSource(self.source, name) if self.source else None
@@ -1711,7 +1714,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
             )
             and not tx.output.side_effects.has_pending_mutation_of_attr(self, name)
         ):
-            hooks_dict = getattr(self.value, name)
+            hooks_dict = getattr(py_value, name)
             hooks_dict_source = AttrSource(self.source, name)
             install_guard(hooks_dict_source.make_guard(GuardBuilder.SEQUENCE_LENGTH))
             tx.output.guard_on_key_order.add(hooks_dict_source)
@@ -1743,11 +1746,12 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
         getattr_fn = self._check_for_getattr()
+        py_value = self.get_python_backed_value().unsafe_raw()
         if (
             getattr_fn is unpatched_nn_module_getattr
-            and istype(self.value._parameters, dict)
-            and istype(self.value._buffers, dict)
-            and istype(self.value._modules, dict)
+            and istype(py_value._parameters, dict)
+            and istype(py_value._buffers, dict)
+            and istype(py_value._modules, dict)
         ):
             out = self.manually_trace_nn_module_getattr(tx, name)
         else:
@@ -1784,7 +1788,7 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
                 AttributeError,
                 tx,
                 args=[
-                    f"'{type(self.value).__name__}' object has no attribute '{name}'"
+                    f"'{self.get_python_backed_value().type().__name__}' object has no attribute '{name}'"
                 ],
             )
         if out is None:

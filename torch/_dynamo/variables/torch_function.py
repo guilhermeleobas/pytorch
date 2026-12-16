@@ -168,13 +168,13 @@ class TorchFunctionModeVariable(GenericContextWrappingVariable):
         self.source.reconstruct(codegen)
 
     def module_name(self) -> str:
-        return self.value.__module__
+        return self.get_python_backed_value().unsafe_raw().__module__
 
     def fn_name(self) -> str:
-        return type(self.value).__name__
+        return self.get_python_backed_value().type().__name__
 
     def python_type(self) -> type:
-        return type(self.value)
+        return self.get_python_backed_value().type()
 
     def call_torch_function(
         self,
@@ -196,7 +196,9 @@ class TorchFunctionModeVariable(GenericContextWrappingVariable):
     def enter(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         from .builder import SourcelessBuilder
 
-        if isinstance(self.value, NoEnterTorchFunctionMode):
+        if isinstance(
+            self.get_python_backed_value().unsafe_raw(), NoEnterTorchFunctionMode
+        ):
             return ConstantVariable.create(None)
 
         SourcelessBuilder.create_internal_torch_function(

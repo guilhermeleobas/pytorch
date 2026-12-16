@@ -73,7 +73,9 @@ def handle_symbolic_shape_query(
 ) -> VariableTracker | None:
     if isinstance(expr, SymNodeVariable):
         # TODO: this probably should be folded somewhere else but I'm not sure where
-        return VariableTracker.build(tx, self.value(expr.sym_num))
+        return VariableTracker.build(
+            tx, self.get_python_backed_value().unsafe_raw()(expr.sym_num)
+        )
     elif expr.is_python_constant():
         return expr
     else:
