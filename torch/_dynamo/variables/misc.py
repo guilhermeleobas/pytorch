@@ -707,11 +707,8 @@ class CellVariable(VariableTracker):  # noqa: RVT001
         emptied by `del` (the pending cell_contents mutation).
         """
         side_effects = tx.output.side_effects
-        if side_effects.has_pending_mutation_of_attr(self, "cell_contents"):
-            contents = side_effects.load_attr(
-                self, "cell_contents", deleted_ok=True, check=False
-            )
-        else:
+        contents = side_effects.pending_attr(self, "cell_contents")
+        if contents is None:
             contents = self.pre_existing_contents
         if contents is None or isinstance(contents, DeletedVariable):
             return None

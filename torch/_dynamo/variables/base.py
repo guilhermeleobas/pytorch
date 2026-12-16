@@ -2470,12 +2470,12 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         self, tx: InstructionTranslatorBase, name: str
     ) -> ConstantVariable | None:
         """If *name* has a pending mutation, return the hasattr result; else None."""
-        if tx.output.side_effects.has_pending_mutation_of_attr(self, name):
-            value = tx.output.side_effects.load_attr(self, name, deleted_ok=True)
-            return variables.ConstantVariable.create(
-                not isinstance(value, variables.DeletedVariable)
-            )
-        return None
+        value = tx.output.side_effects.pending_attr(self, name)
+        if value is None:
+            return None
+        return variables.ConstantVariable.create(
+            not isinstance(value, variables.DeletedVariable)
+        )
 
     def call_obj_hasattr(
         self, tx: InstructionTranslatorBase, name: str

@@ -83,10 +83,10 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         n = pylong_as_ssize_t(tx, _pynumber_index(tx, n_vt))
         length = len(self.items)
         if length > 1:
-            tx.output.side_effects.mutation(self)
+            items = self._items_for_write(tx)
             k = n % length
             if k != 0:
-                self.items[:] = self.items[-k:] + self.items[:-k]
+                items[:] = items[-k:] + items[:-k]
             self.state += 1
         return ConstantVariable.create(None)
 
@@ -222,14 +222,14 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         length = len(self.items)
         if not (0 <= idx < length):
             raise_observed_exception(IndexError, tx, args=["deque index out of range"])
-        tx.output.side_effects.mutation(self)
+        items = self._items_for_write(tx)
         if value is None:
             # deque_ass_item_lock_held bumps deque->state only on the delete
             # path (deque_del_item); the set path (Py_SETREF) does not bump.
             self.state += 1
-            self.items.__delitem__(idx)
+            del items[idx]
         else:
-            self.items[idx] = value
+            items[idx] = value
         return ConstantVariable.create(None)
 
     def sq_concat_impl(
@@ -297,6 +297,15 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
             mutation_type=ValueMutationNew(),
         )
 
+    def _items_for_write(
+        self, tx: "InstructionTranslatorBase"
+    ) -> list[VariableTracker]:
+        """Check that this deque may be written and record the write, then return
+        the items to write to. Every write goes through here, so the check
+        always comes before the write."""
+        tx.output.side_effects.mutation(self)
+        return self.items
+
     def sq_inplace_repeat_impl(
         self,
         tx: "InstructionTranslatorBase",
@@ -309,8 +318,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
                 "every construction site should set mutation_type."
             )
         new_items = self._repeat_items(tx, count)
-        tx.output.side_effects.mutation(self)
-        self.items[:] = new_items
+        self._items_for_write(tx)[:] = new_items
         return self
 
     def debug_repr(self) -> str:
@@ -411,8 +419,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         if not self.is_mutable():
             return None
         (arg,) = args
-        tx.output.side_effects.mutation(self)
-        self.items.append(arg)
+        self._items_for_write(tx).append(arg)
         self._clamp_maxlen("right")
         self.state += 1
         return ConstantVariable.create(None)
@@ -443,8 +450,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker | None:
         if not (self.is_mutable() and len(args) > 0):
             return None
-        tx.output.side_effects.mutation(self)
-        self.items[:] = [args[0], *self.items]
+        self._items_for_write(tx).insert(0, args[0])
         self._clamp_maxlen("left")
         self.state += 1
         return ConstantVariable.create(None)
@@ -476,8 +482,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
             return None
         if not self.items:
             raise_observed_exception(IndexError, tx, args=["pop from an empty deque"])
-        tx.output.side_effects.mutation(self)
-        result, *self.items[:] = self.items
+        result = self._items_for_write(tx).pop(0)
         self.state += 1
         return result
 
@@ -498,8 +503,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
             raise_observed_exception(
                 IndexError, tx, args=["deque already at its maximum size"]
             )
-        tx.output.side_effects.mutation(self)
-        self.items.insert(idx, args[1])
+        self._items_for_write(tx).insert(idx, args[1])
         self.state += 1
         return ConstantVariable.create(None)
 
@@ -526,8 +530,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
             return None
         if not self.items:
             raise_observed_exception(IndexError, tx, args=["pop from an empty deque"])
-        tx.output.side_effects.mutation(self)
-        result = self.items.pop()
+        result = self._items_for_write(tx).pop()
         self.state += 1
         return result
 
@@ -539,8 +542,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker | None:
         if not self.is_mutable():
             return None
-        tx.output.side_effects.mutation(self)
-        self.items.clear()
+        self._items_for_write(tx).clear()
         self.state += 1
         return ConstantVariable.create(None)
 
@@ -554,8 +556,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         if not self.is_mutable():
             return None
         idx = _seq_index_or_raise(self, tx, args, kwargs, self._remove_not_found_msg)
-        tx.output.side_effects.mutation(self)
-        del self.items[idx.as_python_constant()]
+        del self._items_for_write(tx)[idx.as_python_constant()]
         self.state += 1
         return ConstantVariable.create(None)
 
@@ -567,8 +568,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker | None:
         if not self.is_mutable():
             return None
-        self.items.reverse()
-        tx.output.side_effects.mutation(self)
+        self._items_for_write(tx).reverse()
         return ConstantVariable.create(None)
 
     def deque_index(
@@ -627,10 +627,10 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         if len(args) > 2 or kwargs:
             raise_args_mismatch(tx, "__init__")
         new_maxlen = self.validate_maxlen(tx, new_maxlen)
-        tx.output.side_effects.mutation(self)
+        items = self._items_for_write(tx)
         self.state += 1
         self.maxlen = new_maxlen
-        self.items.clear()
+        items.clear()
         if iterable is not None:
             # deque_init extends via the native path, bypassing a subclass's
             # overridden extend.
