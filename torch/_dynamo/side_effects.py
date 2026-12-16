@@ -23,6 +23,7 @@ while enabling optimizations where safe.
 
 import collections
 import contextlib
+import copy
 import dataclasses
 import enum
 import inspect
@@ -445,29 +446,42 @@ class SideEffects:
             return None
 
     def clone(self) -> "SideEffects":
-        """Create a shallow copy"""
-        ref = self.output_graph_weakref()
-        if ref is None:
-            raise AssertionError("output_graph weakref is dead during clone")
-        result = self.__class__(
-            output_graph=ref,
-            id_to_variable=dict(self.id_to_variable),
-            store_attr_mutations={
-                k: dict(v) for k, v in self.store_attr_mutations.items()
-            },
-            attr_mutation_kinds={
-                k: dict(v) for k, v in self.attr_mutation_kinds.items()
-            },
-            mutation_user_stacks=self.mutation_user_stacks,
-            deleted_globals_by_dict={
-                key: (globals_dict, set(names))
-                for key, (globals_dict, names) in self.deleted_globals_by_dict.items()
-            },
-            keepalive=list(self.keepalive),
-            save_for_backward=self.save_for_backward,
-            tensor_hooks=self.tensor_hooks,
+        """Snapshot of the whole tracing state. Every attribute is carried over;
+        mutable containers are copied so later writes do not leak into the
+        snapshot."""
+        result = copy.copy(self)
+        result.id_to_variable = dict(self.id_to_variable)
+        result.store_attr_mutations = {
+            k: dict(v) for k, v in self.store_attr_mutations.items()
+        }
+        result.attr_mutation_kinds = {
+            k: dict(v) for k, v in self.attr_mutation_kinds.items()
+        }
+        result.mutation_user_stacks = {
+            k: list(v) for k, v in self.mutation_user_stacks.items()
+        }
+        result.deleted_globals_by_dict = {
+            key: (globals_dict, set(names))
+            for key, (globals_dict, names) in self.deleted_globals_by_dict.items()
+        }
+        result.keepalive = list(self.keepalive)
+        result.save_for_backward = list(self.save_for_backward)
+        result.tensor_hooks = dict(self.tensor_hooks)
+        result.ignore_mutation_on_these_variables = set(
+            self.ignore_mutation_on_these_variables
         )
+        result.mutated_sources = OrderedSet(self.mutated_sources)
+        result.deferred_attr_mutations = dict(self.deferred_attr_mutations)
         return result
+
+    def rollback(self, snapshot: "SideEffects") -> None:
+        """Restore the state saved by clone(), in place, so references to this
+        object stay valid. Tensors and SymNodes first seen since the snapshot
+        stay tracked: they are already graph inputs, and tracking them again
+        would lift them a second time."""
+        runahead = snapshot.clone()
+        runahead.track_runahead_tensor_and_symvar_side_effects(self)
+        self.__dict__.update(runahead.__dict__)
 
     def __contains__(self, item: object) -> bool:
         return id(item) in self.id_to_variable
@@ -766,6 +780,18 @@ class SideEffects:
         if isinstance(mutation_kinds, AttrMutationKind):
             return mutation_kind is mutation_kinds
         return mutation_kind in mutation_kinds
+
+    def pending_attr(
+        self,
+        item: VariableTracker,
+        name: str,
+        mutation_kinds: AttrMutationKind | tuple[AttrMutationKind, ...] | None = None,
+    ) -> VariableTracker | None:
+        """The value of a pending write to item.name (a DeletedVariable for a
+        pending delete), or None when there is no pending write of these kinds."""
+        if not self.has_pending_mutation_of_attr(item, name, mutation_kinds):
+            return None
+        return self.store_attr_mutations[item][name]
 
     def is_modified(self, item: VariableTracker) -> bool:
         if item.is_immutable():

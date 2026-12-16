@@ -2382,13 +2382,8 @@ class InstructionTranslatorBase(
         self.push(self._load_const(inst))
 
     def _global_deleted_in_trace(self, item: VariableTracker, name: str) -> bool:
-        side_effects = self.output.side_effects
-        if not side_effects.has_pending_mutation_of_attr(item, name):
-            return False
-        return isinstance(
-            side_effects.load_attr(item, name, deleted_ok=True),
-            variables.DeletedVariable,
-        )
+        pending = self.output.side_effects.pending_attr(item, name)
+        return isinstance(pending, variables.DeletedVariable)
 
     def _load_global(self, inst: Instruction) -> None:
         name = inst.argval

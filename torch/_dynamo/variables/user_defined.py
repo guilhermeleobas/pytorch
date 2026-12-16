@@ -3985,11 +3985,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     def has_key_in_generic_dict(
         self, tx: "InstructionTranslatorBase", key: str
     ) -> bool:
-        if tx.output.side_effects.has_pending_mutation_of_attr(
+        pending = tx.output.side_effects.pending_attr(
             self, key, AttrMutationKind.INSTANCE_DICT
-        ):
-            mutated_attr = tx.output.side_effects.load_attr(self, key, deleted_ok=True)
-            return not isinstance(mutated_attr, variables.DeletedVariable)
+        )
+        if pending is not None:
+            return not isinstance(pending, variables.DeletedVariable)
 
         # TODO(guilhermeleobas): This can trigger a side effect
         return key in self.get_python_backed_value().unsafe_raw().__dict__
@@ -4280,10 +4280,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 tx, self, self.tp_getattro_impl(tx, "__class__")
             )
         if isinstance(type_attr, types.MemberDescriptorType):
-            if tx.output.side_effects.has_pending_mutation_of_attr(
+            result = tx.output.side_effects.pending_attr(
                 self, name, AttrMutationKind.GENERIC_SETATTR
-            ):
-                result = tx.output.side_effects.load_attr(self, name, deleted_ok=True)
+            )
+            if result is not None:
                 if isinstance(result, variables.DeletedVariable):
                     raise_observed_exception(
                         AttributeError,
@@ -4299,10 +4299,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             )
 
         if isinstance(type_attr, types.GetSetDescriptorType):
-            if tx.output.side_effects.has_pending_mutation_of_attr(
+            result = tx.output.side_effects.pending_attr(
                 self, name, AttrMutationKind.GENERIC_SETATTR
-            ):
-                result = tx.output.side_effects.load_attr(self, name, deleted_ok=True)
+            )
+            if result is not None:
                 if isinstance(result, variables.DeletedVariable):
                     raise_observed_exception(
                         AttributeError,
@@ -4560,15 +4560,13 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     ) -> VariableTracker | None:
         source: Source | None = AttrSource(self.source, name) if self.source else None
 
-        if tx.output.side_effects.has_pending_mutation_of_attr(
+        result = tx.output.side_effects.pending_attr(
             self,
             name,
             (AttrMutationKind.INSTANCE_DICT, AttrMutationKind.GENERIC_SETATTR),
-        ):
-            result = tx.output.side_effects.load_attr(self, name, deleted_ok=True)
-            if not isinstance(result, variables.DeletedVariable):
-                return result
-            return None
+        )
+        if result is not None:
+            return None if isinstance(result, variables.DeletedVariable) else result
 
         if tx.output.side_effects.has_pending_mutation_of_attr(
             self, "__dict__", AttrMutationKind.GENERIC_SETATTR

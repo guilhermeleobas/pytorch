@@ -514,6 +514,15 @@ class BaseListVariable(VariableTracker):
             kwargs,
         )
 
+    def _items_for_write(
+        self, tx: "InstructionTranslatorBase"
+    ) -> list[VariableTracker]:
+        """Check that this list may be written and record the write, then return
+        the items to write to. Every write goes through here, so the check
+        always comes before the write."""
+        tx.output.side_effects.mutation(self)
+        return self.items
+
     def list_append(
         self,
         tx: "InstructionTranslatorBase",
@@ -523,8 +532,7 @@ class BaseListVariable(VariableTracker):
         if not self.is_mutable():
             return None
         (arg,) = args
-        tx.output.side_effects.mutation(self)
-        self.items.append(arg)
+        self._items_for_write(tx).append(arg)
         return ConstantVariable.create(None)
 
     def list_extend(
@@ -547,11 +555,10 @@ class BaseListVariable(VariableTracker):
         )
         from .user_defined import UserDefinedObjectVariable
 
-        sz = len(self.items)
         iterable = args[0].realize()
         # CPython extends from a snapshot when the list extends itself.
         if istype(iterable, (ListVariable, TupleVariable)) or iterable is self:
-            self.items.extend(iterable.items)
+            items = list(iterable.items)
         elif not isinstance(args[0], UserDefinedObjectVariable) and isinstance(
             args[0],
             (
@@ -565,14 +572,12 @@ class BaseListVariable(VariableTracker):
             # Like CPython, only exact dicts and sets skip __iter__; user
             # subclasses (UserDefinedDict/SetVariable) take the generic path.
             items = [item.vt for item in args[0].items]
-            self.items.extend(items)
         elif isinstance(args[0], ConstantVariable):
             items = unpack_iterable(tx, args[0])
-            self.items.extend(items)
         elif istype(iterable, _unpack_fast_types()):
             # Builtin iterables that Dynamo unpacks directly, without the
             # iterator and the length hint, as lazily_unpack does.
-            self.items.extend(iterable.unpack_var_sequence(tx))
+            items = iterable.unpack_var_sequence(tx)
         else:
             # list_extend_iter_lock_held: get the iterator, ask the iterable for
             # a length hint, then run the iterator using the native append,
@@ -588,9 +593,10 @@ class BaseListVariable(VariableTracker):
                         handle_observed_exception(tx)
                         break
                     self.list_append(tx, [item], {})
+            return ConstantVariable.create(None)
 
-        if len(self.items) > sz:
-            tx.output.side_effects.mutation(self)
+        if items:
+            self._items_for_write(tx).extend(items)
         return ConstantVariable.create(None)
 
     def list_insert(
@@ -609,9 +615,7 @@ class BaseListVariable(VariableTracker):
             const_idx = idx.evaluate_expr()
         else:
             const_idx = idx.as_python_constant()
-        tx.output.side_effects.mutation(self)
-        # type: ignore[arg-type]
-        self.items.insert(const_idx, value)
+        self._items_for_write(tx).insert(const_idx, value)  # type: ignore[arg-type]
         return ConstantVariable.create(None)
 
     def list_pop(
@@ -639,8 +643,7 @@ class BaseListVariable(VariableTracker):
         if not 0 <= idx < len(self.items):
             raise_observed_exception(IndexError, tx, args=["pop index out of range"])
 
-        tx.output.side_effects.mutation(self)
-        return self.items.pop(idx)
+        return self._items_for_write(tx).pop(idx)
 
     def list_clear(
         self,
@@ -650,8 +653,7 @@ class BaseListVariable(VariableTracker):
     ) -> VariableTracker | None:
         if not self.is_mutable():
             return None
-        tx.output.side_effects.mutation(self)
-        self.items.clear()
+        self._items_for_write(tx).clear()
         return ConstantVariable.create(None)
 
     def list_copy(
@@ -672,8 +674,7 @@ class BaseListVariable(VariableTracker):
     ) -> VariableTracker | None:
         if not self.is_mutable():
             return None
-        self.items.reverse()
-        tx.output.side_effects.mutation(self)
+        self._items_for_write(tx).reverse()
         return ConstantVariable.create(None)
 
     def list_remove(
@@ -687,8 +688,7 @@ class BaseListVariable(VariableTracker):
         # list_remove deletes in place (list_ass_slice) rather than calling the
         # public pop, whose arity differs per type (deque.pop takes no index).
         idx = self._index_or_raise(tx, args, kwargs, self._remove_not_found_msg)
-        tx.output.side_effects.mutation(self)
-        del self.items[idx.as_python_constant()]
+        del self._items_for_write(tx)[idx.as_python_constant()]
         return ConstantVariable.create(None)
 
     def list_sort(
@@ -707,13 +707,13 @@ class BaseListVariable(VariableTracker):
         if len(kwargs) != 0:
             raise_args_mismatch(tx, "sort", "0 kwargs", f"{len(kwargs)} kwargs")
 
-        tx.output.side_effects.mutation(self)
         # CPython's list.sort detaches the list while sorting: reads
         # during the sort observe an empty list, items added during the
         # sort are discarded, and the mutation raises ValueError after
         # the sorted result is installed.
-        saved = list(self.items)
-        self.items.clear()
+        items = self._items_for_write(tx)
+        saved = list(items)
+        items.clear()
 
         from .builder import SourcelessBuilder
 
@@ -766,12 +766,12 @@ class BaseListVariable(VariableTracker):
                 )
             new_items = [saved[i] for i in order]
         except Exception as e:
-            self.items[:] = saved
+            items[:] = saved
             if isinstance(e, (ObservedException, Unsupported)):
                 raise
             raise_observed_exception(type(e), tx, args=list(e.args))
-        modified_during_sort = bool(self.items)
-        self.items[:] = new_items
+        modified_during_sort = bool(items)
+        items[:] = new_items
         if modified_during_sort:
             raise_observed_exception(ValueError, tx, args=["list modified during sort"])
         return ConstantVariable.create(None)
@@ -1276,8 +1276,7 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
             new_items = self.items * n
         except (MemoryError, OverflowError) as e:
             raise_observed_exception(type(e), tx, args=list(e.args))
-        tx.output.side_effects.mutation(self)
-        self.items[:] = new_items
+        self._items_for_write(tx)[:] = new_items
         return self
 
     def tp_init_impl(
@@ -1291,8 +1290,7 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
         # https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L2966-L2986
         no_keywords(tx, "list", kwargs)
         check_positional(tx, "list", len(args), 0, 1)
-        tx.output.side_effects.mutation(self)
-        self.items.clear()
+        self._items_for_write(tx).clear()
         if len(args) == 1:
             # list.__init__ uses the internal C-level extend, which bypasses a
             # subclass's overridden extend/append (e.g. fx immutable_list).
@@ -1314,14 +1312,11 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
             raise_observed_exception(
                 IndexError, tx, args=["list assignment index out of range"]
             )
-        try:
-            if value is None:
-                self.items.__delitem__(idx)
-            else:
-                self.items[idx] = value
-        except (IndexError, TypeError) as e:
-            raise_observed_exception(type(e), tx, args=list(e.args))
-        tx.output.side_effects.mutation(self)
+        items = self._items_for_write(tx)
+        if value is None:
+            del items[idx]
+        else:
+            items[idx] = value
         return ConstantVariable.create(None)
 
     def mp_ass_subscript_impl(
@@ -1351,16 +1346,7 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
                     ValueError, tx, args=["slice step cannot be zero"]
                 )
             if value is None:
-                # delete slice
-                try:
-                    self.items.__delitem__(key_as_const)
-                except ValueError as exc:
-                    raise_observed_exception(
-                        ValueError,
-                        tx,
-                        args=list(exc.args),
-                    )
-                tx.output.side_effects.mutation(self)
+                del self._items_for_write(tx)[key_as_const]
             else:
                 # assign slice
                 # CPython list_ass_subscript runs PySequence_Fast on value
@@ -1374,15 +1360,12 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
                     raise_type_error(tx, msg)
 
                 value_unpack = unpack_iterable(tx, value)
+                new_items = list(self.items)
                 try:
-                    self.items[key_as_const] = value_unpack
+                    new_items[key_as_const] = value_unpack
                 except ValueError as exc:
-                    raise_observed_exception(
-                        ValueError,
-                        tx,
-                        args=list(exc.args),
-                    )
-                tx.output.side_effects.mutation(self)
+                    raise_observed_exception(ValueError, tx, args=list(exc.args))
+                self._items_for_write(tx)[:] = new_items
         else:
             raise_type_error(
                 tx,
@@ -1494,10 +1477,10 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         n = n_vt.nb_index_impl(tx).as_python_constant()
         length = len(self.items)
         if length > 1:
-            tx.output.side_effects.mutation(self)
+            items = self._items_for_write(tx)
             k = n % length
             if k != 0:
-                self.items[:] = self.items[-k:] + self.items[:-k]
+                items[:] = items[-k:] + items[:-k]
             self.state += 1
         return ConstantVariable.create(None)
 
@@ -1608,14 +1591,14 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         length = len(self.items)
         if not (0 <= idx < length):
             raise_observed_exception(IndexError, tx, args=["deque index out of range"])
-        tx.output.side_effects.mutation(self)
+        items = self._items_for_write(tx)
         if value is None:
             # deque_ass_item_lock_held bumps deque->state only on the delete
             # path (deque_del_item); the set path (Py_SETREF) does not bump.
             self.state += 1
-            self.items.__delitem__(idx)
+            del items[idx]
         else:
-            self.items[idx] = value
+            items[idx] = value
         return ConstantVariable.create(None)
 
     def sq_concat_impl(
@@ -1695,8 +1678,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
                 "every construction site should set mutation_type."
             )
         new_items = self._repeat_items(tx, count)
-        tx.output.side_effects.mutation(self)
-        self.items[:] = new_items
+        self._items_for_write(tx)[:] = new_items
         return self
 
     def debug_repr(self) -> str:
@@ -1811,8 +1793,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
     ) -> VariableTracker | None:
         if not (self.is_mutable() and len(args) > 0):
             return None
-        tx.output.side_effects.mutation(self)
-        self.items[:] = [args[0], *self.items]
+        self._items_for_write(tx).insert(0, args[0])
         self._clamp_maxlen("left")
         self.state += 1
         return ConstantVariable.create(None)
@@ -1844,8 +1825,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
             return None
         if not self.items:
             raise_observed_exception(IndexError, tx, args=["pop from an empty deque"])
-        tx.output.side_effects.mutation(self)
-        result, *self.items[:] = self.items
+        result = self._items_for_write(tx).pop(0)
         self.state += 1
         return result
 
@@ -1957,10 +1937,10 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         if len(args) > 2 or kwargs:
             raise_args_mismatch(tx, "__init__")
         new_maxlen = self.validate_maxlen(tx, new_maxlen)
-        tx.output.side_effects.mutation(self)
+        items = self._items_for_write(tx)
         self.state += 1
         self.maxlen = new_maxlen
-        self.items.clear()
+        items.clear()
         if iterable is not None:
             # deque_init extends via the native path, bypassing a subclass's
             # overridden extend.
