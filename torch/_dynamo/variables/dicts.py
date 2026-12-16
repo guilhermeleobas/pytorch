@@ -810,8 +810,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         from . import DictBuiltinVariable
 
         temp_dict_vt = DictBuiltinVariable.call_custom_dict(tx, dict, *args, **kwargs)
-        tx.output.side_effects.mutation(self)
-        self.items.update(temp_dict_vt.items)  # type: ignore[attr-defined]
+        self._items_for_write(tx).update(temp_dict_vt.items)  # type: ignore[attr-defined]
         return ConstantVariable.create(None)
 
     # NB - Both key and value are LazyVariableTrackers in the beginning. So,
@@ -1020,11 +1019,24 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 # if default is not given, raise KeyError
                 raise_observed_exception(KeyError, tx, args=[args[0]])
             return args[1]
-        self.should_reconstruct_all = True
         tx.output.side_effects.mutation(self)
+        self.should_reconstruct_all = True
         if is_proxy:
             del self.items[key]
         return value
+
+    def _items_for_write(
+        self, tx: "InstructionTranslatorBase", *, removes: bool = False
+    ) -> dict[HashableTracker, VariableTracker]:
+        """Check that this dict may be written and record the write, then return
+        the items to write to. Every write goes through here, so the check
+        always comes before the write. A write that removes keys sets
+        should_reconstruct_all, because replay cannot express removals as
+        key updates."""
+        tx.output.side_effects.mutation(self)
+        if removes:
+            self.should_reconstruct_all = True
+        return self.items
 
     def dict_popitem(
         self,
@@ -1044,9 +1056,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                     "popitem(): dictionary is empty",
                 ],
             )
-        k, v = self.items.popitem()
-        self.should_reconstruct_all = True
-        tx.output.side_effects.mutation(self)
+        k, v = self._items_for_write(tx, removes=True).popitem()
         return variables.TupleVariable([k.vt, v])
 
     def dict_clear(
@@ -1055,9 +1065,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        self.should_reconstruct_all = True
-        tx.output.side_effects.mutation(self)
-        self.items.clear()
+        self._items_for_write(tx, removes=True).clear()
         return ConstantVariable.create(None)
 
     def dict_update(
@@ -1097,8 +1105,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 )
             )
         check_positional(tx, "update", len(args), 0, 1)
-        if args or kwargs:
-            tx.output.side_effects.mutation(self)
+        if not args and not kwargs:
+            return ConstantVariable.create(None)
+        items = self._items_for_write(tx)
         if args:
             other = args[0]
             if isinstance(other, ConstDictVariable):
@@ -1118,14 +1127,14 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                         "failure."
                     ),
                 )
-                self.items.update(other.items)
+                items.update(other.items)
             elif isinstance(
                 other,
                 (variables.UserDefinedObjectVariable, MappingProxyVariable),
             ) and generic_hasattr_str(tx, other, "keys"):
                 keys = other.call_method(tx, "keys", [], {})
                 for key in unpack_iterable(tx, keys):
-                    self.items[HashableTracker(key)] = generic_getitem(tx, other, key)
+                    items[HashableTracker(key)] = generic_getitem(tx, other, key)
             else:
                 for idx, item in enumerate(unpack_iterable(tx, other)):
                     pair = unpack_iterable(tx, item)
@@ -1138,9 +1147,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                                 f"#{idx} has length {len(pair)}; 2 is required"
                             ],
                         )
-                    self.items[HashableTracker(pair[0])] = pair[1]
+                    items[HashableTracker(pair[0])] = pair[1]
         for k, v in kwargs.items():
-            self.items[HashableTracker(VariableTracker.build(tx, k))] = v
+            items[HashableTracker(VariableTracker.build(tx, k))] = v
         return ConstantVariable.create(None)
 
     def dict_setdefault(
@@ -1198,11 +1207,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 return x
         if value is not None and type(value) is not variables.DeletedVariable:
             return value
-        tx.output.side_effects.mutation(self)
         if isinstance(self, OrderedDictVariable):
             # OrderedDict.setdefault looks up, then hashes again to insert.
             key = HashableTracker(args[0])
-        self.items[key] = x
+        self._items_for_write(tx)[key] = x
         return x
 
     def dict_reversed(
@@ -1339,17 +1347,16 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             hkey = HashableTracker(key)
         else:
             hkey = self._lookup_key(tx, key, site_orig=site_orig)
-        tx.output.side_effects.mutation(self)
+        items = self._items_for_write(tx, removes=value is None)
         if value is None:
-            if isinstance(self.items, SideEffectsProxyDict) and hkey not in self.items:
+            if isinstance(items, SideEffectsProxyDict) and hkey not in items:
                 raise_observed_exception(KeyError, tx, args=[key])
             try:
-                del self.items[hkey]
+                del items[hkey]
             except KeyError:
                 raise_observed_exception(KeyError, tx, args=[key])
-            self.should_reconstruct_all = True
         else:
-            self.items[hkey] = value
+            items[hkey] = value
         return ConstantVariable.create(None)
 
     def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
@@ -1552,9 +1559,7 @@ class OrderedDictVariable(ConstDictVariable):  # noqa: RVT001
         if "last" in kwargs:
             last = _resolve_last_flag(tx, kwargs["last"])
 
-        k, v = self.items.popitem(last=last)
-        self.should_reconstruct_all = True
-        tx.output.side_effects.mutation(self)
+        k, v = self._items_for_write(tx, removes=True).popitem(last=last)
         return variables.TupleVariable([k.vt, v])
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/odictobject.c#L1378-L1403
@@ -2336,11 +2341,10 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
 
     def __getitem__(self, key: kV) -> VariableTracker:
         name = self._maybe_unwrap_key(key)
-        if self.side_effects.has_pending_mutation_of_attr(
+        pending = self.side_effects.pending_attr(
             self.item, name, AttrMutationKind.INSTANCE_DICT
-        ):
-            return self.side_effects.load_attr(self.item, name, deleted_ok=True)
-        return self.item_dict[name]
+        )
+        return self.item_dict[name] if pending is None else pending
 
     def __setitem__(self, key: kV, value: VariableTracker) -> None:
         # Find a way to not hash the key using HashableTracker. CPython's
@@ -2359,11 +2363,11 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
 
     def __contains__(self, key: kV) -> bool:  # type: ignore[bad-override]
         name = self._maybe_unwrap_key(key)
-        if self.side_effects.has_pending_mutation_of_attr(
+        pending = self.side_effects.pending_attr(
             self.item, name, AttrMutationKind.INSTANCE_DICT
-        ):
-            value = self.side_effects.load_attr(self.item, name, deleted_ok=True)
-            return not isinstance(value, variables.DeletedVariable)
+        )
+        if pending is not None:
+            return not isinstance(pending, variables.DeletedVariable)
         return name in self.item_dict
 
     def __len__(self) -> int:
