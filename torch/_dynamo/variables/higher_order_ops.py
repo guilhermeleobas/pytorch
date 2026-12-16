@@ -1602,16 +1602,8 @@ def trace_hop_function(
     with autograd_ctx, side_effects_ctx, deferred_ctx:
         output = f.call_function(tx, args, sub_kwargs)
 
-    if restore_side_effects:
-        new_side_effects = tx.output.side_effects.clone()
-        if prev_side_effects is None:
-            raise AssertionError(
-                "prev_side_effects must not be None when restoring side effects"
-            )
-        prev_side_effects.track_runahead_tensor_and_symvar_side_effects(
-            new_side_effects
-        )
-        tx.output.side_effects = prev_side_effects
+    if prev_side_effects is not None:
+        tx.output.side_effects.rollback(prev_side_effects)
     return output
 
 
@@ -5727,7 +5719,7 @@ class AutogradFunctionApplyVariable(VariableTracker):
         # want the later tracing to see the side-effects. But for backward, we
         # are just trying to capture the graph, and therefore we must restore
         # the side effects.
-        prev_side_effects = tx.output.side_effects
+        prev_side_effects = tx.output.side_effects.clone()
 
         # Speculate subgraph on the backward. We make the bwd tracer a child of
         # the fwd tracer, because backward may rely on tensors/attrs created in
@@ -5871,8 +5863,7 @@ class AutogradFunctionApplyVariable(VariableTracker):
                         )
                     )
 
-        # Restore the side effects
-        tx.output.side_effects = prev_side_effects
+        tx.output.side_effects.rollback(prev_side_effects)
 
         return bwd_args, bwd_out, bwd_graph, bwd_freevars, bwd_graph_output_vts
 

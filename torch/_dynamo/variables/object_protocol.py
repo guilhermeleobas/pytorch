@@ -2905,10 +2905,10 @@ def generic_getattr(
             ):
                 return value.tp_descr_get_impl(tx, obj, obj)
             return value
-        if tx.output.side_effects.has_pending_mutation_of_attr(
+        value = tx.output.side_effects.pending_attr(
             obj, name, AttrMutationKind.INSTANCE_DICT
-        ):
-            value = tx.output.side_effects.load_attr(obj, name, deleted_ok=True)
+        )
+        if value is not None:
             type_attr = obj.lookup_class_mro_attr(name)
             if not isinstance(value, variables.DeletedVariable) and (
                 type_attr is NO_SUCH_SUBOBJ or not is_data_descriptor(type_attr)
@@ -3172,9 +3172,9 @@ def object_generic_setattr_str(
                     f"'{obj.python_type_name()}' object has no attribute '{name}'",
                 )
 
-            if se.has_pending_mutation_of_attr(obj, name):
-                attr = se.load_attr(obj, name, deleted_ok=True)
-                if isinstance(attr, variables.DeletedVariable):
+            pending = se.pending_attr(obj, name)
+            if pending is not None:
+                if isinstance(pending, variables.DeletedVariable):
                     raise_missing_attr()
             elif not obj.get_dict_vt(tx).contains(name):
                 raise_missing_attr()
