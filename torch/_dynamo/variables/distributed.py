@@ -62,8 +62,11 @@ class DistributedVariable(VariableTracker):
             )
         self.value = value
 
+    def get_real_python_backed_value(self) -> object:
+        return self.value
+
     def python_type(self) -> type:
-        return type(self.value)
+        return self.get_python_backed_value().type()
 
     @staticmethod
     def is_available() -> bool:
@@ -71,7 +74,7 @@ class DistributedVariable(VariableTracker):
         return torch.distributed.is_available()
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        return hash(self.value), False
+        return hash(self.get_python_backed_value().unsafe_raw()), False
 
 
 def is_from_local(value: object) -> bool:
@@ -121,7 +124,7 @@ class WorldMetaClassVariable(DistributedVariable):
         return type(value) is _WorldMeta
 
     def python_type(self) -> type:
-        return type(self.value)
+        return self.get_python_backed_value().type()
 
     # dynamo-internal getset (not real CPython descriptors): _WorldMeta
     # exposes the WORLD and NON_GROUP_MEMBER process-group sentinels.
@@ -132,7 +135,9 @@ class WorldMetaClassVariable(DistributedVariable):
             )
         source = AttrSource(base=self.source, member="WORLD")
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
-        return VariableTracker.build(tx, self.value.WORLD, source)
+        return VariableTracker.build(
+            tx, self.get_python_backed_value().unsafe_raw().WORLD, source
+        )
 
     def _non_group_member_getset(
         self, tx: "InstructionTranslatorBase"
@@ -143,7 +148,9 @@ class WorldMetaClassVariable(DistributedVariable):
             )
         source = AttrSource(base=self.source, member="NON_GROUP_MEMBER")
         install_guard(source.make_guard(GuardBuilder.ID_MATCH))
-        return VariableTracker.build(tx, self.value.NON_GROUP_MEMBER, source)
+        return VariableTracker.build(
+            tx, self.get_python_backed_value().unsafe_raw().NON_GROUP_MEMBER, source
+        )
 
     tp_getset = {
         "WORLD": GetSet(_world_getset, readonly_setter),

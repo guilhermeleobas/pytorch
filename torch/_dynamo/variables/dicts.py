@@ -560,7 +560,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     def realize_key_vt(self, key: HashableTracker) -> None:
         # Symbolic equality already realizes stored keys. The identity shortcut
         # can leave a matched key lazy; find it without repeating user comparisons.
-        original_value = key.vt.get_real_python_backed_value()
+        original_value = key.vt.get_python_backed_value().unsafe_raw()
         if original_value is NO_SUCH_SUBOBJ:
             return
         for original_key in self.original_items:
@@ -2180,7 +2180,7 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
             # attribute is recorded in the side effects table.
             return {}
         else:
-            value = vt.get_real_python_backed_value()
+            value = vt.get_python_backed_value().unsafe_raw()
             if value is not NO_SUCH_SUBOBJ:
                 if isinstance(vt, variables.UserDefinedObjectVariable):
                     return vt._getattr_static("__dict__")  # type: ignore[bad-return]

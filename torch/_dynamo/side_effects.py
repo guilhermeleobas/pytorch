@@ -2113,7 +2113,7 @@ def _codegen_attribute_mutation(ctx: SideEffectReplayContext) -> None:
             elif isinstance(var.mutation_type, AttributeMutationExisting) and hasattr(
                 var.value
                 if hasattr(var, "value")
-                else var.get_real_python_backed_value(),
+                else var.get_python_backed_value().unsafe_raw(),
                 name,
             ):
                 cg.tx.output.update_co_names(name)

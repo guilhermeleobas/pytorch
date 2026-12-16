@@ -114,7 +114,8 @@ class OptimizerVariable(UserDefinedObjectVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker | None:
         """This is an optimization to avoid tracing the very slow initialization of the optimizer"""
-        if not hasattr(self.value, "_init_group"):
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if not hasattr(py_value, "_init_group"):
             return None
         try:
             self.graph_break_if_pending_mutation(tx)
@@ -125,13 +126,13 @@ class OptimizerVariable(UserDefinedObjectVariable):
             # steps land on device, then restore so the flag does not leak
             # into eager (see OptimizerCapturableVariable for the trace path).
             saved_capturables: list[tuple[dict[str, Any], bool]] = []
-            for group in self.value.param_groups:
+            for group in py_value.param_groups:
                 if not self._safe_to_set_capturable(group):
                     continue
                 saved_capturables.append((group, group["capturable"]))
                 group["capturable"] = True
             try:
-                ret_val = self.value._init_group(*py_args, **py_kwargs)
+                ret_val = py_value._init_group(*py_args, **py_kwargs)
             finally:
                 for group, orig in saved_capturables:
                     group["capturable"] = orig
@@ -139,8 +140,8 @@ class OptimizerVariable(UserDefinedObjectVariable):
             self.update_list_args(tx, args, kwargs, py_args, py_kwargs)
             # stash a weak_ptr to optimizer to invalidate code
             # if the optimizer object dies
-            mangled_name = f"__optimizer_{id(self.value)}"
-            tx.store_global_weakref_by_id(mangled_name, self.value)
+            mangled_name = f"__optimizer_{id(py_value)}"
+            tx.store_global_weakref_by_id(mangled_name, py_value)
             self.create_finalizer(tx)
 
             # This is currently safe only because the only actual `ret_val`s returned
@@ -164,7 +165,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
     def _get_param_groups(self, tx: "InstructionTranslatorBase") -> None:
         from ..decorators import mark_static_address
 
-        for group in self.value.param_groups:
+        for group in self.get_python_backed_value().unsafe_raw().param_groups:
             for p in group["params"]:
                 mark_static_address(p, guard=True)
 
@@ -180,7 +181,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
         # then we need to graph break to allow the python version of the parameter
         # to update, so that running _init_group will initialize the states with
         # the correct values
-        for g in self.value.param_groups:
+        for g in self.get_python_backed_value().unsafe_raw().param_groups:
             for p in g["params"]:
                 side_effects = tx.output.side_effects
                 variable = side_effects.id_to_variable.get(id(p), None)
@@ -200,11 +201,12 @@ class OptimizerVariable(UserDefinedObjectVariable):
         from torch.optim.optimizer import _get_capturable_supported_devices
 
         capturable_devices = _get_capturable_supported_devices()
+        state = self.get_python_backed_value().unsafe_raw().state
         all_uninitialized = True
         all_gpu = True
         for p in group.get("params", []):
             all_gpu &= p.device.type in capturable_devices
-            all_uninitialized &= p not in self.value.state
+            all_uninitialized &= p not in state
         return "capturable" in group and all_uninitialized and all_gpu
 
     def _set_capturable(self, tx: "InstructionTranslatorBase") -> None:
@@ -216,7 +218,9 @@ class OptimizerVariable(UserDefinedObjectVariable):
         # path instead of .item(). Reconstruction uses orig_value.
         source = self.source and AttrSource(self.source, "param_groups")
         param_groups_vt = LazyVariableTracker.realize_all(
-            VariableTracker.build(tx, self.value.param_groups, source)
+            VariableTracker.build(
+                tx, self.get_python_backed_value().unsafe_raw().param_groups, source
+            )
         )
         for param_group_vt in param_groups_vt.items:
             key = HashableTracker(ConstantVariable.create("capturable"))
@@ -244,7 +248,11 @@ class OptimizerVariable(UserDefinedObjectVariable):
                 and isinstance(arg.source.base, AttrSource)
                 and arg.source.base.member == "param_groups"
             ):
-                return self.value.param_groups[cast(int, arg.source.index)]
+                return (
+                    self.get_python_backed_value()
+                    .unsafe_raw()
+                    .param_groups[cast(int, arg.source.index)]
+                )
 
             raise ArgMappingException
 
@@ -259,7 +267,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
     # corresponding to the parameter
     # in most cases this is a no-op because the state is empty
     def move_step_if_cpu(self) -> None:
-        for p, state in self.value.state.items():
+        for p, state in self.get_python_backed_value().unsafe_raw().state.items():
             if "step" in state and state["step"].is_cpu:
                 state["step"] = state["step"].to(p.device)
 
@@ -273,17 +281,18 @@ class OptimizerVariable(UserDefinedObjectVariable):
         def mark_static(x: Any) -> None:
             mark_static_address(x, guard=True)
 
-        tree_map_only(torch.Tensor, mark_static, self.value.state)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        tree_map_only(torch.Tensor, mark_static, py_value.state)
 
         # Recursively realize the variable trackers for optim.state and
         # optim.param_groups, which recursively install the necessary guards.
         params_groups_source = self.source and AttrSource(self.source, "param_groups")
         param_groups_vt = LazyVariableTracker.realize_all(
-            VariableTracker.build(tx, self.value.param_groups, params_groups_source)
+            VariableTracker.build(tx, py_value.param_groups, params_groups_source)
         )
 
         state_source = self.source and AttrSource(self.source, "state")
-        state_vt = VariableTracker.build(tx, self.value.state, state_source)
+        state_vt = VariableTracker.build(tx, py_value.state, state_source)
 
         # We need to realize the top level state dict to populate
         # the guard locals
@@ -294,14 +303,14 @@ class OptimizerVariable(UserDefinedObjectVariable):
 
         # Populate self.grad_to_source and self.tensor_to_source so that we can
         # manually update_list_args
-        for group, group_vt in zip(self.value.param_groups, param_groups_vt.items):
+        for group, group_vt in zip(py_value.param_groups, param_groups_vt.items):
             # we assume here that all params within a param group
             # are initialized similarly
             if len(group["params"]) > 0:
                 for param in group["params"]:
                     if param.grad is not None:
                         key_index = None
-                        for i, k in enumerate(self.value.state.keys()):
+                        for i, k in enumerate(py_value.state.keys()):
                             if k is param:
                                 key_index = i
                                 break
@@ -309,7 +318,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
                             LazyVariableTracker.realize_all(
                                 VariableTracker.build(
                                     tx,
-                                    self.value.state[param],
+                                    py_value.state[param],
                                     DictGetItemSource(
                                         state_source,
                                         ConstDictKeySource(state_source, key_index),
@@ -354,7 +363,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
 
         # We have to again iterate over the state dict to collect the
         # tensor_to_source dict. This is used for the finalizer.
-        for idx, value in enumerate(self.value.state.values()):
+        for idx, value in enumerate(py_value.state.values()):
             p_state_source = DictGetItemSource(
                 state_source, ConstDictKeySource(state_source, idx)
             )
@@ -422,8 +431,9 @@ class OptimizerVariable(UserDefinedObjectVariable):
 
     def create_finalizer(self, tx: "InstructionTranslatorBase") -> None:
         names_to_delete = self.static_tensor_names
-        value = self.value
         tc = tx.output.tracing_context
+
+        py_value = self.get_python_backed_value().unsafe_raw()
 
         def init_finalizer(gm: torch.fx.GraphModule) -> None:
             def clear_static_tensor_refs() -> None:
@@ -435,7 +445,7 @@ class OptimizerVariable(UserDefinedObjectVariable):
                     if tc.params_flat_unwrap_subclasses:
                         tc.params_flat_unwrap_subclasses.clear()
 
-            weakref.finalize(value, clear_static_tensor_refs)
+            weakref.finalize(py_value, clear_static_tensor_refs)
 
         tx.output.add_graph_finalizer(init_finalizer)
 

@@ -2352,6 +2352,9 @@ class TorchHigherOrderOperatorVariable(VariableTracker):
         self.value = value
         self.source = source
 
+    def get_real_python_backed_value(self) -> object:
+        return self.value
+
     @staticmethod
     def make(
         value: HigherOrderOperator, source: Source | None = None, **kwargs: Any
@@ -2411,17 +2414,18 @@ class TorchHigherOrderOperatorVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        py_value = self.get_python_backed_value().unsafe_raw()
         unimplemented(
             gb_type="unsupported HigherOrderOperator function call",
-            context=str(self.value),
-            explanation=f"Unable to trace calling higher order operator variable for {self.value.__name__}.",
+            context=str(py_value),
+            explanation=f"Unable to trace calling higher order operator variable for {py_value.__name__}.",
             hints=[
                 *graph_break_hints.DYNAMO_BUG,
             ],
         )
 
     def as_python_constant(self) -> HigherOrderOperator:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
 
 class CustomFunctionHigherOrderOperatorVariable(TorchHigherOrderOperatorVariable):
@@ -2442,13 +2446,14 @@ class CustomFunctionHigherOrderOperatorVariable(TorchHigherOrderOperatorVariable
         if self.source is None:
             raise AssertionError("source must not be None")
         call_source = AttrSource(self.source, "__call__")
+        py_value = self.get_python_backed_value().unsafe_raw()
         return torch._dynamo.variables.UserMethodVariable(
             VariableBuilder.create_internal_user_function(
-                self.value.__call__.__func__,
+                py_value.__call__.__func__,
                 source=AttrSource(call_source, "__func__"),
             ),
             VariableBuilder.create_internal_user_defined_object(
-                self.value, source=self.source
+                py_value, source=self.source
             ),
             source=call_source,
         ).call_function(tx, args, kwargs)
@@ -2584,7 +2589,7 @@ class CondHigherOrderVariable(TorchHigherOrderOperatorVariable):
                 operands_seq,
                 {},
                 self._HOP_NAME,
-                source_target=self.value,
+                source_target=self.get_python_backed_value().unsafe_raw(),
                 should_flatten_outputs=True,
                 # TODO - removing consts from control flow ops need more work
                 remove_consts_from_outputs=False,
@@ -2810,7 +2815,7 @@ class SwitchHigherOrderVariable(TorchHigherOrderOperatorVariable):
                 operands_seq,
                 {},
                 self._HOP_NAME,
-                source_target=self.value,
+                source_target=self.get_python_backed_value().unsafe_raw(),
                 should_flatten_outputs=True,
                 remove_consts_from_outputs=False,
                 supports_input_mutation=self.supports_input_mutation,
@@ -2940,7 +2945,7 @@ class CallTorchbindHigherOrderVariable(TorchHigherOrderOperatorVariable):
             tx=tx,
             proxy=tx.output.create_proxy(
                 "call_function",
-                self.value,
+                self.get_python_backed_value().unsafe_raw(),
                 args=tuple(
                     [self.script_obj_var.as_proxy(), self.method_name] + args_proxy
                 ),
@@ -3127,7 +3132,7 @@ class AssociativeScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             sub_args,
             sub_kwargs={},
             description=self._HOP_NAME,
-            source_target=self.value,
+            source_target=self.get_python_backed_value().unsafe_raw(),
             set_subgraph_inputs="flatten_manual",
             supports_input_mutation=self.supports_input_mutation,
             supports_aliasing=self.supports_aliasing,
@@ -3397,7 +3402,7 @@ class ScanHigherOrderVariable(TorchHigherOrderOperatorVariable):
             sub_args,
             sub_kwargs={},
             description=self._HOP_NAME,
-            source_target=self.value,
+            source_target=self.get_python_backed_value().unsafe_raw(),
             set_subgraph_inputs="flatten_manual",
             supports_input_mutation=self.supports_input_mutation,
             supports_aliasing=self.supports_aliasing,
@@ -3632,7 +3637,7 @@ class MapHigherOrderVariable(TorchHigherOrderOperatorVariable):
             ],
             {},
             self._HOP_NAME,
-            source_target=self.value,
+            source_target=self.get_python_backed_value().unsafe_raw(),
             set_subgraph_inputs="flatten_manual",
             should_flatten_outputs=True,
             # TODO - removing consts from control flow ops need more work
@@ -3796,7 +3801,7 @@ class PrintHigherOrderVariable(TorchHigherOrderOperatorVariable):
             tx=tx,
             proxy=tx.output.create_proxy(
                 "call_function",
-                self.value,
+                self.get_python_backed_value().unsafe_raw(),
                 args=tuple(args_proxy),
                 kwargs=kwargs_proxy,
             ),
@@ -3867,7 +3872,7 @@ class ExecutorchCallDelegateHigherOrderVariable(TorchHigherOrderOperatorVariable
             tx=tx,
             proxy=tx.output.create_proxy(
                 "call_function",
-                self.value,
+                self.get_python_backed_value().unsafe_raw(),
                 args=tuple(p_args),
                 kwargs={},
             ),
@@ -3968,7 +3973,7 @@ class WrapHigherOrderVariable(TorchHigherOrderOperatorVariable):
             fn_args_vt,
             kwargs,
             description,
-            source_target=self.value,
+            source_target=self.get_python_backed_value().unsafe_raw(),
             set_subgraph_inputs=set_subgraph_inputs,
             allow_side_effects=self.allow_side_effects,
             filter_aliased_intermediates=getattr(
@@ -4050,7 +4055,7 @@ class WrapHigherOrderVariable(TorchHigherOrderOperatorVariable):
 
         return _call_function_with_auto_output_flattening(  # type: ignore[return-value]
             tx,
-            self.value,
+            self.get_python_backed_value().unsafe_raw(),
             tuple(p_args),
             p_kwargs,
             _example_value,
@@ -4107,6 +4112,7 @@ class WrapWithSetGradEnabledHigherOrderVariable(TorchHigherOrderOperatorVariable
 
         _check_supported_callable_arg(tx, fn_var, "enable_grad_fn")
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         with torch.set_grad_enabled(grad_enabled.as_python_constant()):
             if self._HOP_NAME is None:
                 raise AssertionError("_HOP_NAME must be set")
@@ -4120,7 +4126,7 @@ class WrapWithSetGradEnabledHigherOrderVariable(TorchHigherOrderOperatorVariable
                 [*rest_args],
                 {},
                 self._HOP_NAME,
-                source_target=self.value,
+                source_target=py_value,
                 set_subgraph_inputs="manual",
                 should_flatten_outputs=True,
                 supports_input_mutation=self.supports_input_mutation,
@@ -4156,7 +4162,7 @@ class WrapWithSetGradEnabledHigherOrderVariable(TorchHigherOrderOperatorVariable
             body_r.as_proxy(),
         )
         return _call_function_and_unflatten_output(
-            tx, self.value, proxy_args, {}, example_value, treespec, body_r
+            tx, py_value, proxy_args, {}, example_value, treespec, body_r
         )
 
 
@@ -4209,6 +4215,7 @@ class WrapWithAutocastHigherOrderVariable(TorchHigherOrderOperatorVariable):
             for arg in [device_type, dtype, enabled, cache_enabled]
         ]
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         with torch.autocast(*python_constants):
             if self._HOP_NAME is None:
                 raise AssertionError("_HOP_NAME must be set")
@@ -4222,7 +4229,7 @@ class WrapWithAutocastHigherOrderVariable(TorchHigherOrderOperatorVariable):
                 [*rest_args],
                 {},
                 self._HOP_NAME,
-                source_target=self.value,
+                source_target=py_value,
                 set_subgraph_inputs="manual",
                 should_flatten_outputs=True,
                 supports_input_mutation=self.supports_input_mutation,
@@ -4259,7 +4266,7 @@ class WrapWithAutocastHigherOrderVariable(TorchHigherOrderOperatorVariable):
         )
 
         return _call_function_and_unflatten_output(
-            tx, self.value, proxy_args, {}, example_value, treespec, body_r
+            tx, py_value, proxy_args, {}, example_value, treespec, body_r
         )
 
 
@@ -4367,7 +4374,7 @@ class FlexGemmHigherOrderVariable(WrapHigherOrderVariable):
             VariableTracker,
             _call_function_with_auto_output_flattening(
                 tx,
-                self.value,
+                self.get_python_backed_value().unsafe_raw(),
                 p_args,
                 {},
                 example_value,
@@ -4459,7 +4466,7 @@ class HintsWrapperHigherOrderVariable(WrapHigherOrderVariable):
 
         return _call_function_with_auto_output_flattening(  # type: ignore[return-type]
             tx,
-            self.value,
+            self.get_python_backed_value().unsafe_raw(),
             p_args,
             p_kwargs,
             example_value,
@@ -4504,7 +4511,7 @@ class OutDtypeHigherOrderVariable(TorchHigherOrderOperatorVariable):
             tx=tx,
             proxy=tx.output.create_proxy(
                 "call_function",
-                self.value,
+                self.get_python_backed_value().unsafe_raw(),
                 args=tuple(p_args),
                 kwargs={},
             ),
@@ -4568,7 +4575,7 @@ class StrictModeHigherOrderVariable(TorchHigherOrderOperatorVariable):
             unpacked_sequence,
             {},
             self._HOP_NAME,
-            source_target=self.value,
+            source_target=self.get_python_backed_value().unsafe_raw(),
             should_flatten_outputs=True,
         )
 
@@ -4682,7 +4689,7 @@ class CheckpointHigherOrderVariable(WrapHigherOrderVariable):
 
         return _call_function_with_auto_output_flattening(  # type: ignore[return-value]
             tx,
-            self.value,
+            self.get_python_backed_value().unsafe_raw(),
             p_args,
             checkpoint_kwargs,
             example_value,
@@ -4743,7 +4750,7 @@ class DynamoBypassingWrapperHigherOrderVariable(WrapHigherOrderVariable):
 
         return _call_function_with_auto_output_flattening(  # type: ignore[return-value]
             tx,
-            self.value,
+            self.get_python_backed_value().unsafe_raw(),
             (gmod_meta_key,) + tuple(p_args),
             {},
             example_value,
@@ -4769,7 +4776,7 @@ class ExportTracepointHigherOrderVariable(TorchHigherOrderOperatorVariable):
             tx=tx,
             proxy=tx.output.create_proxy(
                 "call_function",
-                self.value,
+                self.get_python_backed_value().unsafe_raw(),
                 args=p_args,
                 kwargs=p_kwargs,
             ),
@@ -4794,7 +4801,7 @@ class RunWithRNGStateHigherOrderVariable(TorchHigherOrderOperatorVariable):
             tx=tx,
             proxy=tx.output.create_proxy(
                 "call_function",
-                self.value,
+                self.get_python_backed_value().unsafe_raw(),
                 args=p_args,
                 kwargs=p_kwargs,
             ),
@@ -4819,7 +4826,7 @@ class InlineAsmElementwiseHigherOrderVariable(TorchHigherOrderOperatorVariable):
             tx=tx,
             proxy=tx.output.create_proxy(
                 "call_function",
-                self.value,
+                self.get_python_backed_value().unsafe_raw(),
                 args=p_args,
                 kwargs=p_kwargs,
             ),
@@ -4844,7 +4851,7 @@ class AutoFunctionalizeHigherOrderVariable(TorchHigherOrderOperatorVariable):
             tx=tx,
             proxy=tx.output.create_proxy(
                 "call_function",
-                self.value,
+                self.get_python_backed_value().unsafe_raw(),
                 args=p_args,
                 kwargs=p_kwargs,
             ),
@@ -4930,7 +4937,7 @@ class FlexAttentionBackwardHighOrderVariable(TorchHigherOrderOperatorVariable):
                 new_args,
                 {},
                 description=f"{self._HOP_NAME}: {fn_name}",
-                source_target=self.value,
+                source_target=self.get_python_backed_value().unsafe_raw(),
                 set_subgraph_inputs="flatten_manual",
                 supports_aliasing=(fn_name == "score_mod"),
                 supports_input_input_aliasing=(fn_name == "mask_fn"),
@@ -5077,12 +5084,13 @@ class FlexAttentionBackwardHighOrderVariable(TorchHigherOrderOperatorVariable):
 
         block_mask_proxy = tuple(inp_block_mask + (mask_fn_node,))
 
-        with torch.fx.experimental.proxy_tensor.set_original_aten_op(self.value):
+        py_value = self.get_python_backed_value().unsafe_raw()
+        with torch.fx.experimental.proxy_tensor.set_original_aten_op(py_value):
             return wrap_fx_proxy(
                 tx=tx,
                 proxy=tx.output.create_proxy(
                     "call_function",
-                    self.value,
+                    py_value,
                     args=(
                         inp_q,
                         inp_k,
@@ -5130,7 +5138,7 @@ class FlexAttentionBackwardHighOrderVariable(TorchHigherOrderOperatorVariable):
             tx=tx,
             proxy=tx.output.create_proxy(
                 "call_function",
-                self.value,
+                self.get_python_backed_value().unsafe_raw(),
                 args=p_args,
                 kwargs=p_kwargs,
             ),
@@ -5225,7 +5233,7 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
                 new_args,
                 {},  # expect only args no kwargs for now
                 description=f"{self._HOP_NAME}: {fn_name}",
-                source_target=self.value,
+                source_target=self.get_python_backed_value().unsafe_raw(),
                 set_subgraph_inputs="flatten_manual",
                 supports_aliasing=(fn_name == "score_mod"),
                 supports_input_input_aliasing=(fn_name == "mask_fn"),
@@ -5302,12 +5310,13 @@ class FlexAttentionHigherOrderVariable(TorchHigherOrderOperatorVariable):
         # - lifted args from tracing subgraph: [score_mod_other_buffers, mask_fn_other_buffers]
         _, _, _, inp_arg_block_mask, inp_arg_scale, inp_arg_kernel_options = inp_args
         block_mask = tuple(inp_arg_block_mask + (mask_fn_node,))
-        with torch.fx.experimental.proxy_tensor.set_original_aten_op(self.value):
+        py_value = self.get_python_backed_value().unsafe_raw()
+        with torch.fx.experimental.proxy_tensor.set_original_aten_op(py_value):
             proxy = wrap_fx_proxy(
                 tx=tx,
                 proxy=tx.output.create_proxy(
                     "call_function",
-                    self.value,
+                    py_value,
                     args=inp_args[:3]
                     + (
                         score_mod_node,
@@ -6317,7 +6326,7 @@ class BaseHOPVariable(WrapHigherOrderVariable):
         self._HOP_NAME = self.value._name
 
     def python_type(self) -> type:
-        return type(self.value)
+        return self.get_python_backed_value().type()
 
     def _call_function(
         self,
@@ -6325,6 +6334,7 @@ class BaseHOPVariable(WrapHigherOrderVariable):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        py_value = self.get_python_backed_value().unsafe_raw()
         (
             p_args,
             p_kwargs,
@@ -6335,7 +6345,7 @@ class BaseHOPVariable(WrapHigherOrderVariable):
             body_graph_output_vts,
             _,
         ) = self.create_wrapped_node(
-            tx, args[0], args[1:], {}, self.value._name, subgraph_name="subgraph"
+            tx, args[0], args[1:], {}, py_value._name, subgraph_name="subgraph"
         )
         if len(p_kwargs) != 0:
             raise AssertionError("Expected p_kwargs to be empty")
@@ -6343,7 +6353,7 @@ class BaseHOPVariable(WrapHigherOrderVariable):
         p_kwargs = {key: value.as_proxy() for key, value in kwargs.items()}
         return _call_function_with_auto_output_flattening(  # type: ignore[return-value]
             tx,
-            self.value,
+            py_value,
             p_args,
             p_kwargs,
             example_value,
@@ -6400,7 +6410,7 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
         )
 
     def python_type(self) -> type:
-        return type(self.value)
+        return self.get_python_backed_value().type()
 
     def _call_function(
         self,
@@ -6510,6 +6520,7 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
             # pyrefly: ignore [missing-attribute]
             vt.synchronize_attributes(tx)
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         # Step 3: Trace local_map subgraph with local tensors
         #
         # Use "automatic_with_forced_inputs" so subgraph placeholders are
@@ -6532,7 +6543,7 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
             user_func,
             user_args,
             kwargs,
-            self.value._name,
+            py_value._name,
             subgraph_name="subgraph",
             set_subgraph_inputs="automatic_with_forced_inputs",
         )
@@ -6600,7 +6611,7 @@ class LocalMapWrappedHigherOrderVariable(WrapHigherOrderVariable):
         p_kwargs = {key: value.as_proxy() for key, value in kwargs.items()}
         out = _call_function_with_auto_output_flattening(
             tx,
-            self.value,
+            py_value,
             p_args,
             p_kwargs,
             example_value,

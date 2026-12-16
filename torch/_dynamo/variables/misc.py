@@ -207,7 +207,7 @@ class SuperVariable(VariableTracker):
             # supercheck picks "instance of X" vs "type X" off PyType_Check(obj),
             # so hand it the real object rather than type_to_use, which is always
             # a type and would report an instance as "type X".
-            obj_for_check = self.objvar.get_real_python_backed_value()
+            obj_for_check = self.objvar.get_python_backed_value().unsafe_raw()
             if obj_for_check is NO_SUCH_SUBOBJ:
                 obj_for_check = type_to_use
             try:
@@ -1792,7 +1792,7 @@ class PythonModuleVariable(VariableTracker):
         return types.ModuleType
 
     def as_python_constant(self) -> types.ModuleType:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
     def get_real_python_backed_value(self) -> types.ModuleType:
         return self.value
@@ -1806,19 +1806,20 @@ class PythonModuleVariable(VariableTracker):
         if tx.output.side_effects.has_pending_mutation_of_attr(self, name):
             return tx.output.side_effects.load_attr(self, name)
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         if tx.output.side_effects.deleted_globals_by_dict:
             tx.output.check_deleted_global_access(
-                self.value.__dict__, None if name == "__dict__" else name
+                py_value.__dict__, None if name == "__dict__" else name
             )
 
         attr_value = None
-        if self.is_torch or name not in self.value.__dict__:
+        if self.is_torch or name not in py_value.__dict__:
             try:
-                attr_value = getattr(self.value, name)
+                attr_value = getattr(py_value, name)
             except AttributeError:
                 raise_observed_exception(AttributeError, tx)
         else:
-            attr_value = self.value.__dict__[name]
+            attr_value = py_value.__dict__[name]
 
         source = self.source and AttrSource(self.source, name)
         return VariableTracker.build(tx, attr_value, source)
@@ -1838,14 +1839,15 @@ class TypingVariable(VariableTracker):
         key: VariableTracker,
     ) -> VariableTracker:
         # e.g., List[int] → typing.List[int]
+        py_value = self.get_python_backed_value().unsafe_raw()
         if not key.is_python_constant():
             unimplemented(
                 gb_type="non-constant typing subscript",
                 context=f"TypingVariable[{key}]",
-                explanation=f"Cannot subscript typing construct {self.value} with a non-constant key.",
+                explanation=f"Cannot subscript typing construct {py_value} with a non-constant key.",
                 hints=[*graph_break_hints.SUPPORTABLE],
             )
-        new_typing = cast(Any, self.value)[key.as_python_constant()]
+        new_typing = cast(Any, py_value)[key.as_python_constant()]
         return VariableTracker.build(tx, new_typing)
 
     def tp_richcompare_impl(
@@ -1853,7 +1855,7 @@ class TypingVariable(VariableTracker):
     ) -> "VariableTracker":
         if op in ("__eq__", "__ne__"):
             if istype(other, TypingVariable):
-                result = self.value == other.value
+                result = self.get_python_backed_value().unsafe_raw() == other.value
                 if op == "__ne__":
                     result = not result
                 return ConstantVariable.create(result)
@@ -1867,12 +1869,13 @@ class TypingVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        py_value = self.get_python_backed_value().unsafe_raw()
         unimplemented(
             gb_type="unsupported method call on `typing` variable",
-            context=f"typing variable: {self.value}, method name: {name}, args: {args}, kwargs: {kwargs}",
-            explanation=f"`torch.compile` does not support method call `{name}` on `typing` variable f{self.value}.",
+            context=f"typing variable: {py_value}, method name: {name}, args: {args}, kwargs: {kwargs}",
+            explanation=f"`torch.compile` does not support method call `{name}` on `typing` variable f{py_value}.",
             hints=[
-                f"Avoid calling the {name} method on {self.value}.",
+                f"Avoid calling the {name} method on {py_value}.",
                 *graph_break_hints.SUPPORTABLE,
             ],
         )
@@ -1888,8 +1891,9 @@ class TypingVariable(VariableTracker):
         if not other.is_python_constant():
             return VariableTracker.build(tx, NotImplemented)
         other_val = other.as_python_constant()
+        py_value = self.get_python_backed_value().unsafe_raw()
         # pyrefly: ignore[bad-argument-count]
-        result = type(self.value).__or__(self.value, other_val)
+        result = type(py_value).__or__(py_value, other_val)
         if result is NotImplemented:
             return VariableTracker.build(tx, NotImplemented)
         return VariableTracker.build(tx, result)
@@ -1903,7 +1907,7 @@ class TypingVariable(VariableTracker):
             return tx.output.side_effects.load_attr(self, name)
 
         try:
-            value = getattr(self.value, name)
+            value = getattr(self.get_python_backed_value().unsafe_raw(), name)
         except AttributeError:
             raise_observed_exception(AttributeError, tx)
         if self.source:
@@ -1913,22 +1917,23 @@ class TypingVariable(VariableTracker):
             return SourcelessBuilder.create(tx, value)
 
     def as_python_constant(self) -> Any:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        return hash(self.value), False
+        return hash(self.get_python_backed_value().unsafe_raw()), False
 
     def get_real_python_backed_value(self) -> Any:
         return self.value
 
     def reconstruct(self, codegen: "PyCodegen") -> None:
-        if isinstance(self.value, typing.TypeVar):
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if isinstance(py_value, typing.TypeVar):
             # A TypeVar built during tracing. Load the trace-time object so it
             # stays identical to the one inside any typing constants built
             # from it (e.g. list[T].__parameters__).
-            codegen.append_output(codegen.create_load_const_unchecked(self.value))
+            codegen.append_output(codegen.create_load_const_unchecked(py_value))
             return
-        if not isinstance(self.value, types.GenericAlias):
+        if not isinstance(py_value, types.GenericAlias):
             return super().reconstruct(codegen)
         # We're just trying to load the type here. Reconstructing the type from
         # scratch is tricky - for a type like `typing.List[int]` we'd need to
@@ -1953,7 +1958,7 @@ class TypingVariable(VariableTracker):
         #
         # Let's skip all that noise and just emit it as a simple const.
         #
-        codegen.append_output(codegen.create_load_const(self.value))
+        codegen.append_output(codegen.create_load_const(py_value))
 
     def tp_repr_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         return python_constant_repr_impl(self, tx)
@@ -2014,9 +2019,8 @@ class NumpyVariable(VariableTracker):
         # constants); compare by the backed value for eq/ne, else NotImplemented.
         if op not in ("__eq__", "__ne__") or not hasattr(other, "value"):
             return ConstantVariable.create(NotImplemented)
-        result = (
-            self.value == other.value if op == "__eq__" else self.value != other.value
-        )
+        py_value = self.get_python_backed_value().unsafe_raw()
+        result = py_value == other.value if op == "__eq__" else py_value != other.value
         return ConstantVariable.create(result)
 
     @classmethod
@@ -2051,11 +2055,12 @@ class NumpyVariable(VariableTracker):
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        py_value = self.get_python_backed_value().unsafe_raw()
         if not config.trace_numpy:
             unimplemented(
                 gb_type="attempted to trace numpy function with config.trace_numpy=False",
-                context=f"numpy function: {self.value}, args: {args}, kwargs: {kwargs}",
-                explanation=f"Attempted to trace numpy function {self.value} "
+                context=f"numpy function: {py_value}, args: {args}, kwargs: {kwargs}",
+                explanation=f"Attempted to trace numpy function {py_value} "
                 "while `torch._dynamo.config.trace_numpy` was set to False.",
                 hints=[
                     "Set `torch._dynamo.config.trace_numpy` to True to trace numpy functions.",
@@ -2065,12 +2070,12 @@ class NumpyVariable(VariableTracker):
         from ..utils import numpy_to_tensor_wrapper
         from .tensor import NumpyNdarrayVariable
 
-        func = get_np_to_tnp_map().get(cast(BuiltinFunctionType, self.value))
+        func = get_np_to_tnp_map().get(cast(BuiltinFunctionType, py_value))
         if func is None:
             unimplemented(
                 gb_type="attempted to trace numpy function unsupported by PyTorch",
-                context=f"numpy function: {self.value}, args: {args}, kwargs: {kwargs} (corresponding torch function: {func})",
-                explanation=f"Can't find numpy numpy function {self.value} in torch._numpy.",
+                context=f"numpy function: {py_value}, args: {args}, kwargs: {kwargs} (corresponding torch function: {func})",
+                explanation=f"Can't find numpy numpy function {py_value} in torch._numpy.",
                 hints=[
                     *graph_break_hints.SUPPORTABLE,
                 ],
@@ -2079,7 +2084,7 @@ class NumpyVariable(VariableTracker):
         # We are dealing with a function that produces a const collection type (np.dtype, np.iinfo/np.finfo)
         if func is None:
             raise AssertionError(
-                f"Could not find torch._numpy equivalent for {self.value}"
+                f"Could not find torch._numpy equivalent for {py_value}"
             )
         if self.produces_constant_collection(func):
             try:
@@ -2093,8 +2098,8 @@ class NumpyVariable(VariableTracker):
             except AsPythonConstantNotImplementedError:
                 unimplemented(
                     gb_type="numpy function that produces a const collection type encountered non-const arguments",
-                    context=f"numpy function: {self.value}, args: {args}, kwargs: {kwargs} (corresponding torch function: {func})",
-                    explanation=f"numpy function {self.value} that produces a const collection type "
+                    context=f"numpy function: {py_value}, args: {args}, kwargs: {kwargs} (corresponding torch function: {func})",
+                    explanation=f"numpy function {py_value} that produces a const collection type "
                     "(e.g. np.dtype, np.iinfo/np.finfo) "
                     "received arguments that are not constant.",
                     hints=[
@@ -2108,12 +2113,12 @@ class NumpyVariable(VariableTracker):
             ):
                 unimplemented(
                     gb_type="attempted to trace torch._numpy.random function with config.use_numpy_random_stream=True",
-                    context=f"numpy function: {self.value}, args: {args}, kwargs: {kwargs} (corresponding torch function: {func})",
-                    explanation=f"Attempted to trace {self.value} when `torch._dynamo.config.use_numpy_random_stream` "
+                    context=f"numpy function: {py_value}, args: {args}, kwargs: {kwargs} (corresponding torch function: {func})",
+                    explanation=f"Attempted to trace {py_value} when `torch._dynamo.config.use_numpy_random_stream` "
                     "is set to True.",
                     hints=[
                         "Set `torch._dynamo.config.use_numpy_random_stream` to False.",
-                        f"Avoid calling {self.value}.",
+                        f"Avoid calling {py_value}.",
                     ],
                 )
 
@@ -2148,7 +2153,7 @@ class NumpyVariable(VariableTracker):
     ) -> VariableTracker:
         unimplemented(
             gb_type="attempted to trace numpy.* function as a method",
-            context=f"numpy function: {self.value}, args: {args}, kwargs: {kwargs}",
+            context=f"numpy function: {self.get_python_backed_value().unsafe_raw()}, args: {args}, kwargs: {kwargs}",
             explanation="Tracing numpy.* functions as methods is not supported.",
             hints=[
                 *graph_break_hints.DIFFICULT,
@@ -2159,18 +2164,19 @@ class NumpyVariable(VariableTracker):
         # The declared type is what callers rely on (they call the result), but
         # the builder also routes numpy dtypes and `np._CopyMode` here, so this
         # is a widening the annotation already claimed before `value` was typed.
-        return cast(BuiltinFunctionType, self.value)
+        return cast(BuiltinFunctionType, self.get_python_backed_value().unsafe_raw())
 
     def as_proxy(self) -> Any:
         if config.trace_numpy:
-            if isinstance(self.value, enum.EnumType):
+            py_value = self.get_python_backed_value().unsafe_raw()
+            if isinstance(py_value, enum.EnumType):
                 # This is mostly for np._CopyMode
-                return self.value
-            if isinstance(self.value, type):
+                return py_value
+            if isinstance(py_value, type):
                 # This handles numpy dtype attributes such as np.float32
                 # We return a string as we don't want to serialize non-PyTorch objects in the output FX graph
                 # In torch/_numpy we normalize strings to their dtypes when the input is a dtype, as NumPy does
-                return self.value.__name__
+                return py_value.__name__
 
         return super().as_proxy()
 
@@ -2310,12 +2316,15 @@ class DebuggingVariable(VariableTracker):
         super().__init__(**kwargs)
         self.value = value
 
+    def get_real_python_backed_value(self) -> object:
+        return self.value
+
     @classmethod
     def create_reorderable(cls, value: object, source: Source) -> "DebuggingVariable":
         return cls(value, source=source)
 
     def python_type(self) -> type:
-        return type(self.value)
+        return self.get_python_backed_value().type()
 
     @staticmethod
     def is_reorderable_logging_function(
@@ -2338,14 +2347,15 @@ class DebuggingVariable(VariableTracker):
             return ConstantVariable.create(None)
 
         if not self.can_reorder_logs(args, kwargs):
+            py_value = self.get_python_backed_value().unsafe_raw()
             unimplemented(
                 gb_type="attempted to reorder a debugging function that can't actually be reordered",
-                context=f"fn: {self.value}, args: {args}, kwargs: {kwargs}",
+                context=f"fn: {py_value}, args: {args}, kwargs: {kwargs}",
                 explanation="`torch.compile` can only reorder functions that are called "
                 "without keyword arguments and whose arguments are Tensors, constants, "
                 "or string formatters.",
                 hints=[
-                    f"Avoid calling the logging function {self.value} with args that are not supported.",
+                    f"Avoid calling the logging function {py_value} with args that are not supported.",
                 ],
             )
 
@@ -2394,7 +2404,7 @@ class IgnoredFunctionVariable(VariableTracker):
         self.value = value
 
     def python_type(self) -> type:
-        return type(self.value)
+        return self.get_python_backed_value().type()
 
     def get_real_python_backed_value(self) -> Any:
         return self.value
@@ -2418,7 +2428,7 @@ class LoggingLoggerVariable(VariableTracker):
         self.value = value
 
     def python_type(self) -> type:
-        return type(self.value)
+        return self.get_python_backed_value().type()
 
     def get_real_python_backed_value(self) -> logging.Logger:
         return self.value
@@ -2434,7 +2444,8 @@ class LoggingLoggerVariable(VariableTracker):
             # For export cases, we can just make logging functions no-ops.
             return variables.ConstantVariable.create(None)
 
-        method = getattr(self.value, name, None)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        method = getattr(py_value, name, None)
         function = getattr(method, "__func__", None)
 
         # Unified ignore set
@@ -2450,11 +2461,11 @@ class LoggingLoggerVariable(VariableTracker):
             )
             return fn_var.call_function(tx, args, kwargs)
 
-        logger_cls = type(self.value)
+        logger_cls = type(py_value)
         logger_cls_name = f"{logger_cls.__module__}.{logger_cls.__qualname__}"
         unimplemented(
             gb_type="logging.Logger method not supported for non-export cases",
-            context=f"method: {self.value}.{name}, args: {args}, kwargs: {kwargs}",
+            context=f"method: {py_value}.{name}, args: {args}, kwargs: {kwargs}",
             explanation="For non-export cases, logging.Logger methods are only supported if the logger "
             "has a source and the method is registered as reorderable.",
             hints=[
@@ -2488,10 +2499,13 @@ class ConstantLikeVariable(VariableTracker):
         super().__init__(**kwargs)
         self.value = value
 
+    def get_real_python_backed_value(self) -> object:
+        return self.value
+
     @property
     def _error_prefix(self) -> str:
         """Dynamically compute the prefix from the value's type"""
-        t = type(self.value)
+        t = self.get_python_backed_value().type()
 
         # For builtins (int, str, etc.), just return the name
         if t.__module__ == "builtins":
@@ -2500,10 +2514,10 @@ class ConstantLikeVariable(VariableTracker):
         return f"{t.__module__}.{t.__qualname__}"
 
     def as_python_constant(self) -> Any:
-        return self.value
+        return self.get_python_backed_value().unsafe_raw()
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
-        return hash(self.value), False
+        return hash(self.get_python_backed_value().unsafe_raw()), False
 
     def tp_richcompare_impl(
         self, tx: "InstructionTranslatorBase", other: "VariableTracker", op: str
@@ -2535,7 +2549,7 @@ class ConstantLikeVariable(VariableTracker):
                 ],
             )
 
-        fn = getattr(self.value, name)
+        fn = getattr(self.get_python_backed_value().unsafe_raw(), name)
         try:
             result = fn(*cargs, **ckwargs)
         except (TypeError, ValueError) as e:
@@ -2562,7 +2576,7 @@ class ConstantLikeVariable(VariableTracker):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
-        result = getattr(self.value, name)
+        result = getattr(self.get_python_backed_value().unsafe_raw(), name)
         if isinstance(result, self.np_floating):
             result = float(result)
         if (
@@ -2576,7 +2590,9 @@ class ConstantLikeVariable(VariableTracker):
     def call_obj_hasattr(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> ConstantVariable:
-        return VariableTracker.build(tx, hasattr(self.value, name))  # type: ignore[return-value]
+        return VariableTracker.build(
+            tx, hasattr(self.get_python_backed_value().unsafe_raw(), name)
+        )  # type: ignore[return-value]
 
 
 class NumpyDTypeVariable(ConstantLikeVariable):
@@ -2590,7 +2606,7 @@ class NumpyDTypeVariable(ConstantLikeVariable):
         # NumpyVariable.call_function, builder.py's
         # is_numpy_dtype branch, and ConstantLikeVariable.tp_getattro_impl's
         # isinstance(result, self.np_dtype) branch.
-        dtype = cast("np.dtype[Any]", self.value)
+        dtype = cast("np.dtype[Any]", self.get_python_backed_value().unsafe_raw())
         # .type.__name__ / .name drop endianness. Non-native byte order must
         # not be lowered to a native scalar name (silent correctness bug).
         if not dtype.isnative:
@@ -2657,7 +2673,7 @@ class ContextVarVariable(VariableTracker):
         default_value = None
 
         if has_default:
-            default_value = default_var.get_real_python_backed_value()
+            default_value = default_var.get_python_backed_value().unsafe_raw()
             if default_value is NO_SUCH_SUBOBJ or not is_safe_constant(default_value):
                 unimplemented(
                     gb_type="ContextVar.get() with non-constant default",

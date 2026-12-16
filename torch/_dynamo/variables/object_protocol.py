@@ -103,17 +103,13 @@ def vt_identity_compare(
     if left is right:
         return ConstantVariable.create(True)
 
-    left_val = left.get_real_python_backed_value()
-    right_val = right.get_real_python_backed_value()
-    left_known = left_val is not NO_SUCH_SUBOBJ
-    right_known = right_val is not NO_SUCH_SUBOBJ
+    left_val = left.get_python_backed_value()
+    right_val = right.get_python_backed_value()
+    left_known = left_val.exists()
+    right_known = right_val.exists()
 
     if left_known and right_known:
-        return (
-            ConstantVariable.create(True)
-            if left_val is right_val
-            else ConstantVariable.create(False)
-        )
+        return ConstantVariable.create(left_val.is_(right_val))
 
     # One side has a concrete backing object, the other doesn't — they can't
     # be the same object.
@@ -2117,8 +2113,8 @@ def python_constant_repr_impl(
 
     For VTs wrapping a known Python object whose C repr/str Dynamo does not model.
     """
-    value = self.get_real_python_backed_value()
-    if value is NO_SUCH_SUBOBJ:
+    py_value = self.get_python_backed_value().unsafe_raw()
+    if py_value is NO_SUCH_SUBOBJ:
         unimplemented(
             gb_type="repr() on object without a known value",
             context=f"{fn.__name__}() on {self}",
@@ -2127,7 +2123,7 @@ def python_constant_repr_impl(
             hints=[*graph_break_hints.SUPPORTABLE],
         )
     try:
-        return ConstantVariable.create(fn(value))
+        return ConstantVariable.create(fn(py_value))
     except Exception as e:
         raise_observed_exception(type(e), tx, args=list(e.args))
 
@@ -2338,8 +2334,8 @@ def generic_issubclass(
 
     This only attempts to replicate object_issubclass, otherwise we delegate to cpython
     """
-    derived_py = derived.get_real_python_backed_value()
-    cls_py = cls.get_real_python_backed_value()
+    derived_py = derived.get_python_backed_value().unsafe_raw()
+    cls_py = cls.get_python_backed_value().unsafe_raw()
     if derived_py is NO_SUCH_SUBOBJ or cls_py is NO_SUCH_SUBOBJ:
         unimplemented(
             gb_type="issubclass() with unsupported arguments",

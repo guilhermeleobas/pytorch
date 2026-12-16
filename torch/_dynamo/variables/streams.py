@@ -474,7 +474,7 @@ class StreamVariable(StreamContextVariable):
     def python_type(self) -> type:
         # A current stream's example value is a plain torch.Stream; any other value
         # keeps its own, possibly more derived, type (e.g. a user subclass).
-        value_type = type(self.value)
+        value_type = self.get_python_backed_value().type()
         if issubclass(value_type, self._cpython_type):
             return value_type
         return self._cpython_type
@@ -514,10 +514,11 @@ class StreamVariable(StreamContextVariable):
             )
         if self.source:
             install_guard(self.source.make_guard(GuardBuilder.EQUALS_MATCH))
-        if hasattr(self.value, name):
-            return ConstantVariable.create(getattr(self.value, name))
-        if hasattr(self.value, "native_handle"):
-            return ConstantVariable.create(self.value.native_handle)
+        py_value = self.get_python_backed_value().unsafe_raw()
+        if hasattr(py_value, name):
+            return ConstantVariable.create(getattr(py_value, name))
+        if hasattr(py_value, "native_handle"):
+            return ConstantVariable.create(py_value.native_handle)
         return None
 
     def get_real_python_backed_value(self) -> object:
@@ -533,7 +534,9 @@ class StreamVariable(StreamContextVariable):
         if not isinstance(event_arg, EventVariable):
             raise AssertionError(f"Expected EventVariable, got {type(event_arg)}")
         tx.output.note_stream_waited_on_event(
-            self.value, event_arg.value, self.source is not None
+            self.get_python_backed_value().unsafe_raw(),
+            event_arg.value,
+            self.source is not None,
         )
         tx.output.create_proxy(
             "call_function",
@@ -553,7 +556,9 @@ class StreamVariable(StreamContextVariable):
         if not isinstance(other_stream, StreamVariable):
             raise AssertionError(f"Expected StreamVariable, got {type(other_stream)}")
         tx.output.note_stream_waited_on_stream(
-            self.value, other_stream.value, self.source is not None
+            self.get_python_backed_value().unsafe_raw(),
+            other_stream.value,
+            self.source is not None,
         )
         tx.output.create_proxy(
             "call_function",
@@ -602,17 +607,18 @@ class StreamVariable(StreamContextVariable):
     ) -> VariableTracker:
         from .builder import wrap_fx_proxy
 
+        py_value = self.get_python_backed_value().unsafe_raw()
         if args and isinstance(args[0], EventVariable):
             event_var = args[0]
             event = event_var.value
             event_index = event_var.user_object_index
             tx.output.check_event_record_after_input_mutation(
-                self.value,
+                py_value,
                 event_value=event,
                 event_has_source=event_var.source is not None,
             )
             tx.output.note_event_recorded_on_stream(
-                event, self.value, event_var.source is not None
+                event, py_value, event_var.source is not None
             )
         else:
             # The real record_event() runs first because we need the
@@ -622,7 +628,7 @@ class StreamVariable(StreamContextVariable):
             # gating their immediate raises (otherwise they just record the
             # deferred violation and return) -- so neither can raise before
             # record_event() has already run.
-            event = self.value.record_event()
+            event = py_value.record_event()
             event_index = register_graph_created_object(
                 event,
                 EventVariable.make_construct_in_graph_event_fn(
@@ -630,9 +636,9 @@ class StreamVariable(StreamContextVariable):
                 ),
             )
             tx.output.check_event_record_after_input_mutation(
-                self.value, event_value=event, event_has_source=False
+                py_value, event_value=event, event_has_source=False
             )
-            tx.output.note_event_recorded_on_stream(event, self.value, False)
+            tx.output.note_event_recorded_on_stream(event, py_value, False)
         tx.output.create_proxy(
             "call_function",
             torch.ops.streams.record_event,
@@ -725,7 +731,9 @@ class StreamVariable(StreamContextVariable):
         else:
             # This will support the legacy behavior
             prefix = f"_stream_{self.device}"
-            name = codegen.tx.output.install_global_by_id(prefix, self.value)
+            name = codegen.tx.output.install_global_by_id(
+                prefix, self.get_python_backed_value().unsafe_raw()
+            )
             codegen.append_output(codegen.create_load_global(name, add=True))
 
     def get_stream(self) -> "StreamVariable":
@@ -811,7 +819,7 @@ class EventVariable(VariableTracker):
         self.user_object_index = user_object_index
 
     def python_type(self) -> type:
-        return type(self.value)
+        return self.get_python_backed_value().type()
 
     def get_real_python_backed_value(self) -> object:
         return self.value
@@ -833,7 +841,9 @@ class EventVariable(VariableTracker):
         else:
             stream_value = stream_arg.value
         tx.output.note_stream_waited_on_event(
-            stream_value, self.value, stream_arg.source is not None
+            stream_value,
+            self.get_python_backed_value().unsafe_raw(),
+            stream_arg.source is not None,
         )
         tx.output.create_proxy(
             "call_function",
@@ -853,13 +863,14 @@ class EventVariable(VariableTracker):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         stream_arg, stream_index = EventVariable._get_stream_arg(tx, args, kwargs)
+        py_value = self.get_python_backed_value().unsafe_raw()
         tx.output.check_event_record_after_input_mutation(
             stream_arg.value,
-            event_value=self.value,
+            event_value=py_value,
             event_has_source=self.source is not None,
         )
         tx.output.note_event_recorded_on_stream(
-            self.value, stream_arg.value, self.source is not None
+            py_value, stream_arg.value, self.source is not None
         )
         tx.output.create_proxy(
             "call_function",
@@ -922,8 +933,9 @@ class EventVariable(VariableTracker):
         # generic "Unsupported method call".
         if name in self.tp_methods:
             return super().call_method(tx, name, args, kwargs)
+        py_value = self.get_python_backed_value().unsafe_raw()
         method_name = (
-            f"{type(self.value).__module__}.{type(self.value).__qualname__}.{name}"
+            f"{type(py_value).__module__}.{type(py_value).__qualname__}.{name}"
         )
         unimplemented(
             gb_type="Unsupported event method",
@@ -1005,5 +1017,7 @@ class EventVariable(VariableTracker):
             codegen.extend_output(create_call_function(1, False))
         else:
             prefix = "_event"
-            name = codegen.tx.output.install_global_by_id(prefix, self.value)
+            name = codegen.tx.output.install_global_by_id(
+                prefix, self.get_python_backed_value().unsafe_raw()
+            )
             codegen.append_output(codegen.create_load_global(name, add=True))

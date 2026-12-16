@@ -2712,7 +2712,7 @@ class BuiltinVariable(TypeVariable):
             value = (
                 NO_SUCH_SUBOBJ
                 if answered_by_type
-                else arg.get_real_python_backed_value()
+                else arg.get_python_backed_value().unsafe_raw()
             )
             if value is not NO_SUCH_SUBOBJ:
                 try:
