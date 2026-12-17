@@ -3290,7 +3290,7 @@ class InstructionTranslatorBase(
         if not all(isinstance(k, str) for k in kwargsvars):
             exc.raise_type_error(self, "keywords must be strings")
         # pyrefly: ignore [bad-argument-type, unbound-name]
-        self.call_function(fn, argsvars.items, kwargsvars)
+        self.call_function(fn, list(argsvars.items), kwargsvars)
 
     def LOAD_METHOD_SUPER(self, inst: Instruction) -> None:
         self.CALL_FUNCTION(dataclasses.replace(inst, argval=2))

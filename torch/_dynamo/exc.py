@@ -562,7 +562,7 @@ def get_dynamo_observed_exception(exc_type: type[Exception]) -> type[ObservedExc
     if exc_type not in observed_exception_map:
         name = getattr(exc_type, "__name__", str(exc_type))
         observed_exception_map[exc_type] = type(  # type: ignore[assignment]
-            f"Observed{name}Error", (ObservedException,), {}
+            f"Observed{name}", (ObservedException,), {}
         )
     # pyrefly: ignore [bad-index]
     return observed_exception_map[exc_type]
@@ -593,10 +593,14 @@ def raise_observed_exception(
 
     # CPython here raises an exception. Since there is no python code, we have to manually setup the exception
     # stack and raise the exception.
-    exception_vt = SourcelessBuilder.create(tx, exc_type).call_function(
-        tx, args_, kwargs or {}
-    )
-    tx.do_raise(exception_vt, None)
+    from .ir import recorder
+
+    # The slot's raise: no rows for making the exception (recorder.paused).
+    with recorder.paused():
+        exception_vt = SourcelessBuilder.create(tx, exc_type).call_function(
+            tx, args_, kwargs or {}
+        )
+        tx.do_raise(exception_vt, None)
 
 
 def raise_attribute_error(tx: InstructionTranslatorBase, msg: str) -> NoReturn:

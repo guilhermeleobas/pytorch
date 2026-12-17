@@ -386,6 +386,44 @@ def empty_line_normalizer(code: str) -> str:
     return normal_code
 
 
+def trace_protocol_ir(  # type: ignore[no-untyped-def]
+    proto, *values, extra=()
+) -> str:
+    """The rows of proto(tx, *vts, *extra), where vts are the VTs of values.
+    If proto raises an observed exception, the last row is `raise <Error>`.
+
+    Each value is a constant local of a compiled function, so it is a
+    sourceless VT.
+    """
+    from .comptime import comptime
+    from .exc import ObservedException
+    from .ir import recorder
+
+    names = [f"a{i}" for i in range(len(values))]
+    body = "".join(f"    {n} = {v!r}\n" for n, v in zip(names, values))
+    # cb is a torch._dynamo function, which Dynamo does not trace: call it
+    # from a lambda made in the traced frame (a global, as comptime functions
+    # must not have free variables).
+    ns: dict[str, Any] = {"comptime": comptime}
+    exec(f"def f():\n{body}    comptime(lambda ctx: cb(ctx))\n", ns)
+    out: list[str] = []
+
+    def cb(ctx):
+        tx = ctx._ComptimeContext__tx
+        vts = [tx.symbolic_locals[n] for n in names]
+        rows: list[recorder.Row] = []
+        try:
+            recorder.record(vts, lambda: proto(tx, *vts, *extra), rows)
+        except ObservedException:
+            pass
+        out.append(recorder.format_rows(rows))
+
+    ns["cb"] = cb
+    reset()
+    torch.compile(ns["f"], backend="eager", fullgraph=True)()
+    return out[0]
+
+
 def standard_test(
     self: Any,
     fn: Callable[..., Any],

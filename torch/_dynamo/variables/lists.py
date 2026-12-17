@@ -17,6 +17,7 @@ variable tracking system.
 import collections
 import operator
 import sys
+from collections.abc import Sequence
 from typing import Any, Optional, TYPE_CHECKING
 
 import torch
@@ -42,6 +43,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
+from ..ir import ir, recorder
 from ..utils import (
     _unpack_fast_types,
     check_positional,
@@ -170,6 +172,10 @@ class BaseListVariable(VariableTracker):
 
     def _as_proxy(self) -> list[Any]:
         return [x.as_proxy() for x in self.items]
+
+    def _read_items(self) -> Sequence[VariableTracker]:
+        """The items, read the way the type's slots read them (ob_item)."""
+        return self.items
 
     def _new_list(
         self,
@@ -404,9 +410,9 @@ class BaseListVariable(VariableTracker):
         if not issubclass(other_type, accepted_type):
             return ConstantVariable.create(NotImplemented)
 
-        left = self.items
         # CPython uses ob_item (the C array) directly, bypassing __iter__.
-        right = other.items  # pyrefly: ignore[missing-attribute]
+        left = self._read_items()
+        right = other._read_items()  # pyrefly: ignore[missing-attribute]
 
         cmp_op = cmp_name_to_op_mapping[op]
 
@@ -475,7 +481,7 @@ class BaseListVariable(VariableTracker):
     ) -> VariableTracker:
         try:
             # Speedup trace times for constant data structures
-            items = [item.as_python_constant() for item in self.items]
+            items = [item.as_python_constant() for item in self._read_items()]
             const_args = [arg.as_python_constant() for arg in args]
             const_kwargs = {k: v.as_python_constant() for k, v in kwargs.items()}
             try:
@@ -1978,8 +1984,84 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
 
 
 class TupleVariable(BaseListVariable):  # noqa: RVT001
+    """A tuple. items is a Python tuple of the item VTs, and the slots read
+    and make it only with the Dynamo IR ops (ir.tuple_*), so a recording sees
+    each read. A new TupleVariable from an op result keeps the result as its
+    items, which is how the recorder knows its SSA value."""
+
     # PyTuple_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L846
     _cpython_type = tuple
+
+    def __init__(self, items: Sequence[VariableTracker], **kwargs: Any) -> None:
+        super().__init__(list(items), **kwargs)
+        # tuple() of a tuple is the same object: an op result stays the items.
+        self.items: tuple[VariableTracker, ...] = tuple(items)  # type: ignore[assignment]
+
+    def _read_items(self) -> list[VariableTracker]:
+        n = ir.value(ir.tuple_len(self.items))
+        return [ir.tuple_get(self.items, i) for i in range(n)]
+
+    def unpack_var_sequence(
+        self, tx: "InstructionTranslatorBase"
+    ) -> list[VariableTracker]:
+        return self._read_items()
+
+    def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        return VariableTracker.build(tx, ir.tuple_len(self.items))
+
+    mp_length_impl = sq_length_impl
+
+    def sq_contains_impl(
+        self, tx: "InstructionTranslatorBase", item: VariableTracker
+    ) -> VariableTracker:
+        # tuplecontains: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L401-L412
+        return iter_contains(self._read_items(), item, tx)
+
+    def getitem_const(
+        self, tx: "InstructionTranslatorBase", arg: VariableTracker
+    ) -> VariableTracker:
+        # tuplesubscript: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L783-L826
+        if pyindex_check(maybe_get_python_type(arg)):
+            return self.sq_item_impl(tx, pynumber_as_ssize_t(tx, arg))
+        if not pyslice_check(arg):
+            raise_type_error(
+                tx,
+                f"{self.python_type_name()} indices must be integers or slices, "
+                f"not {arg.python_type_name()}",
+            )
+        try:
+            items = ir.tuple_slice(self.items, arg.as_index_slice(tx))
+        except ValueError as e:
+            raise_observed_exception(ValueError, tx, args=list(e.args))
+        # Slicing gives a new local, not sourced from self.
+        mutation_type = ValueMutationNew() if self.mutation_type else None
+        return self._new_list(items, mutation_type=mutation_type)
+
+    def sq_item_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: VariableTracker,
+    ) -> VariableTracker:
+        # tupleitem: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L421-L430
+        try:
+            return ir.tuple_get(self.items, key.as_python_constant())
+        except IndexError:
+            raise_observed_exception(IndexError, tx, args=["tuple index out of range"])
+
+    def sq_repeat_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        count: VariableTracker,
+    ) -> VariableTracker:
+        # tuplerepeat: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L488-L536
+        try:
+            items = ir.tuple_repeat(self.items, count.as_python_constant())
+        except (MemoryError, OverflowError) as e:
+            raise_observed_exception(type(e), tx, args=list(e.args))
+        # t * 1 and () * n are t itself, for an exact tuple.
+        if items is self.items and pytuple_checkexact(self):
+            return self
+        return self._new_list(items)
 
     def tp_richcompare_impl(
         self,
@@ -2005,15 +2087,19 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         with repr_guard(self) as recursive:
             if recursive:
                 return VariableTracker.build(tx, "(...)")
-            items = ", ".join(tracked_repr(tx, item) for item in self.items)
-        if len(self.items) == 1:
+            read = self._read_items()
+            items = ", ".join(tracked_repr(tx, item) for item in read)
+        if len(read) == 1:
             items += ","
         return VariableTracker.build(tx, f"({items})")
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.3/Objects/tupleobject.c#L1101-L1117
-        # noqa: RVT001
-        return TupleIteratorVariable(self.items, mutation_type=ValueMutationNew())
+        if recorder.recording():
+            recorder.unsupported("tuple iterator")
+        return TupleIteratorVariable(  # noqa: RVT001
+            list(self.items), mutation_type=ValueMutationNew()
+        )
 
     def tp_new_impl(
         self,
@@ -2032,7 +2118,9 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
             no_keywords(tx, "tuple", kwargs)
         if cls is tuple:
             init_args = unpack_iterable(tx, args[1]) if len(args) == 2 else []
-            return TupleVariable(init_args, mutation_type=ValueMutationNew())
+            return TupleVariable(
+                ir.tuple_new(*init_args), mutation_type=ValueMutationNew()
+            )
         return tx.output.side_effects.track_new_user_defined_object(
             self, args[0], args[1:], tx=tx
         )
@@ -2053,18 +2141,23 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         other: VariableTracker,
     ):
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L441-L486 (tuple_concat)
-        if len(self.items) == 0 and pytuple_checkexact(other):
-            return other
-
         if not pytuple_check(other):
             raise_type_error(
                 tx,
                 f"can only concatenate tuple (not '{other.python_type_name()}') to tuple",
             )
-
-        return TupleVariable(
-            self.items + unpack_iterable(tx, other), mutation_type=ValueMutationNew()
+        other_items = (
+            other.items
+            if isinstance(other, TupleVariable)
+            else tuple(unpack_iterable(tx, other))
         )
+        items = ir.tuple_concat(self.items, other_items)
+        # () + b is b and a + () is a, for an exact tuple.
+        if items is other_items and pytuple_checkexact(other):
+            return other
+        if items is self.items and pytuple_checkexact(self):
+            return self
+        return TupleVariable(items, mutation_type=ValueMutationNew())
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # CPython tuplehash: https://github.com/python/cpython/blob/e76aa128fe/Objects/tupleobject.c#L321
@@ -2076,7 +2169,7 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
 
         is_fake = False
         raw_hashes = []
-        for item in self.items:
+        for item in self._read_items():
             h, fake = generic_hash_impl(tx, item)
             is_fake = is_fake or fake
             raw_hashes.append(RawHash(h))

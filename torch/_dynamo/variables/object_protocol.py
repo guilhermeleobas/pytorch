@@ -747,17 +747,24 @@ def object_format(
 def pyobject_format(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
-    format_spec: VariableTracker,
+    format_spec: VariableTracker | None,
 ) -> VariableTracker:
+    """Mirrors PyObject_Format. A None format_spec is CPython's NULL spec
+    (FORMAT_SIMPLE): empty, known at compile time.
+
+    https://github.com/python/cpython/blob/v3.13.3/Objects/abstract.c#L776-L822
+    """
     if isinstance(obj, (variables.TensorVariable, variables.SymNodeVariable)):
-        fmt = "{:" + format_spec.as_python_constant() + "}"
-        return variables.StringFormatVariable.create(tx, fmt, [obj], {})
-    obj_type = maybe_get_python_type(obj)
-    if format_spec.as_python_constant() == "":
+        spec = "" if format_spec is None else format_spec.as_python_constant()
+        return variables.StringFormatVariable.create(tx, "{:" + spec + "}", [obj], {})
+    if format_spec is None or format_spec.as_python_constant() == "":
+        obj_type = maybe_get_python_type(obj)
         if obj_type is str:
             return obj
         if obj_type is int:
             return generic_str(tx, obj)
+    if format_spec is None:
+        format_spec = ConstantVariable.create("")
     result = obj.call_method(tx, "__format__", [format_spec], {})
     if not issubclass(maybe_get_python_type(result), str):
         msg = f"__format__ must return a str, not {result.python_type_name()}"
