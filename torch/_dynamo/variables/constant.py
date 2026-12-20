@@ -19,8 +19,14 @@ import torch
 from torch._dynamo.source import GetItemSource
 from torch._guards import ReconstructionStatus
 
-from .. import graph_break_hints, variables
-from ..exc import raise_observed_exception, raise_type_error, unimplemented
+from .. import config, graph_break_hints, variables
+from ..exc import (
+    ObservedException,
+    raise_observed_exception,
+    raise_type_error,
+    unimplemented,
+)
+from ..ir import ir
 from ..utils import common_constant_types, is_safe_constant, np, unpack_iterable
 from .base import (
     GetSet,
@@ -133,7 +139,17 @@ class ConstantVariable(VariableTracker):
 
     @staticmethod
     def _unary_slot(slot: Any) -> SlotImpl:
-        return lambda self, tx: ConstantVariable._fold(tx, slot, self)
+        def impl(self, tx):  # type: ignore[no-untyped-def]
+            if config.enable_inline_cache:
+                ret = ConstantVariable._fold(tx, slot, self)
+                if ret.is_constant_match(NotImplemented):
+                    return ret
+                op = getattr(ir, f"{slot.__objclass__.__name__}_{slot.__name__.strip('_')}")
+                return tx.ir_builder.emit(op, (self,), {}, out=ret)
+            else:
+                return ConstantVariable._fold(tx, slot, self)
+        return impl
+        # return lambda self, tx: ConstantVariable._fold(tx, slot, self)
 
     @staticmethod
     def _binary_slot(ty: type, name: str) -> SlotImpl:
@@ -143,7 +159,20 @@ class ConstantVariable(VariableTracker):
         def impl(self, tx, other, reverse=False):  # type: ignore[no-untyped-def]
             if not other.is_python_constant():
                 return ConstantVariable.create(NotImplemented)
-            return ConstantVariable._fold(tx, rev if reverse else fwd, self, other)
+            if config.enable_inline_cache:
+                op = getattr(ir, f"{ty.__name__}_{name}")
+                a, b = (other, self) if reverse else (self, other)
+                try:
+                    ret = ConstantVariable._fold(tx, rev if reverse else fwd, self, other)
+                except ObservedException:
+                    # Replay raises at the same op.
+                    tx.ir_builder.emit(op, (a, b), {})
+                    raise
+                if ret.is_constant_match(NotImplemented):
+                    return ret
+                return tx.ir_builder.emit(op, (a, b), {}, out=ret)
+            else:
+                return ConstantVariable._fold(tx, rev if reverse else fwd, self, other)
 
         return impl
 
@@ -163,7 +192,14 @@ class ConstantVariable(VariableTracker):
         def impl(self, tx, other, op):  # type: ignore[no-untyped-def]
             if not other.is_python_constant():
                 return ConstantVariable.create(NotImplemented)
-            return ConstantVariable._fold(tx, getattr(ty, op), self, other)
+            if config.enable_inline_cache:
+                ret = ConstantVariable._fold(tx, getattr(ty, op), self, other)
+                if ret.is_constant_match(NotImplemented):
+                    return ret
+                ir_op = getattr(ir, f"{ty.__name__}_{op.strip('_')}")
+                return tx.ir_builder.emit(ir_op, (self, other), {}, out=ret)
+            else:
+                return ConstantVariable._fold(tx, getattr(ty, op), self, other)
 
         return impl
 

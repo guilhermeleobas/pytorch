@@ -4,6 +4,7 @@ and tuple iterators in Dynamo.
 """
 
 import operator
+from collections.abc import Sequence
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -11,9 +12,10 @@ import torch.fx
 from torch._guards import ReconstructionStatus
 from torch._subclasses.fake_tensor import maybe_get_fake_constant
 
-from .. import graph_break_hints
+from .. import config, graph_break_hints
 from ..bytecode_transformation import create_build_tuple, create_call_function
 from ..exc import raise_observed_exception, raise_type_error, unimplemented
+from ..ir import ir
 from ..utils import (
     check_positional,
     get_fake_value,
@@ -50,6 +52,8 @@ if TYPE_CHECKING:
 
 
 class TupleVariable(VariableTracker):  # noqa: RVT001
+    """A tuple. items is a Python tuple of the item VTs."""
+
     # PyTuple_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L846
     _cpython_type = tuple
     # CPython's ValueError text for a failed .index(): tuple (and so namedtuple
@@ -61,26 +65,21 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         *VariableTracker._nonvar_fields,
     }
 
-    def __init__(
-        self,
-        items: list[VariableTracker],
-        **kwargs: Any,
-    ) -> None:
+    def __init__(self, items: Sequence[VariableTracker], **kwargs: Any) -> None:
         if "_checking_python_constant" in kwargs:
             kwargs.pop("_checking_python_constant")
         super().__init__(**kwargs)
-        if not isinstance(items, list):
-            raise AssertionError(f"items must be a list, got {type(items).__name__}")
         if not all(isinstance(x, VariableTracker) for x in items):
             raise AssertionError("all items must be VariableTracker instances")
-        self.items: list[VariableTracker] = items
+        # tuple() of a tuple is the same object: an op result stays the items.
+        self.items: tuple[VariableTracker, ...] = tuple(items)
         # re-entrancy guard for is_python_constant: a tuple can hold a list
         # that holds the tuple.
         self._checking_python_constant = False
 
     def _new_tuple(
         self,
-        items: list[VariableTracker],
+        items: Sequence[VariableTracker],
         mutation_type: MutationType | None = None,
     ) -> "TupleVariable":
         return type(self)(items, mutation_type=mutation_type)
@@ -110,31 +109,46 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
         # tuplesubscript: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L783-L826
-        # The message names the C type, not a subclass (torch.Size()[5] says
-        # "tuple index out of range").
+        if not config.enable_inline_cache:
+            # tuplesubscript: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L783-L826
+            # The message names the C type, not a subclass (torch.Size()[5] says
+            # "tuple index out of range").
+            if pyindex_check(maybe_get_python_type(arg)):
+                index = pynumber_as_ssize_t(tx, arg).as_python_constant()
+                try:
+                    return self.items[index]
+                except IndexError:
+                    raise_observed_exception(
+                        IndexError, tx, args=["tuple index out of range"]
+                    )
+            elif pyslice_check(arg):
+                index = arg.as_index_slice(tx)
+                if index.step == 0:
+                    raise_observed_exception(
+                        ValueError, tx, args=["slice step cannot be zero"]
+                    )
+                # Slicing a tuple gives a new local, not sourced from self.
+                mutation_type = ValueMutationNew() if self.mutation_type else None
+                return self._new_tuple(self.items[index], mutation_type=mutation_type)
+            else:
+                raise_type_error(
+                    tx,
+                    f"{self.python_type_name()} indices must be integers or slices, "
+                    f"not {arg.python_type_name()}",
+                )
         if pyindex_check(maybe_get_python_type(arg)):
-            index = pynumber_as_ssize_t(tx, arg).as_python_constant()
-            try:
-                return self.items[index]
-            except IndexError:
-                raise_observed_exception(
-                    IndexError, tx, args=["tuple index out of range"]
-                )
-        elif pyslice_check(arg):
-            index = arg.as_index_slice(tx)
-            if index.step == 0:
-                raise_observed_exception(
-                    ValueError, tx, args=["slice step cannot be zero"]
-                )
-            # Slicing a tuple gives a new local, not sourced from self.
-            mutation_type = ValueMutationNew() if self.mutation_type else None
-            return self._new_tuple(self.items[index], mutation_type=mutation_type)
-        else:
+            i = pynumber_as_ssize_t(tx, arg)
+            return self.sq_item_impl(tx, ir.wrap_index(tx, i, ir.tuple_len(tx, self)))
+        if not pyslice_check(arg):
             raise_type_error(
-                tx,
-                f"{self.python_type_name()} indices must be integers or slices, "
-                f"not {arg.python_type_name()}",
+                tx, f"tuple indices must be integers or slices, not {arg.python_type_name()}"
             )
+        if not all(item.is_python_constant() for item in arg.items):  # type: ignore[attr-defined]
+            tx.ir_builder.unsupported("tuple slice with a non-constant slice")
+            items = self.items[arg.as_index_slice(tx)]  # type: ignore[attr-defined]
+            return TupleVariable(items, mutation_type=ValueMutationNew())
+        items = ir.tuple_slice(tx, self, arg)
+        return TupleVariable(items, mutation_type=ValueMutationNew())
 
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
@@ -142,6 +156,8 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         return list(self.items)
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if config.enable_inline_cache:
+            return ir.tuple_len(tx, self)
         return VariableTracker.build(tx, len(self.items))
 
     mp_length_impl = sq_length_impl
@@ -169,27 +185,33 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         tx: "InstructionTranslatorBase",
         key: VariableTracker,
     ) -> VariableTracker:
-        # tupleitem: https://github.com/python/cpython/blob/62a6e898e01/Objects/tupleobject.c#L421-L430
-        # No negative index here: PySequence_GetItem adds the length first.
-        index = key.as_python_constant()
-        if not 0 <= index < len(self.items):
+        # tupleitem: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L421-L430
+        if config.enable_inline_cache:
+            return ir.tuple_get(tx, self, key)
+        # No negative index here: tuplesubscript adds the length first.
+        i = key.as_python_constant()
+        if not 0 <= i < len(self.items):
             raise_observed_exception(IndexError, tx, args=["tuple index out of range"])
-        return self.items[index]
+        return self.items[i]
 
     def sq_repeat_impl(
         self,
         tx: "InstructionTranslatorBase",
         count: VariableTracker,
     ) -> VariableTracker:
-        # tuplerepeat: an exact tuple returns itself for n == 1 or when empty.
-        n = count.as_python_constant()
-        if pytuple_checkexact(self) and (n == 1 or not self.items):
-            return self
-        try:
-            new_items = self.items * n
-        except (MemoryError, OverflowError) as e:
-            raise_observed_exception(type(e), tx, args=list(e.args))
-        return self._new_tuple(new_items)
+        # tuplerepeat: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L488-L536
+        if not config.enable_inline_cache:
+            # tuplerepeat: an exact tuple returns itself for n == 1 or when empty.
+            n = count.as_python_constant()
+            if pytuple_checkexact(self) and (n == 1 or not self.items):
+                return self
+            try:
+                new_items = self.items * n
+            except (MemoryError, OverflowError) as e:
+                raise_observed_exception(type(e), tx, args=list(e.args))
+            return self._new_tuple(new_items)
+        items = ir.tuple_repeat(tx, self, count)
+        return TupleVariable(items, mutation_type=ValueMutationNew())
 
     def tuple_index(
         self,
@@ -249,8 +271,9 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.3/Objects/tupleobject.c#L1101-L1117
-        # noqa: RVT001
-        return TupleIteratorVariable(self.items, mutation_type=ValueMutationNew())
+        return TupleIteratorVariable(  # noqa: RVT001
+            list(self.items), mutation_type=ValueMutationNew()
+        )
 
     def tp_new_impl(
         self,
@@ -297,6 +320,10 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         other: VariableTracker,
     ):
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L441-L486 (tuple_concat)
+        if config.enable_inline_cache and type(other) is TupleVariable:
+            items = ir.tuple_concat(tx, self, other)
+            return TupleVariable(items, mutation_type=ValueMutationNew())
+
         if len(self.items) == 0 and pytuple_checkexact(other):
             return other
 
@@ -306,7 +333,7 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
                 f"can only concatenate tuple (not '{other.python_type_name()}') to tuple",
             )
 
-        right = unpack_iterable(tx, other)
+        right = tuple(unpack_iterable(tx, other))
         if not right and pytuple_checkexact(self):
             return self
 

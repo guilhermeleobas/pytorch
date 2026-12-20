@@ -24,7 +24,7 @@ import sys
 import types
 import unittest
 from collections.abc import Callable, Generator, Sequence
-from typing import Any, overload, TypeVar
+from typing import Any, overload, TYPE_CHECKING, TypeVar
 from typing_extensions import ParamSpec
 from unittest.mock import patch
 
@@ -44,6 +44,10 @@ from .bytecode_transformation import (
 from .guards import CheckFunctionManager, GuardedCode
 from .types import ConvertFrameReturn, DynamoFrameType, wrap_guarded_code
 from .utils import CompileCounterInt, same
+
+
+if TYPE_CHECKING:
+    from .ir.recordgraph import RecordGraph
 
 
 np: types.ModuleType | None = None
@@ -384,6 +388,70 @@ def empty_line_normalizer(code: str) -> str:
     """
     normal_code = re.sub(r"[\r\n]+", "\n", code)
     return normal_code
+
+
+def trace_protocol_ir(  # type: ignore[no-untyped-def]
+    proto, *values, extra=()
+) -> "RecordGraph":
+    """The IR graph of proto(tx, *vts, *extra), where vts are the VTs of values.
+    If proto raises an observed exception, a graph break (Unsupported) or
+    MissingNodes (a path with no IR ops yet), the last node is
+    `raise <Error>`.
+
+    Each value is a constant local of a compiled function, so it is a
+    sourceless VT.
+    """
+    from .comptime import comptime
+    from .exc import ObservedException, Unsupported
+    from .ir import builder, recordgraph
+    from .ir.node import MissingNodes
+
+    names = [f"a{i}" for i in range(len(values))]
+    body = "".join(f"    {n} = {v!r}\n" for n, v in zip(names, values))
+    # cb is a torch._dynamo function, which Dynamo does not trace: call it
+    # from a lambda made in the traced frame (a global, as comptime functions
+    # must not have free variables).
+    ns: dict[str, Any] = {"comptime": comptime}
+    exec(f"def f():\n{body}    comptime(lambda ctx: cb(ctx))\n", ns)
+    graphs: list[recordgraph.RecordGraph] = []
+
+    def cb(ctx):
+        tx = ctx._ComptimeContext__tx
+        vts = [tx.symbolic_locals[n] for n in names]
+        graph = recordgraph.RecordGraph()
+        try:
+            builder.record(tx, vts, lambda: proto(tx, *vts, *extra), graph)
+        except (ObservedException, Unsupported, MissingNodes):
+            pass
+        graphs.append(graph)
+
+    ns["cb"] = cb
+    reset()
+    with config.patch(enable_inline_cache=True):
+        torch.compile(ns["f"], backend="eager", fullgraph=True)()
+    return graphs[0]
+
+
+def replay_values(graph: "RecordGraph", *values: Any) -> Any:
+    """graph.replay on the VTs of values (a constant VT for a primitive, a
+    TupleVariable for a tuple). Gives the result as a value."""
+    from .variables import ConstantVariable, TupleVariable
+
+    def box(v: Any) -> Any:
+        if type(v) is tuple:
+            return TupleVariable([box(i) for i in v])
+        return ConstantVariable.create(v)
+
+    def value(r: Any) -> Any:
+        if isinstance(r, ConstantVariable):
+            return r.value
+        if isinstance(r, TupleVariable):
+            r = r.items
+        if type(r) in (tuple, list):
+            return tuple(map(value, r))
+        return r
+
+    return value(graph.replay(*map(box, values)))
 
 
 def standard_test(
