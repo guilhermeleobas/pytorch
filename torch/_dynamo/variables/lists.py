@@ -17,6 +17,7 @@ variable tracking system.
 import collections
 import operator
 import sys
+from collections.abc import Sequence
 from typing import Any, NoReturn, Optional, TYPE_CHECKING
 
 import torch
@@ -42,6 +43,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
+from ..ir import ir
 from ..utils import (
     _unpack_fast_types,
     check_positional,
@@ -2006,8 +2008,67 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
 
 
 class TupleVariable(BaseListVariable):  # noqa: RVT001
+    """A tuple. items is a Python tuple of the item VTs."""
+
     # PyTuple_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L846
     _cpython_type = tuple
+
+    def __init__(self, items: Sequence[VariableTracker], **kwargs: Any) -> None:
+        super().__init__(list(items), **kwargs)
+        # tuple() of a tuple is the same object: an op result stays the items.
+        self.items: tuple[VariableTracker, ...] = tuple(items)  # type: ignore[assignment]
+
+    def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if config.enable_inline_cache:
+            return ir.tuple_len(tx, self)
+        return super().sq_length_impl(tx)
+
+    mp_length_impl = sq_length_impl
+
+    def getitem_const(
+        self, tx: "InstructionTranslatorBase", arg: VariableTracker
+    ) -> VariableTracker:
+        # tuplesubscript: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L783-L826
+        if not config.enable_inline_cache:
+            return super().getitem_const(tx, arg)
+        if pyindex_check(maybe_get_python_type(arg)):
+            i = pynumber_as_ssize_t(tx, arg)
+            return self.sq_item_impl(tx, ir.wrap_index(tx, i, ir.tuple_len(tx, self)))
+        if not pyslice_check(arg):
+            raise_type_error(
+                tx, f"tuple indices must be integers or slices, not {arg.python_type_name()}"
+            )
+        if not all(item.is_python_constant() for item in arg.items):  # type: ignore[attr-defined]
+            tx.ir_builder.unsupported("tuple slice with a non-constant slice")
+            items = self.items[arg.as_index_slice(tx)]  # type: ignore[attr-defined]
+            return TupleVariable(items, mutation_type=ValueMutationNew())
+        items = ir.tuple_slice(tx, self, arg)
+        return TupleVariable(items, mutation_type=ValueMutationNew())
+
+    def sq_repeat_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        count: VariableTracker,
+    ) -> VariableTracker:
+        # tuplerepeat: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L488-L536
+        if not config.enable_inline_cache:
+            return super().sq_repeat_impl(tx, count)
+        items = ir.tuple_repeat(tx, self, count)
+        return TupleVariable(items, mutation_type=ValueMutationNew())
+
+    def sq_item_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: VariableTracker,
+    ) -> VariableTracker:
+        # tupleitem: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L421-L430
+        if config.enable_inline_cache:
+            return ir.tuple_get(tx, self, key)
+        # No negative index here: tuplesubscript adds the length first.
+        i = key.as_python_constant()
+        if not 0 <= i < len(self.items):
+            raise_observed_exception(IndexError, tx, args=["tuple index out of range"])
+        return self.items[i]
 
     def tp_richcompare_impl(
         self,
@@ -2040,8 +2101,9 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.3/Objects/tupleobject.c#L1101-L1117
-        # noqa: RVT001
-        return TupleIteratorVariable(self.items, mutation_type=ValueMutationNew())
+        return TupleIteratorVariable(  # noqa: RVT001
+            list(self.items), mutation_type=ValueMutationNew()
+        )
 
     def tp_new_impl(
         self,
@@ -2088,6 +2150,10 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         other: VariableTracker,
     ):
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L441-L486 (tuple_concat)
+        if config.enable_inline_cache and type(other) is TupleVariable:
+            items = ir.tuple_concat(tx, self, other)
+            return TupleVariable(items, mutation_type=ValueMutationNew())
+
         if len(self.items) == 0 and pytuple_checkexact(other):
             return other
 
@@ -2097,7 +2163,7 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
                 f"can only concatenate tuple (not '{other.python_type_name()}') to tuple",
             )
 
-        right = unpack_iterable(tx, other)
+        right = tuple(unpack_iterable(tx, other))
         if not right and pytuple_checkexact(self):
             return self
 

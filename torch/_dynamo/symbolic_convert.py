@@ -126,6 +126,7 @@ from .exc import (
 )
 from .funcname_cache import get_funcname
 from .guards import GuardBuilder, install_guard, strip_local_scope
+from .ir.builder import IRBuilder
 from .output_graph import (
     CodeOptions,
     GraphCompileReason,
@@ -1349,6 +1350,8 @@ class InstructionTranslatorBase(
     debug_locals: list[tuple[VariableTracker, list[VariableTracker]]]
     package: CompilePackage | None
     latest_bytecode_queue: deque[str]
+    # Records the IR of the bytecode instruction that runs (ir/builder.py).
+    ir_builder: IRBuilder
     # Store the latest bytecode before graph_break() call by user
 
     def mark_inconsistent_side_effects(self) -> None:
@@ -3256,7 +3259,7 @@ class InstructionTranslatorBase(
         if not all(isinstance(k, str) for k in kwargsvars):
             exc.raise_type_error(self, "keywords must be strings")
         # pyrefly: ignore [bad-argument-type, unbound-name]
-        self.call_function(fn, argsvars.items, kwargsvars)
+        self.call_function(fn, list(argsvars.items), kwargsvars)
 
     def LOAD_METHOD_SUPER(self, inst: Instruction) -> None:
         self.CALL_FUNCTION(dataclasses.replace(inst, argval=2))
@@ -5472,6 +5475,7 @@ class InstructionTranslatorBase(
         self.accept_prefix_inst = True
         self.prefix_insts = []
         self.exn_vt_stack = exn_vt_stack
+        self.ir_builder = IRBuilder(self)
         self.latest_bytecode_queue = deque(maxlen=20)
         self._source_location_cache: dict[
             int, tuple[Instruction, SourceLocation | None]

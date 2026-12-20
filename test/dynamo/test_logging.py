@@ -1702,6 +1702,7 @@ exclusions = {
     "onnx_diagnostics",
     "guards",
     "verbose_guards",
+    "dynamo_ir",
     "sym_node",
     "export",
     "trace_shape_events",
