@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import os
 import threading
 import typing
 import weakref
@@ -968,6 +969,9 @@ class MetaConverter(Generic[_TensorT]):
 
     def set_storage_memo(self, s: MetaStorageDesc, v: torch.UntypedStorage) -> None:
         self.storage_memo[s.id] = v
+
+    def set_storage_memo_id(self, sid: MetaStorageId, v: torch.UntypedStorage) -> None:
+        self.storage_memo[sid] = v
 
     def meta_storage(
         self,
@@ -2360,6 +2364,95 @@ class MetaConverter(Generic[_TensorT]):
 
         return self._checked_get_tensor_memo(t)
 
+    def _fast_static_leaf(
+        self,
+        t: torch.Tensor,
+        shape_env: ShapeEnv | None,
+        callback: _MetaTensorCallback[_TensorT],
+        symbolic_context: SymbolicContext | None,
+        trace: bool,
+    ) -> _TensorT | None:
+        """The fake of a plain dense leaf with static sizes and a storage not
+        seen before (a typical parameter), made with the same memo updates as
+        meta_tensor but without describing the tensor. None: use meta_tensor."""
+        from torch.fx.experimental.symbolic_shapes import (
+            DimDynamic,
+            StatelessSymbolicContext,
+        )
+
+        if (
+            self.copy_data
+            or type(t) not in (torch.Tensor, torch.nn.Parameter)
+            or t.layout != torch.strided
+            or t.device.type not in ("cpu", "cuda")
+            or t.is_quantized
+            or t.is_mkldnn
+            or t._is_view()
+            or not t.is_leaf
+            or t.grad is not None
+            or t.is_conj()
+            or t.is_neg()
+            or t.is_inference()
+            or torch.is_inference_mode_enabled()
+            or t.storage_offset() != 0
+            or getattr(t, "_dynamo_hint_overrides", None)
+            or torch._C._maybe_get_fake_mode(t) is not None
+            or torch._is_functional_tensor(t)
+            or is_functorch_wrapped_tensor(t)
+            or peek_interpreter_stack() is not None
+            or torch._C._dispatch_tls_is_dispatch_key_included(
+                torch._C.DispatchKey.Functionalize
+            )
+            or torch._C._dispatch_tls_local_exclude_set().has(
+                torch._C.DispatchKey.Python
+            )
+        ):
+            return None
+        if trace and _trace_enabled():
+            return None
+        if shape_env is not None:
+            ctx = symbolic_context
+            ndim = t.dim()
+            if (
+                not isinstance(ctx, StatelessSymbolicContext)
+                or len(ctx.dynamic_sizes) != ndim
+                or any(d is not DimDynamic.STATIC for d in ctx.dynamic_sizes)
+                or any(c is not None for c in (ctx.constraint_sizes or ()))
+                or any(
+                    d is not DimDynamic.INFER_STRIDE
+                    for d in (ctx.dynamic_strides or ())
+                )
+                or any(c is not None for c in (ctx.constraint_strides or ()))
+                or any(ctx.specialize_on or ())
+                or ctx.view_base_context is not None
+                or ctx.shape_ids is not None
+                or ctx.unbacked_bounds is not None
+            ):
+                return None
+        storage = t.untyped_storage()
+        nbytes = storage.nbytes()
+        if nbytes == 0:
+            return None
+        tid = self.describer.get_tensor_id(t)
+        sid = self.describer.get_storage_id(storage)
+        if tid in self.tensor_memo or sid in self.storage_memo:
+            return None
+
+        self.arg_cnt += 1
+        size, stride, dtype = t.size(), t.stride(), t.dtype
+        r = callback(
+            lambda: torch.empty_strided(size, stride, dtype=dtype, device="meta"),
+            device=t.device,
+        )
+        if t.requires_grad:
+            r.requires_grad = True
+        r_storage = r.untyped_storage()
+        if r_storage.nbytes() < nbytes:
+            r_storage.resize_(nbytes)
+        self.set_storage_memo_id(sid, r_storage)
+        self.tensor_memo[tid] = r
+        return r
+
     def __call__(
         self,
         t: torch.Tensor,
@@ -2414,6 +2507,13 @@ class MetaConverter(Generic[_TensorT]):
         if source is None:
             trace = False
 
+        if _FAST_STATIC_LEAF:
+            r = self._fast_static_leaf(t, shape_env, callback_, symbolic_context, trace)
+            if r is not None:
+                if type(t) is torch.nn.Parameter:
+                    r._is_param = True
+                return r
+
         # Describe the tensor.  NB: do NOT disable ambient modes, we may need
         # to query them when figuring out what to put in here
         t_desc = self.describer.describe_tensor(t, trace=trace)
@@ -2464,6 +2564,17 @@ class MetaConverter(Generic[_TensorT]):
 
         # TODO: return the description for later
         return r
+
+
+# Skip describe_tensor/meta_tensor for plain static leaves
+# (TORCH_FAST_STATIC_LEAF=0 to turn off).
+_FAST_STATIC_LEAF = os.environ.get("TORCH_FAST_STATIC_LEAF", "1") == "1"
+
+
+def _trace_enabled() -> bool:
+    from torch._logging._internal import trace_log
+
+    return bool(trace_log.handlers)
 
 
 import torch._prims_common as utils
