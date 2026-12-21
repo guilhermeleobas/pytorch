@@ -10,6 +10,7 @@
 #include <torch/csrc/dynamo/eval_frame.h>
 #include <torch/csrc/dynamo/eval_frame_cpp.h>
 #include <torch/csrc/dynamo/extra_state.h>
+#include <torch/csrc/dynamo/fast_paths.h>
 #include <torch/csrc/dynamo/guards.h>
 #include <torch/csrc/dynamo/python_compiled_autograd.h>
 #include <torch/csrc/utils/python_numbers.h>
@@ -480,6 +481,11 @@ void initDynamoBindings(PyObject* torch) {
   PyObject* guards = torch_c_dynamo_guards_init();
   TORCH_CHECK_PYTHON(
       guards != nullptr && PyModule_AddObject(dynamo, "guards", guards) == 0);
+
+  PyObject* fast_paths = torch_c_dynamo_fast_paths_init();
+  TORCH_CHECK_PYTHON(
+      fast_paths != nullptr &&
+      PyModule_AddObject(dynamo, "fast_paths", fast_paths) == 0);
 
   PyObject* compiled_autograd = torch_c_dynamo_compiled_autograd_init();
   TORCH_CHECK_PYTHON(

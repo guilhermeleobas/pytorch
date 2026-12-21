@@ -2,6 +2,7 @@ from . import (  # noqa: F401
     bytecode_tracing_timed,
     compiled_autograd,
     eval_frame,
+    fast_paths,
     guards,
 )
 

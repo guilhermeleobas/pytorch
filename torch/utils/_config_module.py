@@ -9,6 +9,7 @@ import keyword
 import math
 import os
 import pickle
+import sys
 import tokenize
 import unittest
 from collections.abc import Callable
@@ -47,6 +48,28 @@ T = TypeVar("T", bound=int | float | bool | str | list | set | tuple | dict | No
 
 
 _UNSET_SENTINEL = object()
+
+# Set by enable_fast_getattro: gives a ConfigModule subclass a C attribute lookup.
+_fast_getattro_installer: Callable[[type], None] | None = None
+
+
+def enable_fast_getattro(
+    install_c: Callable[[type, object, tuple[type, ...]], bool],
+) -> None:
+    """Read config entries in C (install_c, from torch._C) for every config
+    module, now and later."""
+    global _fast_getattro_installer
+
+    def installer(cls: type) -> None:
+        # Only the plain lookup: a subclass with its own __getattr__ (the
+        # implication modules) keeps it.
+        if cls.__getattr__ is ConfigModule.__getattr__:  # type: ignore[attr-defined]
+            install_c(cls, _UNSET_SENTINEL, _IMMUTABLE_CONFIG_TYPES)
+
+    _fast_getattro_installer = installer
+    for m in list(sys.modules.values()):
+        if isinstance(m, ConfigModule):
+            installer(type(m))
 
 
 @dataclass(kw_only=True)
@@ -282,6 +305,8 @@ def install_config_module(module: ModuleType) -> None:
 
     visit(module, module, "")
     module._config = config  # type: ignore[attr-defined]
+    if _fast_getattro_installer is not None:
+        _fast_getattro_installer(ConfigModuleInstance)
     module._compile_ignored_keys = compile_ignored_keys  # type: ignore[attr-defined]
     if any(entry.implies for entry in config.values()):
 

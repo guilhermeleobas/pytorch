@@ -8,6 +8,7 @@ compiled backends to get the best of both worlds: usability and performance. Thi
 seamlessly optimize PyTorch programs, including those using modern Python features.
 """
 
+import os
 import sys
 
 import torch
@@ -21,6 +22,15 @@ from . import (
     functional_export,
     resume_execution,
 )
+
+
+# Read config module entries in C (TORCH_FAST_CONFIG_GETATTR=0 to turn off).
+if os.environ.get("TORCH_FAST_CONFIG_GETATTR", "1") == "1":
+    from torch._C._dynamo import fast_paths as _fast_paths
+    from torch.utils import _config_module
+
+    _config_module.enable_fast_getattro(_fast_paths.install_config_getattro)
+
 from .backends.registry import list_backends, lookup_backend, register_backend
 from .callback import callback_handler, on_compile_end, on_compile_start
 from .code_context import code_context

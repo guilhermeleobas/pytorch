@@ -28,6 +28,7 @@ import itertools
 import linecache
 import logging
 import operator
+import os
 import re
 import sys
 import time
@@ -60,7 +61,7 @@ import torch.distributed as dist
 import torch.nn
 import torch.utils._pytree as pytree
 from torch import fx, Tensor
-from torch._C._dynamo import guards
+from torch._C._dynamo import fast_paths, guards
 from torch._dynamo import graph_break_hints
 from torch._dynamo.exc import ShortenTraceback, TensorifyScalarRestartAnalysis
 from torch._guards import (
@@ -218,6 +219,12 @@ if TYPE_CHECKING:
     from torch._dynamo.variables.functions import LocalGeneratorObjectVariable
     from torch._inductor import _CudagraphAnnotation
     from torch.multiprocessing.reductions import StorageWeakRef
+
+# Build the create_proxy stack_trace cache key in C (TORCH_FAST_STACK_KEY=0 to
+# turn off; TORCH_CHECK_STACK_KEY=1 compares it with the Python key on every
+# cache miss).
+_FAST_STACK_KEY = os.environ.get("TORCH_FAST_STACK_KEY", "1") == "1"
+_CHECK_STACK_KEY = os.environ.get("TORCH_CHECK_STACK_KEY", "0") == "1"
 
 log = logging.getLogger(__name__)
 graph_tabular_log = torch._logging.getArtifactLogger(__name__, "graph")
@@ -4794,6 +4801,15 @@ class SubgraphTracer(fx.Tracer):
                         )
                     ]
 
+        if "stack_trace" not in rv.node.meta and _FAST_STACK_KEY:
+            # The cache key built in C; a miss builds the frames in Python below.
+            fast_key = fast_paths.stack_trace_key(
+                tx, uninteresting_files(), linecache.cache, linecache.getline
+            )
+            stack_trace = self.stack_trace_cache.get(fast_key)
+            if stack_trace is not None and not _CHECK_STACK_KEY:
+                rv.node.stack_trace = stack_trace
+
         if "stack_trace" not in rv.node.meta:
             frame_summaries: list[traceback.FrameSummary] = []
             while tx:
@@ -4841,6 +4857,8 @@ class SubgraphTracer(fx.Tracer):
                     )
                 )
             cache_key = tuple(frame_keys)
+            if _FAST_STACK_KEY and _CHECK_STACK_KEY and cache_key != fast_key:
+                raise AssertionError(f"stack_trace_key: {fast_key} != {cache_key}")
             stack_trace = self.stack_trace_cache.get(cache_key)
             if stack_trace is None:
                 # official from_list stub doesn't have new-style type
