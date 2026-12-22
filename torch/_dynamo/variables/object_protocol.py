@@ -48,7 +48,7 @@ from ..exc import (
     unimplemented,
 )
 from ..guards import GuardBuilder, install_guard
-from ..ir import ir, cache
+from ..ir import cache, ir
 from ..source import (
     AttrSource,
     DictGetItemSource,
@@ -549,7 +549,7 @@ def pyiter_send(
         return iter_.call_method(tx, "send", [arg], {})
 
 
-@cache.ir_cached
+@cache.m_cached
 def pymapping_size(
     tx: "InstructionTranslatorBase", obj: "VariableTracker"
 ) -> "VariableTracker":
@@ -563,7 +563,7 @@ def pymapping_size(
     raise_type_error(tx, f"object of type '{obj.python_type_name()}' has no len()")
 
 
-@cache.ir_cached
+@cache.m_cached
 def generic_size(
     tx: "InstructionTranslatorBase", obj: "VariableTracker"
 ) -> "VariableTracker":
@@ -792,7 +792,7 @@ def pyobject_format(
     return result
 
 
-@cache.ir_cached
+@cache.m_cached
 def generic_getitem(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
@@ -836,7 +836,7 @@ def generic_getitem(
     raise_type_error(tx, f"'{obj_type.__name__}' object is not subscriptable")
 
 
-@cache.ir_cached
+@cache.m_cached
 def pysequence_getitem(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
@@ -854,11 +854,10 @@ def pysequence_getitem(
     if sq_item is not None:
         # Negative index wrapping (abstract.c L2175-2183)
         if isinstance(index, ConstantVariable):
-            if config.enable_inline_cache:
-                if issubclass(index.python_type(), int):
-                    if obj.tp_as_sequence.sq_length is not None:
-                        n = obj.sq_length_impl(tx)
-                        index = ir.wrap_index(tx, index, n)
+            if config.enable_method_specialization:
+                if obj.tp_as_sequence.sq_length is not None:
+                    n = obj.sq_length_impl(tx)
+                    index = ir.wrap_index(tx, ir.unbox(index), ir.unbox(n))
             else:
                 index_val = index.as_python_constant()
                 if isinstance(index_val, int) and index_val < 0:
@@ -875,7 +874,7 @@ def pysequence_getitem(
     raise_type_error(tx, f"'{obj.python_type_name()}' object does not support indexing")
 
 
-@cache.ir_cached
+@cache.m_cached(store=True)
 def pysequence_setitem(
     tx: "InstructionTranslatorBase",
     s: VariableTracker,
@@ -887,17 +886,18 @@ def pysequence_setitem(
     if sq_ass_item is not None:
         # Negative index wrapping (abstract.c L1944-1952)
         if isinstance(i, ConstantVariable):
-            if config.enable_inline_cache:
-                if issubclass(i.python_type(), int):
-                    if s.tp_as_sequence.sq_length is not None:
-                        length = s.sq_length_impl(tx)
-                        i = ir.wrap_index(tx, i, length)
+            if config.enable_method_specialization:
+                if s.tp_as_sequence.sq_length is not None:
+                    length = s.sq_length_impl(tx)
+                    i = ir.wrap_index(tx, ir.unbox(i), ir.unbox(length))
             else:
                 index_val = i.as_python_constant()
                 if isinstance(index_val, int) and index_val < 0:
                     if s.tp_as_sequence.sq_length is not None:
                         length = s.sq_length_impl(tx)
-                        i = ConstantVariable.create(index_val + length.as_python_constant())
+                        i = ConstantVariable.create(
+                            index_val + length.as_python_constant()
+                        )
         return s.sq_ass_item_impl(tx, i, o)
 
     if s.tp_as_mapping.mp_ass_subscript is not None:
@@ -908,6 +908,7 @@ def pysequence_setitem(
     )
 
 
+@cache.m_cached(store=True)
 def generic_setitem(
     tx: "InstructionTranslatorBase",
     o: VariableTracker,
@@ -932,7 +933,7 @@ def generic_setitem(
     )
 
 
-@cache.ir_cached
+@cache.m_cached(store=True)
 def pysequence_delitem(
     tx: "InstructionTranslatorBase",
     s: VariableTracker,
@@ -943,11 +944,10 @@ def pysequence_delitem(
     sq_ass_item = s.tp_as_sequence.sq_ass_item
     if sq_ass_item is not None:
         if isinstance(i, ConstantVariable):
-            if config.enable_inline_cache:
-                if issubclass(i.python_type(), int):
-                    if s.tp_as_sequence.sq_length is not None:
-                        length = s.sq_length_impl(tx)
-                        i = ir.wrap_index(tx, i, length)
+            if config.enable_method_specialization:
+                if s.tp_as_sequence.sq_length is not None:
+                    length = s.sq_length_impl(tx)
+                    i = ir.wrap_index(tx, ir.unbox(i), ir.unbox(length))
             else:
                 idx = i.as_python_constant()
                 if idx < 0:
@@ -964,6 +964,7 @@ def pysequence_delitem(
     )
 
 
+@cache.m_cached(store=True)
 def generic_delitem(
     tx: "InstructionTranslatorBase",
     o: VariableTracker,
@@ -1003,7 +1004,7 @@ def pylong_copy(obj: VariableTracker) -> VariableTracker:
     return ConstantVariable.create(int.__int__(obj.as_python_constant()))
 
 
-@cache.ir_cached
+@cache.m_cached
 def pynumber_int(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1080,7 +1081,7 @@ def pylong_from_base(
         raise_observed_exception(ValueError, tx, args=list(e.args))
 
 
-@cache.ir_cached
+@cache.m_cached
 def pynumber_float(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1229,7 +1230,7 @@ def pylong_as_ssize_t(tx: "InstructionTranslatorBase", obj: VariableTracker) -> 
     return val
 
 
-@cache.ir_cached
+@cache.m_cached
 def pynumber_as_ssize_t(
     tx: "InstructionTranslatorBase",
     item: VariableTracker,
@@ -1238,7 +1239,7 @@ def pynumber_as_ssize_t(
     """Mirrors PyNumber_AsSsize_t: _PyNumber_Index(item) then PyLong_AsSsize_t.
 
     On overflow (value outside the Py_ssize_t range) CPython remaps the
-    OverflowError to `err`.
+    OverflowError to `err`, or clips to the Py_ssize_t bounds when err is None.
 
     https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Objects/abstract.c#L1469
     """
@@ -1248,10 +1249,10 @@ def pynumber_as_ssize_t(
 
     # PyLong_AsSsize_t: a symbolic int must be specialized to a concrete
     # ssize_t (with guard) to be usable as a C index.
-    if config.enable_inline_cache:
-        if isinstance(value, SymNodeVariable):
-            value = ConstantVariable.create(value.evaluate_expr(tx.output))
-        return ir.pynumber_as_ssize_t(tx, value, err)
+    # The op's message names 'int': the item's VT type (part of the cache key)
+    # says its type is exactly int or bool.
+    if config.enable_method_specialization:
+        return ir.pynumber_as_ssize_t(tx, ir.unbox(value), err)
 
     if isinstance(value, SymNodeVariable):
         val = value.evaluate_expr(tx.output)
@@ -1307,7 +1308,7 @@ def _pynumber_index(
     return result
 
 
-@cache.ir_cached
+@cache.m_cached
 def pynumber_index(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1318,8 +1319,10 @@ def pynumber_index(
     result = _pynumber_index(tx, obj)
     # Only a ConstantVariable has an unbox; an int subclass held by another VT
     # (an IntEnum member) folds.
-    if config.enable_inline_cache and isinstance(result, ConstantVariable):
-        return result if result.python_type() is int else ir.int_index(tx, result)
+    if config.enable_method_specialization:
+        if result.python_type() is int:
+            return result
+        return ir.int_index(tx, ir.unbox(result))
     if result.python_type() is not int:
         result = ConstantVariable.create(int.__index__(result.as_python_constant()))
     return result
@@ -1376,7 +1379,7 @@ def pyiter_next_or_none(
         return None
 
 
-@cache.ir_cached
+@cache.m_cached
 def pynumber_negative(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1399,7 +1402,7 @@ def pynumber_negative(
     )
 
 
-@cache.ir_cached
+@cache.m_cached
 def pynumber_positive(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1422,7 +1425,7 @@ def pynumber_positive(
     )
 
 
-@cache.ir_cached
+@cache.m_cached
 def pynumber_absolute(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1451,7 +1454,7 @@ def vt_is_iterable(obj: VariableTracker) -> bool:
     return obj.tp_iter is not None or pysequence_check(T)
 
 
-@cache.ir_cached
+@cache.m_cached
 def pynumber_invert(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1657,6 +1660,7 @@ def binary_op1(
     return ConstantVariable.create(NotImplemented)
 
 
+@cache.m_cached
 def binary_op(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -1674,6 +1678,7 @@ def binary_op(
     return result
 
 
+@cache.m_cached
 def ternary_op(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -1739,6 +1744,7 @@ def ternary_op(
         )
 
 
+@cache.m_cached
 def ternary_iop(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -1793,6 +1799,7 @@ def binary_iop1(
     return binary_op1(tx, v, w, op_slot)
 
 
+@cache.m_cached
 def binary_iop(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -1813,7 +1820,7 @@ def binary_iop(
 
 
 # add / inplace add needs special handling
-@cache.ir_cached
+@cache.m_cached
 def pynumber_add(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -1831,7 +1838,7 @@ def pynumber_add(
     binop_type_error(tx, v, w, "+")
 
 
-@cache.ir_cached
+@cache.m_cached
 def pynumber_inplace_add(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -1864,7 +1871,7 @@ def pynumber_inplace_add(
 # ---------------------------------------------------------------------------
 
 
-@cache.ir_cached
+@cache.m_cached
 def pysequence_repeat(
     tx: "InstructionTranslatorBase",
     seq: VariableTracker,
@@ -1887,7 +1894,7 @@ def pysequence_repeat(
     return seq.sq_repeat_impl(tx, count)
 
 
-@cache.ir_cached
+@cache.m_cached
 def pysequence_inplace_repeat(
     tx: "InstructionTranslatorBase",
     seq: VariableTracker,
@@ -1908,7 +1915,7 @@ def pysequence_inplace_repeat(
     return seq.sq_inplace_repeat_impl(tx, count)
 
 
-@cache.ir_cached
+@cache.m_cached
 def pynumber_multiply(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -1937,7 +1944,7 @@ def pynumber_multiply(
     )
 
 
-@cache.ir_cached
+@cache.m_cached
 def pynumber_inplace_multiply(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -2262,6 +2269,7 @@ _OP_STR: dict[str, str] = {
 }
 
 
+@cache.m_cached
 def generic_richcompare(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -2393,6 +2401,7 @@ def generic_hash(
     return ConstantVariable.create(h)
 
 
+@cache.m_cached
 def pysequence_contains(
     tx: "InstructionTranslatorBase", obj: "VariableTracker", item: "VariableTracker"
 ) -> "VariableTracker":

@@ -350,7 +350,7 @@ def set_logs(
             Default: ``False``
 
         dynamo_ir (:class:`bool`):
-            Whether to emit the Dynamo IR fragment the inline cache records for
+            Whether to emit the Dynamo IR fragment the method specialization records for
             each bytecode instruction. Default: ``False``
 
         aot_graphs (:class:`bool`):
