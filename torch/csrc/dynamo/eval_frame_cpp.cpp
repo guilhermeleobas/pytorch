@@ -624,6 +624,7 @@ PyObject* dynamo__custom_eval_frame(
   py::object callback_result;
   FrameExecStrategy new_strategy;
   bool apply_to_code = false;
+  bool store = true;
   PyObject* guarded_code = nullptr;
   try {
     CRecursionLimitRAII tmp(tstate); // increase C recursion limit to the given
@@ -647,6 +648,7 @@ PyObject* dynamo__custom_eval_frame(
         callback_result.attr("frame_exec_strategy").cast<FrameExecStrategy>();
     apply_to_code = callback_result.attr("apply_to_code").cast<bool>();
     guarded_code = callback_result.attr("guarded_code").ptr();
+    store = callback_result.attr("store_guarded_code").cast<bool>();
   } catch (py::error_already_set& e) {
     // internal exception, returning here will leak the exception into user
     // code this is useful for debugging -- but we don't want it to happen
@@ -686,7 +688,8 @@ PyObject* dynamo__custom_eval_frame(
       apply_to_code,
       new_strategy,
       guarded_code,
-      backend);
+      backend,
+      store);
   if (!cache_hit.code.is_none()) {
     DEBUG_TRACE("create cache %s", get_frame_name(frame));
     // Re-enable custom behavior
