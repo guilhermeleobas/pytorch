@@ -279,9 +279,11 @@ suppress_errors = bool(os.environ.get("TORCHDYNAMO_SUPPRESS_ERRORS", False))
 # @compile_ignored[debug]
 replay_record_enabled = os.environ.get("TORCH_COMPILE_REPLAY_RECORD", "0") == "1"
 
-# Record and replay the Dynamo IR of functions decorated with @ir_cached
+# Record and replay the Dynamo IR of functions decorated with @m_cached
 # (torch/_dynamo/ir/cache.py), keyed on the types of their VT arguments.
-enable_inline_cache = os.environ.get("TORCH_DYNAMO_ENABLE_INLINE_CACHE", "0") == "1"
+enable_method_specialization = (
+    os.environ.get("TORCH_DYNAMO_ENABLE_METHOD_SPECIALIZATION", "0") == "1"
+)
 
 # Rewrite assert statement in python with torch._assert
 rewrite_assert_with_torch_assert = True

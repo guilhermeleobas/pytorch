@@ -5,12 +5,14 @@ Each test calls one protocol function on U* VTs and checks the instructions it
 records: the guards on the types and values it decided on, and the ops.
 """
 
+import collections
 import operator
 
 import torch._dynamo.test_case
+from torch._dynamo import variables
 from torch._dynamo.testing import replay_values as replay, trace_protocol_ir as trace
 from torch._dynamo.utils import counters
-from torch._dynamo.variables import object_protocol as op
+from torch._dynamo.variables import ConstantVariable, object_protocol as op
 from torch.testing._internal.common_utils import HardwareClassification
 
 
@@ -777,7 +779,70 @@ v7 = wrap_index(v4, v6)
         with self.assertRaises(IndexError):
             replay(rg, (1, 2, 3), 5)
 
-    @torch._dynamo.config.patch(enable_inline_cache=True)
+    @torch._dynamo.config.patch(enable_method_specialization=True)
+    def test_list_reads_replay(self):
+        # One graph per key serves lists of other lengths and indexes; a list
+        # read that is not an op (x in lst) stores no graph.
+        def fn(x, lst, i):
+            n = lst[i] + lst[-1] + len(lst) + len(lst[1:] + lst * 2)
+            return x + n + (3 in lst)
+
+        opt = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        for lst, i in (([1, 2, 3], 0), ([4, 5, 6, 7, 8], 2), ([9, 3], -1)):
+            self.assertEqual(opt(x, lst, i), fn(x, lst, i))
+        self.assertGreater(counters["m_cache"]["m_cache_hit"], 0)
+
+    @torch._dynamo.config.patch(enable_method_specialization=True)
+    def test_list_writes_replay(self):
+        # A stored write graph reports the mutation and changes the list on
+        # each replay.
+        def fn(x, lst, i):
+            for j in range(6):
+                lst[j % 3] = lst[(j + 1) % 3] + j
+            lst[i] = 7
+            lst += [i, i]
+            del lst[0]
+            lst[1:2] = [5, 6]
+            del lst[:1]
+            return x + lst[0] + len(lst)
+
+        x = torch.ones(1)
+        for lst, i in (([1, 2, 3], 1), ([4, 5, 6, 7], -2)):
+            a, b = list(lst), list(lst)
+            self.assertEqual(
+                torch.compile(fn, backend="eager", fullgraph=True)(x, a, i), fn(x, b, i)
+            )
+            self.assertEqual(a, b)
+        self.assertGreater(counters["m_cache"]["m_cache_hit"], 0)
+
+    @torch._dynamo.config.patch(enable_method_specialization=True)
+    def test_ordered_dict_and_list_iadd(self):
+        # The list += is a write: it runs every time.
+        def fn(x):
+            out = [x + 1]
+            d = collections.OrderedDict(k=1)
+            for s in ("a", "b", "c"):
+                out += [s, s]
+                out += [d["k"]]
+            return out
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_unbox(self):
+        one = ConstantVariable.create(1)
+        self.assertEqual(one.unbox(), 1)
+        for vt in (
+            variables.ListVariable([one]),
+            variables.TupleVariable([one]),
+        ):
+            self.assertIs(vt.unbox(), vt.items)
+        self.assertEqual(variables.SliceVariable([one]).unbox(), slice(None, 1, None))
+        with self.assertRaises(NotImplementedError):
+            variables.UserDefinedObjectVariable(object()).unbox()
+
+    @torch._dynamo.config.patch(enable_method_specialization=True)
     def test_tuple_getitem_overflow_is_observed(self):
         # The op raises a plain IndexError: user code must be able to catch it.
         t = (1, 2, 3)
@@ -852,7 +917,7 @@ v2 = input(stack[2])
 class CachedIRTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
-    def test_ir_cached_stores_a_graph(self):
+    def test_m_cached_stores_a_graph(self):
         # (protocol function, Python operation, values to record, values to replay)
         # Only tuples and constants: the other types have no IR ops yet.
         cases = [
@@ -883,12 +948,13 @@ class CachedIRTests(torch._dynamo.test_case.TestCase):
                 for args in (values, other):
                     self.assertEqual(replay(graph, *args), python(*args))
 
-    def test_ir_cached_tuple_slice(self):
+    def test_m_cached_tuple_slice(self):
+        # A slice VT is not supported (no unbox): no graph is stored.
         trace(op.generic_getitem, (1, 2, 3), slice(0, 2))
-        self.assertEqual(len(op.generic_getitem.cache), 1)
+        self.assertEqual(len(op.generic_getitem.cache), 0)
 
-    @torch._dynamo.config.patch(enable_inline_cache=True)
-    def test_ir_cached_hit_matches_eager(self):
+    @torch._dynamo.config.patch(enable_method_specialization=True)
+    def test_m_cached_hit_matches_eager(self):
         t = (3, 4, 5)
 
         def fn(x, i, a, b):
@@ -899,7 +965,7 @@ class CachedIRTests(torch._dynamo.test_case.TestCase):
         x = torch.ones(1)
         self.assertEqual(opt(x, 1, 2, 3), fn(x, 1, 2, 3))
         self.assertEqual(opt(x, -1, 7, -2), fn(x, -1, 7, -2))
-        self.assertGreater(counters["ir_cache"]["ir_cache_hit"], 0)
+        self.assertGreater(counters["m_cache"]["m_cache_hit"], 0)
 
 
 if __name__ == "__main__":

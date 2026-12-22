@@ -174,9 +174,9 @@ def _reset(*, reset_side_tables: bool) -> None:
         GenerationTracker.clear()
         TensorifyState.clear()
         torch._dynamo.utils.warn_once_cache.clear()
-        from .ir import cache as ir_cache
+        from .ir import cache as m_cache
 
-        ir_cache.clear_all()
+        m_cache.clear_all()
         torch._C._autograd._saved_tensors_hooks_set_tracing(False)
 
         # Reset cudagraph trees unconditionally since they are global state

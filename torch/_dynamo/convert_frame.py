@@ -1768,8 +1768,8 @@ def _compile(
             hooks.guard_export_fn(output.guards)
 
         result = wrap_guarded_code(guarded_code)
-        # The inline cache installs no guards, so compiled code is never reused.
-        result.store_guarded_code = not config.enable_inline_cache
+        # The method specialization installs no guards, so compiled code is never reused.
+        result.store_guarded_code = not config.enable_method_specialization
         return result, tracer_output
 
     metrics_context = get_metrics_context()
