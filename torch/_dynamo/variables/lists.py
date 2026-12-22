@@ -42,6 +42,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
+from ..ir import ir
 from ..utils import (
     _unpack_fast_types,
     check_positional,
@@ -349,6 +350,9 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         *VariableTracker._nonvar_fields,
     }
 
+    def unbox(self) -> list[VariableTracker]:
+        return self.items
+
     def __init__(
         self,
         items: list[VariableTracker],
@@ -397,29 +401,49 @@ class ListVariable(VariableTracker):  # noqa: RVT001
     def getitem_const(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
-        if pyindex_check(maybe_get_python_type(arg)):
-            index = pynumber_as_ssize_t(tx, arg).as_python_constant()
-            try:
-                return self.items[index]
-            except IndexError:
-                raise_observed_exception(
-                    IndexError, tx, args=["list index out of range"]
+        # list_subscript: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3689-L3710
+        if config.enable_method_specialization:
+            if pyindex_check(maybe_get_python_type(arg)):
+                i = pynumber_as_ssize_t(tx, arg)
+                return self.sq_item_impl(
+                    tx,
+                    ir.wrap_index(
+                        tx, ir.unbox(i), ir.unbox(ir.list_len(tx, ir.unbox(self)))
+                    ),
                 )
-        elif pyslice_check(arg):
-            index = arg.as_index_slice(tx)
-            if index.step == 0:
-                raise_observed_exception(
-                    ValueError, tx, args=["slice step cannot be zero"]
+            if not pyslice_check(arg):
+                raise_type_error(
+                    tx,
+                    f"list indices must be integers or slices, not {arg.python_type_name()}",
                 )
-            # Slicing a list gives a new local, not sourced from self.
-            mutation_type = ValueMutationNew() if self.mutation_type else None
-            return self._new_list(self.items[index], mutation_type=mutation_type)
-        else:
-            raise_type_error(
-                tx,
-                f"{self.python_type_name()} indices must be integers or slices, "
-                f"not {arg.python_type_name()}",
+            return ListVariable(
+                ir.list_slice(tx, ir.unbox(self), ir.unbox(arg)),
+                mutation_type=ValueMutationNew(),
             )
+        else:
+            if pyindex_check(maybe_get_python_type(arg)):
+                index = pynumber_as_ssize_t(tx, arg).as_python_constant()
+                try:
+                    return self.items[index]
+                except IndexError:
+                    raise_observed_exception(
+                        IndexError, tx, args=["list index out of range"]
+                    )
+            elif pyslice_check(arg):
+                index = arg.as_index_slice(tx)
+                if index.step == 0:
+                    raise_observed_exception(
+                        ValueError, tx, args=["slice step cannot be zero"]
+                    )
+                # Slicing a list gives a new local, not sourced from self.
+                mutation_type = ValueMutationNew() if self.mutation_type else None
+                return self._new_list(self.items[index], mutation_type=mutation_type)
+            else:
+                raise_type_error(
+                    tx,
+                    f"{self.python_type_name()} indices must be integers or slices, "
+                    f"not {arg.python_type_name()}",
+                )
 
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
@@ -427,7 +451,8 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         return list(self.items)
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        """Sequence length for lists and range objects."""
+        if config.enable_method_specialization:
+            return ir.list_len(tx, ir.unbox(self))
         return VariableTracker.build(tx, len(self.items))
 
     mp_length_impl = sq_length_impl
@@ -457,6 +482,9 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         tx: "InstructionTranslatorBase",
         key: VariableTracker,
     ) -> VariableTracker:
+        # list_item: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L335-L351
+        if config.enable_method_specialization:
+            return ir.list_get(tx, ir.unbox(self), ir.unbox(key))
         # list_item: https://github.com/python/cpython/blob/62a6e898e01/Objects/listobject.c#L335-L351
         # CPython's sq_item takes Py_ssize_t (already int from generic_getitem's
         # nb_index_impl).  Unlike mp_subscript, sq_item never handles slices.
@@ -471,6 +499,12 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         tx: "InstructionTranslatorBase",
         count: VariableTracker,
     ) -> VariableTracker:
+        # list_repeat: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L775-L816
+        if config.enable_method_specialization:
+            return ListVariable(
+                ir.list_repeat(tx, ir.unbox(self), ir.unbox(count)),
+                mutation_type=ValueMutationNew(),
+            )
         n = count.as_python_constant()
         try:
             new_items = self.items * n
@@ -503,13 +537,20 @@ class ListVariable(VariableTracker):  # noqa: RVT001
             kwargs,
         )
 
+    def _record_write(self, tx: "InstructionTranslatorBase") -> None:
+        """Check that this VT may be written and record the write. An op then
+        writes; code that is not an op uses _items_for_write."""
+        tx.output.side_effects.mutation(self)
+        tx.ir_builder.mutated(self)
+
     def _items_for_write(
         self, tx: "InstructionTranslatorBase"
     ) -> list[VariableTracker]:
         """Check that this list may be written and record the write, then return
         the items to write to. Every write goes through here, so the check
         always comes before the write."""
-        tx.output.side_effects.mutation(self)
+        tx.ir_builder.not_an_op(self)
+        self._record_write(tx)
         return self.items
 
     def list_append(
@@ -889,6 +930,13 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L865-L890 (list_ass_item)
         if not self.is_mutable():
             return super().sq_ass_item_impl(tx, key, value)
+        if config.enable_method_specialization:
+            self._record_write(tx)
+            if value is None:
+                ir.list_delitem(tx, ir.unbox(self), ir.unbox(key))
+            else:
+                ir.list_setitem(tx, ir.unbox(self), ir.unbox(key), value)
+            return ConstantVariable.create(None)
         # value=None signals delete (CPython NULL sentinel).
         idx = key.nb_index_impl(tx).as_python_constant()
         if not (0 <= idx < len(self.items)):
@@ -911,6 +959,21 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3119-L3150 (list_ass_subscript)
         if not self.is_mutable():
             return super().mp_ass_subscript_impl(tx, key, value)
+        if config.enable_method_specialization:
+            if pyindex_check(key.python_type()):
+                i = ir.wrap_index(
+                    tx,
+                    ir.unbox(key.nb_index_impl(tx)),
+                    ir.unbox(ir.list_len(tx, ir.unbox(self))),
+                )
+                return ListVariable.sq_ass_item_impl(self, tx, i, value)
+            if pyslice_check(key):
+                self._record_write(tx)
+                if value is None:
+                    ir.list_delslice(tx, ir.unbox(self), ir.unbox(key))
+                else:
+                    ir.list_setslice(tx, ir.unbox(self), ir.unbox(key), ir.unbox(value))
+                return ConstantVariable.create(None)
         # value=None signals delete (CPython NULL sentinel).
         if pyindex_check(key.python_type()):
             i = pynumber_as_ssize_t(tx, key, IndexError).as_python_constant()
@@ -969,6 +1032,11 @@ class ListVariable(VariableTracker):  # noqa: RVT001
                 f"can only concatenate list (not '{other.python_type_name()}') to list",
             )
 
+        if config.enable_method_specialization:
+            return ListVariable(
+                ir.list_concat(tx, ir.unbox(self), ir.unbox(other)),
+                mutation_type=ValueMutationNew(),
+            )
         items = self.items + unpack_iterable(tx, other)
         return ListVariable(items, mutation_type=ValueMutationNew())
 
@@ -980,6 +1048,10 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         # Implements PySequence_InPlaceConcat for sequences
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L1464-L1472
         # Uses the native extend, which bypasses a subclass's overridden extend.
+        if config.enable_method_specialization and self.is_mutable():
+            self._record_write(tx)
+            ir.list_extend(tx, ir.unbox(self), ir.unbox(other))
+            return self
         ListVariable.list_extend(self, tx, [other], {})
         return self
 
@@ -2111,6 +2183,9 @@ class ByteArrayVariable(VariableTracker):
 class SliceVariable(VariableTracker):  # noqa: RVT001
     # PySlice_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/sliceobject.c#L689
     _cpython_type = slice
+
+    def unbox(self) -> slice:
+        return slice(*(item.unbox() for item in self.items))
 
     def __init__(
         self,

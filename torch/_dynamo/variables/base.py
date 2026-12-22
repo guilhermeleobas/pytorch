@@ -2096,6 +2096,11 @@ class VariableTracker(metaclass=VariableTrackerMeta):
         """For constants"""
         raise AsPythonConstantNotImplementedError(self)
 
+    def unbox(self) -> Any:
+        """The storage of this VT: the value the Dynamo IR ops read and write (a
+        list of item VTs, the value of a constant)."""
+        raise NotImplementedError(f"{type(self).__name__} has no unbox")
+
     def guard_as_python_constant(self) -> Any:
         """Similar to as_python_constant(), but add ID_MATCH guards to try to force things to become constants"""
         try:

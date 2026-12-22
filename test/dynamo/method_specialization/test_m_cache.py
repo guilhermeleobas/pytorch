@@ -5,8 +5,8 @@ import torch._dynamo
 import torch._dynamo.test_case
 from torch._dynamo import config
 from torch._dynamo.ir import builder, cache, ir
-from torch._dynamo.variables.constant import ConstantVariable
 from torch._dynamo.utils import counters
+from torch._dynamo.variables.constant import ConstantVariable
 from torch.testing._internal.common_utils import HardwareClassification
 
 
@@ -30,21 +30,22 @@ class FakeTx:
 
 
 def _getitem(tx, t, i):
-    b = tx.ir_builder
-    i = b.call(ir.wrap_index, [i, b.call(ir.tuple_len, [t], {})], {})
-    return b.call(ir.tuple_get, [t, i], {})
+    n = ir.tuple_len(tx, ir.unbox(t))
+    i = ir.wrap_index(tx, ir.unbox(i), ir.unbox(n))
+    return ir.tuple_get(tx, ir.unbox(t), ir.unbox(i))
 
 
 def _first_plus_one(tx, t):
-    item = getitem(tx, t, const(0))
-    return tx.ir_builder.call(ir.int_add, [item, const(1)], {})
+    item = getitem(tx, t, tx.ir_builder.literal(const(0)))
+    one = tx.ir_builder.literal(const(1))
+    return ir.int_add(tx, ir.unbox(item), ir.unbox(one))
 
 
-getitem = cache.ir_cached(_getitem)
-first_plus_one = cache.ir_cached(_first_plus_one)
+getitem = cache.m_cached(_getitem)
+first_plus_one = cache.m_cached(_first_plus_one)
 
 
-@config.patch(enable_inline_cache=True)
+@config.patch(enable_method_specialization=True)
 class IRCacheTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -60,24 +61,26 @@ class IRCacheTests(torch._dynamo.test_case.TestCase):
             self.assertIs(getitem(self.tx, self.t, const(i)), self.t.items[i])
         t5 = const((1, 2, 3, 4, 5))
         self.assertIs(getitem(self.tx, t5, const(-1)), t5.items[-1])
-        self.assertEqual(counters["ir_cache"], {"ir_cache_miss": 1, "ir_cache_hit": 4})
+        self.assertEqual(counters["m_cache"], {"m_cache_miss": 1, "m_cache_hit": 4})
 
     @plain_errors
     def test_raise_runs_fn(self):
         getitem(self.tx, self.t, const(1))
         with self.assertRaisesRegex(IndexError, "tuple index out of range"):
             getitem(self.tx, self.t, const(7))
-        self.assertEqual(counters["ir_cache"], {"ir_cache_miss": 1, "ir_cache_replay_error": 1})
+        self.assertEqual(
+            counters["m_cache"], {"m_cache_miss": 1, "m_cache_replay_error": 1}
+        )
 
     def test_output_not_a_node_is_bypassed(self):
-        @cache.ir_cached
+        @cache.m_cached
         def fresh(tx, a):
             return const(1)
 
         fresh(self.tx, const(5))
         fresh(self.tx, const(5))
         self.assertEqual(fresh.cache, {})
-        self.assertEqual(counters["ir_cache"], {"ir_cache_bypass": 2})
+        self.assertEqual(counters["m_cache"], {"m_cache_bypass": 2})
 
     def test_nested_splice(self):
         for warm in (False, True):
@@ -87,8 +90,8 @@ class IRCacheTests(torch._dynamo.test_case.TestCase):
                 getitem(self.tx, self.t, const(2))
             out = first_plus_one(self.tx, self.t)
             self.assertEqual(out.value, 11)
-            hits = {"ir_cache_hit": 1} if warm else {}
-            self.assertEqual(counters["ir_cache"], {"ir_cache_miss": 2, **hits})
+            hits = {"m_cache_hit": 1} if warm else {}
+            self.assertEqual(counters["m_cache"], {"m_cache_miss": 2, **hits})
             (graph,) = first_plus_one.cache.values()
             self.assertExpectedInline(
                 str(graph),

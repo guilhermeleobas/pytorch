@@ -62,6 +62,9 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         *VariableTracker._nonvar_fields,
     }
 
+    def unbox(self) -> list[VariableTracker]:
+        return self.items
+
     def _rotate(
         self,
         tx: "InstructionTranslatorBase",
@@ -297,13 +300,20 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
             mutation_type=ValueMutationNew(),
         )
 
+    def _record_write(self, tx: "InstructionTranslatorBase") -> None:
+        """Check that this VT may be written and record the write. An op then
+        writes; code that is not an op uses _items_for_write."""
+        tx.output.side_effects.mutation(self)
+        tx.ir_builder.mutated(self)
+
     def _items_for_write(
         self, tx: "InstructionTranslatorBase"
     ) -> list[VariableTracker]:
         """Check that this deque may be written and record the write, then return
         the items to write to. Every write goes through here, so the check
         always comes before the write."""
-        tx.output.side_effects.mutation(self)
+        tx.ir_builder.not_an_op(self)
+        self._record_write(tx)
         return self.items
 
     def sq_inplace_repeat_impl(

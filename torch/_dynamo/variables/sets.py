@@ -27,6 +27,7 @@ from .. import variables
 from ..bytecode_transformation import create_call_function, create_instruction
 from ..exc import raise_observed_exception, raise_type_error
 from ..guards import GuardBuilder, install_guard, strip_local_scope
+from ..ir import ir
 from ..source import is_constant_source, is_from_local_source
 from ..utils import (
     _item_debug_repr,
@@ -148,9 +149,18 @@ class BaseSetVariable(VariableTracker):
             hashable_items, BaseSetVariable._default_value()
         )
 
+    def unbox(self) -> dict["HashableTracker", VariableTracker]:
+        return self.items
+
     @property
     def set_items(self) -> set["HashableTracker"]:
         return set(self.items.keys())
+
+    def _record_write(self, tx: "InstructionTranslatorBase") -> None:
+        """Check that this VT may be written and record the write. An op then
+        writes; code that is not an op uses _items_for_write."""
+        tx.output.side_effects.mutation(self)
+        tx.ir_builder.mutated(self)
 
     def _items_for_write(
         self, tx: "InstructionTranslatorBase", *, removes: bool = False
@@ -160,7 +170,8 @@ class BaseSetVariable(VariableTracker):
         always comes before the write. A write that removes keys sets
         should_reconstruct_all, because replay cannot express removals as
         key updates."""
-        tx.output.side_effects.mutation(self)
+        tx.ir_builder.not_an_op(self)
+        self._record_write(tx)
         if removes:
             self.should_reconstruct_all = True
         return self.items
@@ -544,6 +555,8 @@ class BaseSetVariable(VariableTracker):
         return BaseSetVariable.symmetric_difference(self_, tx, [other_], {})
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if tx.ir_builder.enabled:
+            return ir.set_len(tx, ir.unbox(self))
         return VariableTracker.build(tx, len(self.set_items))
 
     def tp_richcompare_impl(

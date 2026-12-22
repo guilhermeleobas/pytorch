@@ -77,6 +77,9 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         # that holds the tuple.
         self._checking_python_constant = False
 
+    def unbox(self) -> tuple[VariableTracker, ...]:
+        return self.items
+
     def _new_tuple(
         self,
         items: Sequence[VariableTracker],
@@ -109,7 +112,7 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
         # tuplesubscript: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L783-L826
-        if not config.enable_inline_cache:
+        if not config.enable_method_specialization:
             # tuplesubscript: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L783-L826
             # The message names the C type, not a subclass (torch.Size()[5] says
             # "tuple index out of range").
@@ -138,16 +141,18 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
                 )
         if pyindex_check(maybe_get_python_type(arg)):
             i = pynumber_as_ssize_t(tx, arg)
-            return self.sq_item_impl(tx, ir.wrap_index(tx, i, ir.tuple_len(tx, self)))
+            return self.sq_item_impl(
+                tx,
+                ir.wrap_index(
+                    tx, ir.unbox(i), ir.unbox(ir.tuple_len(tx, ir.unbox(self)))
+                ),
+            )
         if not pyslice_check(arg):
             raise_type_error(
-                tx, f"tuple indices must be integers or slices, not {arg.python_type_name()}"
+                tx,
+                f"tuple indices must be integers or slices, not {arg.python_type_name()}",
             )
-        if not all(item.is_python_constant() for item in arg.items):  # type: ignore[attr-defined]
-            tx.ir_builder.unsupported("tuple slice with a non-constant slice")
-            items = self.items[arg.as_index_slice(tx)]  # type: ignore[attr-defined]
-            return TupleVariable(items, mutation_type=ValueMutationNew())
-        items = ir.tuple_slice(tx, self, arg)
+        items = ir.tuple_slice(tx, ir.unbox(self), ir.unbox(arg))
         return TupleVariable(items, mutation_type=ValueMutationNew())
 
     def unpack_var_sequence(
@@ -156,8 +161,8 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         return list(self.items)
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if config.enable_inline_cache:
-            return ir.tuple_len(tx, self)
+        if config.enable_method_specialization:
+            return ir.tuple_len(tx, ir.unbox(self))
         return VariableTracker.build(tx, len(self.items))
 
     mp_length_impl = sq_length_impl
@@ -186,8 +191,8 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         key: VariableTracker,
     ) -> VariableTracker:
         # tupleitem: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L421-L430
-        if config.enable_inline_cache:
-            return ir.tuple_get(tx, self, key)
+        if config.enable_method_specialization:
+            return ir.tuple_get(tx, ir.unbox(self), ir.unbox(key))
         # No negative index here: tuplesubscript adds the length first.
         i = key.as_python_constant()
         if not 0 <= i < len(self.items):
@@ -200,7 +205,7 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         count: VariableTracker,
     ) -> VariableTracker:
         # tuplerepeat: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L488-L536
-        if not config.enable_inline_cache:
+        if not config.enable_method_specialization:
             # tuplerepeat: an exact tuple returns itself for n == 1 or when empty.
             n = count.as_python_constant()
             if pytuple_checkexact(self) and (n == 1 or not self.items):
@@ -210,7 +215,7 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
             except (MemoryError, OverflowError) as e:
                 raise_observed_exception(type(e), tx, args=list(e.args))
             return self._new_tuple(new_items)
-        items = ir.tuple_repeat(tx, self, count)
+        items = ir.tuple_repeat(tx, ir.unbox(self), ir.unbox(count))
         return TupleVariable(items, mutation_type=ValueMutationNew())
 
     def tuple_index(
@@ -320,8 +325,8 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         other: VariableTracker,
     ):
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L441-L486 (tuple_concat)
-        if config.enable_inline_cache and type(other) is TupleVariable:
-            items = ir.tuple_concat(tx, self, other)
+        if config.enable_method_specialization:
+            items = ir.tuple_concat(tx, ir.unbox(self), ir.unbox(other))
             return TupleVariable(items, mutation_type=ValueMutationNew())
 
         if len(self.items) == 0 and pytuple_checkexact(other):
