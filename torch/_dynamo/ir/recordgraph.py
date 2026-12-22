@@ -1,6 +1,6 @@
 """Dynamo IR: the graph of IR nodes recorded while a bytecode instruction runs.
 
-With TORCH_LOGS=+dynamo_ir, @ir_cached (cache.py) logs each graph it records
+With TORCH_LOGS=+dynamo_ir, @m_cached (cache.py) logs each graph it records
 and stores, as in the Dynamo IR design doc:
 
     v0 = input(L['t'])
@@ -20,7 +20,7 @@ is a const node each time it is an operand.
 
 - An op (an OpNode subclass) names a Python operation on plain values:
   tuple_get(t, i) is t[i]. ir.tuple_get.fn(t, i) only computes;
-  ir.tuple_get(tx, t, i) is tx.ir_builder.call(ir.tuple_get, [t, i], {}).
+  ir.tuple_get(tx, unbox(t), unbox(i)) computes and records.
 - tx.ir_builder (builder.py) records. It is a disabled IRBuilder, which records nothing,
   except while record() runs a bytecode instruction:
   - call(op, args, kwargs) computes the op and appends its node.
@@ -28,13 +28,16 @@ is a const node each time it is an operand.
     already has.
   - guard(g, *args) appends a guard node: a decision the slot made on a
     traced value.
-- RecordGraph.replay(*values) runs the nodes on the given inputs: the same
-  inputs must give the same output.
+- RecordGraph.compile() gives the Program of the graph: program(*values)
+  runs the nodes on the given inputs, and the same inputs must give the
+  same output. A cache hit runs it.
 """
 
 from __future__ import annotations
 
 from typing import Any, TYPE_CHECKING
+
+from torch._C._dynamo import ir as cir
 
 from .instruction import Input, Output
 
@@ -43,11 +46,34 @@ if TYPE_CHECKING:
     from .node import Node
 
 
+class Program:
+    """The replay of a graph: runs its C++ nodes in order. slots has the inputs
+    and then the value of each node; output is the slot of the result, or -1."""
+
+    def __init__(
+        self, num_inputs: int, num_slots: int, output: int, nodes: list[cir.Node]
+    ) -> None:
+        self.num_inputs = num_inputs
+        self.num_slots = num_slots
+        self.output = output
+        self.nodes = nodes
+
+    def __call__(self, *args: Any, tx: Any = None) -> Any:
+        if len(args) != self.num_inputs:
+            raise TypeError("Dynamo IR: wrong number of inputs")
+        slots = [*args, *[None] * (self.num_slots - self.num_inputs)]
+        for node in self.nodes:
+            node.run(slots, tx)
+        return slots[self.output] if self.output >= 0 else None
+
+
 class RecordGraph:
     """The nodes of one bytecode instruction, in the order they run."""
 
     def __init__(self) -> None:
         self.nodes: list[Node] = []
+        # The program of the graph (compile()), set when a cache stores it.
+        self.program: Program | None = None
 
     def append(self, node: Node) -> None:
         self.nodes.append(node)
@@ -56,22 +82,28 @@ class RecordGraph:
     def inputs(self) -> list[Input]:
         return [n for n in self.nodes if isinstance(n, Input)]
 
-    def replay(self, *values: Any) -> Any:
-        """Run the graph on values, one for each input. Gives the output's
-        value, or raises what the graph raises (GuardFailure when a guard does
-        not hold)."""
+    def compile(self) -> Program | None:
+        """The graph as a Program: program(*values) runs the nodes on values,
+        one for each input. None if a node has no C++ node."""
         inputs = self.inputs
-        if len(values) != len(inputs):
-            raise TypeError(f"replay takes {len(inputs)} inputs, got {len(values)}")
-        env: dict[Node, Any] = dict(zip(inputs, values))
+        slots: dict[Node, int] = {n: i for i, n in enumerate(inputs)}
+        nodes = []
         for node in self.nodes:
+            if isinstance(node, Input):
+                continue
             if isinstance(node, Output):
-                return node.run(env)
-            if not isinstance(node, Input):
-                value = node.run(env)
-                if node.has_value:
-                    env[node] = value
-        return None
+                if node.x not in slots:
+                    return None
+                return Program(len(inputs), len(slots), slots[node.x], nodes)
+            out = len(slots) if node.has_value else -1
+            cpp = node.lower(slots, out)
+            if cpp is None:
+                return None
+            nodes.append(cpp)
+            if node.has_value:
+                slots[node] = out
+        # No output: the graph gives None (or raises at its raise node).
+        return Program(len(inputs), len(slots), -1, nodes)
 
     def __str__(self) -> str:
         names: dict[Node, str] = {}

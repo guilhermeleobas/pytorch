@@ -427,14 +427,14 @@ def trace_protocol_ir(  # type: ignore[no-untyped-def]
 
     ns["cb"] = cb
     reset()
-    with config.patch(enable_inline_cache=True):
+    with config.patch(enable_method_specialization=True):
         torch.compile(ns["f"], backend="eager", fullgraph=True)()
     return graphs[0]
 
 
 def replay_values(graph: "RecordGraph", *values: Any) -> Any:
-    """graph.replay on the VTs of values (a constant VT for a primitive, a
-    TupleVariable for a tuple). Gives the result as a value."""
+    """The C++ program of graph on the VTs of values (a constant VT for a
+    primitive, a TupleVariable for a tuple). Gives the result as a value."""
     from .variables import ConstantVariable, TupleVariable
 
     def box(v: Any) -> Any:
@@ -451,7 +451,10 @@ def replay_values(graph: "RecordGraph", *values: Any) -> Any:
             return tuple(map(value, r))
         return r
 
-    return value(graph.replay(*map(box, values)))
+    program = graph.compile()
+    if program is None:
+        raise AssertionError(f"no C++ program for the graph:\n{graph}")
+    return value(program(*map(box, values)))
 
 
 def standard_test(

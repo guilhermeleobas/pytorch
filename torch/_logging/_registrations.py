@@ -76,7 +76,7 @@ register_artifact(
 register_artifact("verbose_guards", "", off_by_default=True)
 register_artifact(
     "dynamo_ir",
-    "Prints the Dynamo IR fragment the inline cache records for each bytecode instruction.",
+    "Prints the Dynamo IR fragment the method specialization records for each bytecode instruction.",
     off_by_default=True,
 )
 register_artifact(

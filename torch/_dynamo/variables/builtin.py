@@ -1458,6 +1458,8 @@ class BuiltinVariable(TypeVariable):
     def has_constant_handler(
         self, args: list[VariableTracker], kwargs: dict[str, VariableTracker]
     ) -> bool:
+        if torch._dynamo.config.enable_method_specialization:
+            return False
         return self.can_constant_fold_through() and check_unspec_or_constant_args(
             args, kwargs
         )

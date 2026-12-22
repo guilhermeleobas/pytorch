@@ -46,6 +46,7 @@ from ..exc import (
     UserError,
 )
 from ..guards import GuardBuilder, install_guard, strip_local_scope
+from ..ir import ir
 from ..source import (
     AttrSource,
     DictGetItemSource,
@@ -272,6 +273,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # dicts. Both forms re-enter this same instance's is_python_constant, so
         # a per-instance flag suffices.
         self._checking_python_constant = False
+
+    def unbox(self) -> dict[HashableTracker, VariableTracker]:
+        return self.items
 
     def as_proxy(self) -> dict[Any, Any]:
         return {k.vt.as_proxy(): v.as_proxy() for k, v in self.items.items()}
@@ -1025,6 +1029,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             del self.items[key]
         return value
 
+    def _record_write(self, tx: "InstructionTranslatorBase") -> None:
+        """Check that this VT may be written and record the write. An op then
+        writes; code that is not an op uses _items_for_write."""
+        tx.output.side_effects.mutation(self)
+        tx.ir_builder.mutated(self)
+
     def _items_for_write(
         self, tx: "InstructionTranslatorBase", *, removes: bool = False
     ) -> dict[HashableTracker, VariableTracker]:
@@ -1033,7 +1043,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         always comes before the write. A write that removes keys sets
         should_reconstruct_all, because replay cannot express removals as
         key updates."""
-        tx.output.side_effects.mutation(self)
+        tx.ir_builder.not_an_op(self)
+        self._record_write(tx)
         if removes:
             self.should_reconstruct_all = True
         return self.items
@@ -1198,11 +1209,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         else:
             # dict_setdefault looks the key up and inserts into the slot it found
             # with a single probe, so the key's __eq__ runs once per collision.
+            # Checked first, as in dict_pop, so a present key stays a read.
+            tx.output.side_effects.check_allowed_side_effect(self)
             size = len(self.items)
             value = self.items.setdefault(key, x)
             if len(self.items) != size:
-                # Recorded after the insert, as in dict_popitem: a rejected
-                # mutation raises Unsupported and analysis restarts with new VTs.
                 tx.output.side_effects.mutation(self)
                 return x
         if value is not None and type(value) is not variables.DeletedVariable:
@@ -1361,6 +1372,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
     def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Mapping length for dict objects."""
+        if tx.ir_builder.enabled:
+            return ir.dict_len(tx, ir.unbox(self))
         name = strip_local_scope(self.source.name) if self.source else "dict"
         self.install_dict_keys_match_guard(
             recompile_hint=(
@@ -2428,6 +2441,10 @@ class DunderDictVariable(ConstDictVariable):
         # __dict__ escapes.
         self.owner = vt
         self.items = SideEffectsProxyDict(vt, tx)
+
+    def unbox(self) -> Any:
+        # The storage is not a dict, which the C ops read.
+        raise NotImplementedError(f"{type(self).__name__} has no unbox")
 
     def can_reconstruct(
         self, codegen: "PyCodegen", *, visiting: set[int]

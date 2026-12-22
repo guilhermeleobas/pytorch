@@ -1,6 +1,6 @@
 """The Dynamo IR ops (@op). Each op is an OpNode class (node.py) for the
 Python operation it names on plain values: tuple_get(t, i) is t[i].
-ir.tuple_get.fn(t, i) only computes; ir.tuple_get(tx, t, i) also records it
+ir.tuple_get.fn(t, i) only computes; ir.tuple_get(tx, unbox(t), unbox(i)) also records it
 (tx.ir_builder.call, builder.py).
 
 A value is a Python object: a primitive, a tuple of values, or an FX proxy for
@@ -10,13 +10,13 @@ raises the exception CPython raises, with CPython's message.
 
 from __future__ import annotations
 
-import operator
-import sys
 from typing import Any, TYPE_CHECKING
 
+from torch._C._dynamo import ir as cir
+
 from .builder import plain
-from .instruction import GuardEq, GuardFalse, GuardTrue, GuardType
-from .node import op, unsupported
+from .instruction import GuardEq, GuardType
+from .node import op, Unboxed, unsupported
 
 
 if TYPE_CHECKING:
@@ -36,20 +36,15 @@ def py_type(u: Any) -> type:
     return type(u)
 
 
+# ir.unbox(vt): give an op the storage of vt, not the VT.
+unbox = Unboxed
+
+
 def type_of(builder: IRBuilder, u: Any) -> type:
     """The Python type of u, recorded as guard_type."""
     t = py_type(plain(u))
     builder.guard(GuardType, u, t)
     return t
-
-
-def guard_branch(builder: IRBuilder, x: Any) -> bool:
-    """The outcome of a branch on a bool value, recorded as guard_true or
-    guard_false."""
-    p = plain(x)
-    outcome = sym_concrete(p) if is_sym(p) else p
-    builder.guard(GuardTrue if outcome else GuardFalse, x)
-    return outcome
 
 
 def value(builder: IRBuilder, u: Any) -> Any:
@@ -60,160 +55,162 @@ def value(builder: IRBuilder, u: Any) -> Any:
     return v
 
 
-@op
-def pynumber_as_ssize_t(x: int, err: type[Exception]) -> int:
-    """PyNumber_AsSsize_t(x, err) on an index: _PyNumber_Index is the nb_index
-    slot, dispatched before the op. Out of the Py_ssize_t range raises err."""
-    if not -sys.maxsize - 1 <= x <= sys.maxsize:
-        raise err("cannot fit 'int' into an index-sized integer")
-    # A C ssize_t, so a bool or an int subclass comes back as a plain int.
-    return int(x)
+# The index conversions before a sequence slot (torch/csrc/dynamo/ir/misc.cpp).
+pynumber_as_ssize_t = op(cir.pynumber_as_ssize_t)
+wrap_index = op(cir.wrap_index)
 
 # tuple
 
 
-@op
-def wrap_index(i: int, n: int) -> int:
-    """i + n if i is negative, else i: the index PySequence_GetItem,
-    PySequence_SetItem and PySequence_DelItem give to the slot."""
-    if is_sym(i) or is_sym(n):
-        unsupported("wrap_index on a symbolic int")
-    return i + n if i < 0 else i
+# The tuple ops are C functions (torch/csrc/dynamo/ir/tuple_ops.cpp): record
+# time and replay run the same code.
+tuple_new = op(cir.tuple_new)
+tuple_len = op(cir.tuple_len)
+tuple_get = op(cir.tuple_get)
+tuple_slice = op(cir.tuple_slice)
+tuple_concat = op(cir.tuple_concat)
+tuple_repeat = op(cir.tuple_repeat)
 
 
-@op
-def tuple_new(*items: Any) -> tuple[Any, ...]:
-    return items
+# A list's storage is a Python list of its item VTs. The list ops are C
+# functions (torch/csrc/dynamo/ir/list_ops.cpp): record time and replay run the
+# same code.
+list_len = op(cir.list_len)
+list_get = op(cir.list_get)
+list_slice = op(cir.list_slice)
+list_concat = op(cir.list_concat)
+list_repeat = op(cir.list_repeat)
+
+# The list writes. Each runs after a mutated() effect node (the slot calls
+# ListVariable._record_write first). list_setitem takes v as a VT.
+list_setitem = op(cir.list_setitem)
+list_delitem = op(cir.list_delitem)
+list_setslice = op(cir.list_setslice)
+list_delslice = op(cir.list_delslice)
+list_extend = op(cir.list_extend)
 
 
-@op
-def tuple_len(t: tuple[Any, ...]) -> int:
-    return len(t)
+# A slot path's checks on a boxed VT (torch/csrc/dynamo/ir/misc.cpp).
+vt_no_source = op(cir.vt_no_source)
+vt_mutable = op(cir.vt_mutable)
+
+# dict: the storage is the dict of HashableTracker keys to value VTs
+# (torch/csrc/dynamo/ir/dict_ops.cpp).
+dict_len = op(cir.dict_len)
 
 
-@op
-def tuple_get(t: tuple[Any, ...], i: int) -> Any:
-    """t[i], like tupleitem: no negative index, IndexError if out of range."""
-    if not 0 <= i < len(t):
-        raise IndexError("tuple index out of range")
-    return t[i]
+# set: the storage is the dict of HashableTracker elements
+# (torch/csrc/dynamo/ir/set_ops.cpp).
+set_len = op(cir.set_len)
 
 
-@op
-def tuple_slice(t: tuple[Any, ...], s: slice) -> tuple[Any, ...]:
-    """t[s]. t[:] is t, like CPython."""
-    return t[s]
+# int, float, complex and str: the slots of ConstantVariable (constant.py)
+# record ir.<type>_<name>. They are C functions
+# (torch/csrc/dynamo/ir/constant_ops.cpp). The CPython operation picks the
+# result type, so int / int is a float.
+int_add = op(cir.int_add)
+int_sub = op(cir.int_sub)
+int_mul = op(cir.int_mul)
+int_floordiv = op(cir.int_floordiv)
+int_mod = op(cir.int_mod)
+int_divmod = op(cir.int_divmod)
+int_truediv = op(cir.int_truediv)
+int_and = op(cir.int_and)
+int_or = op(cir.int_or)
+int_xor = op(cir.int_xor)
+int_lshift = op(cir.int_lshift)
+int_rshift = op(cir.int_rshift)
+int_lt = op(cir.int_lt)
+int_le = op(cir.int_le)
+int_eq = op(cir.int_eq)
+int_ne = op(cir.int_ne)
+int_gt = op(cir.int_gt)
+int_ge = op(cir.int_ge)
+int_neg = op(cir.int_neg)
+int_pos = op(cir.int_pos)
+int_abs = op(cir.int_abs)
+int_invert = op(cir.int_invert)
+int_bool = op(cir.int_bool)
+int_int = op(cir.int_int)
+int_index = op(cir.int_index)
+int_float = op(cir.int_float)
 
-
-@op
-def tuple_concat(a: tuple[Any, ...], b: tuple[Any, ...]) -> tuple[Any, ...]:
-    return a + b
-
-
-@op
-def tuple_repeat(t: tuple[Any, ...], n: int) -> tuple[Any, ...]:
-    return t * n
-
-
-# int, float, complex and str: the binary slots of ConstantVariable
-# (constant.py) record ir.<type>_<name>. The Python operation picks the result
-# type, so int / int is a float, like CPython.
-
-
-def _binop(name: str, py: Callable[[Any, Any], Any]) -> type:
-    def run(a: Any, b: Any) -> Any:
-        if is_sym(a) or is_sym(b):
-            return sym_call.fn(py, a, b)
-        return py(a, b)
-
-    return op(run, name=name)
-
-
-def _unaryop(name: str, py: Callable[[Any], Any]) -> type:
-    def run(a: Any) -> Any:
-        if is_sym(a):
-            return sym_call.fn(py, a)
-        return py(a)
-
-    return op(run, name=name)
-
-
-int_add = _binop("int_add", int.__add__)
-int_sub = _binop("int_sub", operator.sub)
-int_mul = _binop("int_mul", operator.mul)
-int_floordiv = _binop("int_floordiv", operator.floordiv)
-int_mod = _binop("int_mod", operator.mod)
-int_divmod = _binop("int_divmod", divmod)
-int_truediv = _binop("int_truediv", operator.truediv)
-int_and = _binop("int_and", operator.and_)
-int_or = _binop("int_or", operator.or_)
-int_xor = _binop("int_xor", operator.xor)
-int_lshift = _binop("int_lshift", operator.lshift)
-int_rshift = _binop("int_rshift", operator.rshift)
-int_lt = _binop("int_lt", operator.lt)
-int_le = _binop("int_le", operator.le)
-int_eq = _binop("int_eq", operator.eq)
-int_ne = _binop("int_ne", operator.ne)
-int_gt = _binop("int_gt", operator.gt)
-int_ge = _binop("int_ge", operator.ge)
-int_neg = _unaryop("int_neg", int.__neg__)
-int_pos = _unaryop("int_pos", int.__pos__)
-int_abs = _unaryop("int_abs", int.__abs__)
-int_invert = _unaryop("int_invert", int.__invert__)
-int_bool = _unaryop("int_bool", int.__bool__)
-int_int = _unaryop("int_int", int.__int__)
-int_index = _unaryop("int_index", int.__index__)
-int_float = _unaryop("int_float", int.__float__)
-
-float_add = _binop("float_add", operator.add)
-float_sub = _binop("float_sub", operator.sub)
-float_mul = _binop("float_mul", operator.mul)
-float_truediv = _binop("float_truediv", operator.truediv)
-float_floordiv = _binop("float_floordiv", operator.floordiv)
-float_mod = _binop("float_mod", operator.mod)
-float_divmod = _binop("float_divmod", divmod)
-float_lt = _binop("float_lt", operator.lt)
-float_le = _binop("float_le", operator.le)
-float_eq = _binop("float_eq", operator.eq)
-float_ne = _binop("float_ne", operator.ne)
-float_gt = _binop("float_gt", operator.gt)
-float_ge = _binop("float_ge", operator.ge)
-float_neg = _unaryop("float_neg", float.__neg__)
-float_pos = _unaryop("float_pos", float.__pos__)
-float_abs = _unaryop("float_abs", float.__abs__)
-float_bool = _unaryop("float_bool", float.__bool__)
-float_int = _unaryop("float_int", float.__int__)
-float_float = _unaryop("float_float", float.__float__)
+float_add = op(cir.float_add)
+float_sub = op(cir.float_sub)
+float_mul = op(cir.float_mul)
+float_truediv = op(cir.float_truediv)
+float_floordiv = op(cir.float_floordiv)
+float_mod = op(cir.float_mod)
+float_divmod = op(cir.float_divmod)
+float_lt = op(cir.float_lt)
+float_le = op(cir.float_le)
+float_eq = op(cir.float_eq)
+float_ne = op(cir.float_ne)
+float_gt = op(cir.float_gt)
+float_ge = op(cir.float_ge)
+float_neg = op(cir.float_neg)
+float_pos = op(cir.float_pos)
+float_abs = op(cir.float_abs)
+float_bool = op(cir.float_bool)
+float_int = op(cir.float_int)
+float_float = op(cir.float_float)
 
 # bool has its own nb_and, nb_or, nb_xor and nb_invert. Its other slots are int's.
-bool_and = _binop("bool_and", operator.and_)
-bool_or = _binop("bool_or", operator.or_)
-bool_xor = _binop("bool_xor", operator.xor)
-bool_invert = _unaryop("bool_invert", bool.__invert__)
+bool_and = op(cir.bool_and)
+bool_or = op(cir.bool_or)
+bool_xor = op(cir.bool_xor)
+bool_invert = op(cir.bool_invert)
 
-complex_add = _binop("complex_add", operator.add)
-complex_sub = _binop("complex_sub", operator.sub)
-complex_mul = _binop("complex_mul", operator.mul)
-complex_truediv = _binop("complex_truediv", operator.truediv)
+complex_add = op(cir.complex_add)
+complex_sub = op(cir.complex_sub)
+complex_mul = op(cir.complex_mul)
+complex_truediv = op(cir.complex_truediv)
 # complex has no order: its __lt__ gives NotImplemented.
-complex_eq = _binop("complex_eq", operator.eq)
-complex_ne = _binop("complex_ne", operator.ne)
+complex_neg = op(cir.complex_neg)
+complex_pos = op(cir.complex_pos)
+complex_abs = op(cir.complex_abs)
+complex_bool = op(cir.complex_bool)
+complex_eq = op(cir.complex_eq)
+complex_ne = op(cir.complex_ne)
 
 # s % arg
-str_mod = _binop("str_mod", operator.mod)
-str_lt = _binop("str_lt", operator.lt)
-str_le = _binop("str_le", operator.le)
-str_eq = _binop("str_eq", operator.eq)
-str_ne = _binop("str_ne", operator.ne)
-str_gt = _binop("str_gt", operator.gt)
-str_ge = _binop("str_ge", operator.ge)
+str_len = op(cir.str_len)
+bytes_len = op(cir.bytes_len)
 
-bytes_lt = _binop("bytes_lt", operator.lt)
-bytes_le = _binop("bytes_le", operator.le)
-bytes_eq = _binop("bytes_eq", operator.eq)
-bytes_ne = _binop("bytes_ne", operator.ne)
-bytes_gt = _binop("bytes_gt", operator.gt)
-bytes_ge = _binop("bytes_ge", operator.ge)
+# The repr slots. The names follow constant.py: <type.__name__>_<slot>.
+int_repr = op(cir.int_repr)
+bool_repr = op(cir.bool_repr)
+float_repr = op(cir.float_repr)
+complex_repr = op(cir.complex_repr)
+str_repr = op(cir.str_repr)
+bytes_repr = op(cir.bytes_repr)
+NoneType_repr = op(cir.NoneType_repr)
+NoneType_bool = op(cir.NoneType_bool)
+ellipsis_repr = op(cir.ellipsis_repr)
+
+str_mod = op(cir.str_mod)
+str_getitem = op(cir.str_getitem)
+str_contains = op(cir.str_contains)
+str_add = op(cir.str_add)
+str_mul = op(cir.str_mul)
+str_lt = op(cir.str_lt)
+str_le = op(cir.str_le)
+str_eq = op(cir.str_eq)
+str_ne = op(cir.str_ne)
+str_gt = op(cir.str_gt)
+str_ge = op(cir.str_ge)
+
+bytes_mod = op(cir.bytes_mod)
+bytes_getitem = op(cir.bytes_getitem)
+bytes_contains = op(cir.bytes_contains)
+bytes_add = op(cir.bytes_add)
+bytes_mul = op(cir.bytes_mul)
+bytes_lt = op(cir.bytes_lt)
+bytes_le = op(cir.bytes_le)
+bytes_eq = op(cir.bytes_eq)
+bytes_ne = op(cir.bytes_ne)
+bytes_gt = op(cir.bytes_gt)
+bytes_ge = op(cir.bytes_ge)
 
 
 # symbolic. A SymInt, SymFloat or SymBool (an int, float or bool whose value

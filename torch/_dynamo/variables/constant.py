@@ -140,14 +140,17 @@ class ConstantVariable(VariableTracker):
     @staticmethod
     def _unary_slot(slot: Any) -> SlotImpl:
         def impl(self, tx):  # type: ignore[no-untyped-def]
-            if config.enable_inline_cache:
+            if config.enable_method_specialization:
                 ret = ConstantVariable._fold(tx, slot, self)
                 if ret.is_constant_match(NotImplemented):
                     return ret
-                op = getattr(ir, f"{slot.__objclass__.__name__}_{slot.__name__.strip('_')}")
-                return tx.ir_builder.emit(op, (self,), {}, out=ret)
+                op = getattr(
+                    ir, f"{slot.__objclass__.__name__}_{slot.__name__.strip('_')}"
+                )
+                return tx.ir_builder.emit(op, (ir.unbox(self),), {}, out=ret)
             else:
                 return ConstantVariable._fold(tx, slot, self)
+
         return impl
         # return lambda self, tx: ConstantVariable._fold(tx, slot, self)
 
@@ -156,21 +159,42 @@ class ConstantVariable(VariableTracker):
         # A non-constant operand is left to its own (reflected) slot.
         fwd, rev = getattr(ty, f"__{name}__"), getattr(ty, f"__r{name}__")
 
+        def not_implemented_for(seq: Any) -> bool:
+            try:
+                return (
+                    fwd(ty(), seq) is NotImplemented
+                    and rev(ty(), seq) is NotImplemented
+                )
+            except Exception:
+                return False
+
+        # The real slot gives NotImplemented for a tuple and a list of any
+        # items: decide by the VT type, so the items are not read. Filled on
+        # the first call (the VT classes do not exist yet here).
+        seq_types: list[type] = []
+
         def impl(self, tx, other, reverse=False):  # type: ignore[no-untyped-def]
-            if not other.is_python_constant():
+            if not seq_types:
+                pairs = ((variables.TupleVariable, ()), (variables.ListVariable, []))
+                seq_types.extend(vt for vt, seq in pairs if not_implemented_for(seq))
+                seq_types.append(type(None))  # never empty again
+            if type(other) in seq_types or not other.is_python_constant():
                 return ConstantVariable.create(NotImplemented)
-            if config.enable_inline_cache:
+            if config.enable_method_specialization:
                 op = getattr(ir, f"{ty.__name__}_{name}")
                 a, b = (other, self) if reverse else (self, other)
+                operands = (ir.unbox(a), ir.unbox(b))
                 try:
-                    ret = ConstantVariable._fold(tx, rev if reverse else fwd, self, other)
+                    ret = ConstantVariable._fold(
+                        tx, rev if reverse else fwd, self, other
+                    )
                 except ObservedException:
                     # Replay raises at the same op.
-                    tx.ir_builder.emit(op, (a, b), {})
+                    tx.ir_builder.emit(op, operands, {})
                     raise
                 if ret.is_constant_match(NotImplemented):
                     return ret
-                return tx.ir_builder.emit(op, (a, b), {}, out=ret)
+                return tx.ir_builder.emit(op, operands, {}, out=ret)
             else:
                 return ConstantVariable._fold(tx, rev if reverse else fwd, self, other)
 
@@ -192,12 +216,13 @@ class ConstantVariable(VariableTracker):
         def impl(self, tx, other, op):  # type: ignore[no-untyped-def]
             if not other.is_python_constant():
                 return ConstantVariable.create(NotImplemented)
-            if config.enable_inline_cache:
+            if config.enable_method_specialization:
                 ret = ConstantVariable._fold(tx, getattr(ty, op), self, other)
                 if ret.is_constant_match(NotImplemented):
                     return ret
                 ir_op = getattr(ir, f"{ty.__name__}_{op.strip('_')}")
-                return tx.ir_builder.emit(ir_op, (self, other), {}, out=ret)
+                operands = (ir.unbox(self), ir.unbox(other))
+                return tx.ir_builder.emit(ir_op, operands, {}, out=ret)
             else:
                 return ConstantVariable._fold(tx, getattr(ty, op), self, other)
 
@@ -218,11 +243,30 @@ class ConstantVariable(VariableTracker):
         return impl
 
     @staticmethod
+    def _fold_op(
+        tx: InstructionTranslatorBase, slot: Any, *args: VariableTracker
+    ) -> VariableTracker:
+        """_fold, recorded as the IR op of slot (str.__getitem__ is str_getitem)."""
+        if not config.enable_method_specialization:
+            return ConstantVariable._fold(tx, slot, *args)
+        op = getattr(ir, f"{slot.__objclass__.__name__}_{slot.__name__.strip('_')}")
+        operands = tuple(map(ir.unbox, args))
+        try:
+            ret = ConstantVariable._fold(tx, slot, *args)
+        except ObservedException:
+            # Replay raises at the same op.
+            tx.ir_builder.emit(op, operands, {})
+            raise
+        if ret.is_constant_match(NotImplemented):
+            return ret
+        return tx.ir_builder.emit(op, operands, {}, out=ret)
+
+    @staticmethod
     def _sequence_slot(slot: Any, fallback: SlotImpl) -> SlotImpl:
         def impl(self, tx, arg):  # type: ignore[no-untyped-def]
             if not arg.is_python_constant():
                 return fallback(self, tx, arg)
-            return ConstantVariable._fold(tx, slot, self, arg)
+            return ConstantVariable._fold_op(tx, slot, self, arg)
 
         return impl
 
@@ -239,7 +283,7 @@ class ConstantVariable(VariableTracker):
             )
 
             if key.is_python_constant():
-                return ConstantVariable._fold(tx, ty.__getitem__, self, key)
+                return ConstantVariable._fold_op(tx, ty.__getitem__, self, key)
             if pyindex_check(maybe_get_python_type(key)):
                 index = pynumber_as_ssize_t(tx, key, IndexError).as_python_constant()
             elif pyslice_check(key):
@@ -340,6 +384,9 @@ class ConstantVariable(VariableTracker):
             self.value = value.item()
         else:
             self.value = value
+
+    def unbox(self) -> Any:
+        return self.value
 
     def as_proxy(self) -> Any:
         return self.value

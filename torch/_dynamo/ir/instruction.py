@@ -5,14 +5,22 @@ from __future__ import annotations
 
 from typing import Any, ClassVar
 
+from torch._C._dynamo import ir as cir
+
 from .. import variables
-from ..utils import istype
-from .node import format_literal, format_operand, MissingNodes, Node, resolve
+from .node import (
+    format_literal,
+    format_operand,
+    lower_operands,
+    MissingNodes,
+    Node,
+    resolve,
+)
 
 
 class Input(Node):
-    """An input of the graph. replay binds it before the graph runs. A VT
-    input is boxed; another argument (an exception type) is not."""
+    """An input of the graph, bound before the program runs. A VT input is
+    boxed; another argument (an exception type) is not."""
 
     def __init__(self, name: str, boxed: bool = True) -> None:
         self.name = name
@@ -20,9 +28,6 @@ class Input(Node):
 
     def format(self, names: dict[Node, str]) -> str:
         return f"input({self.name})"
-
-    def run(self, env: dict[Node, Any]) -> Any:
-        return env[self]
 
 
 class Unbox(Node):
@@ -34,21 +39,58 @@ class Unbox(Node):
     def format(self, names: dict[Node, str]) -> str:
         return f"unbox({names[self.x]})"
 
-    def run(self, env: dict[Node, Any]) -> Any:
-        vt = env[self.x]
-        if istype(vt, variables.LazyVariableTracker):
-            # The op reads the value, so the lazy VT is realized here.
-            vt = vt.realize()
-        if istype(vt, variables.TupleVariable):
-            return vt.items
-        # Every constant VT class keeps its value in .value. issubclass:
-        # isinstance would realize a lazy VT.
-        if issubclass(type(vt), variables.ConstantVariable):
-            return vt.value
-        raise MissingNodes(f"Dynamo IR: no unbox for {type(vt).__name__}")
-
     def remap(self, mapping: dict[Node, Any]) -> Node:
         return Unbox(mapping[self.x])
+
+    def lower(self, slots: dict[Node, int], out: int) -> Any:
+        from .builder import plain
+
+        return cir.PyOp(out, [slots[self.x]], [None], plain)
+
+
+class Box(Node):
+    """The constant VT of a value: an op that takes a VT on a
+    value an op made."""
+
+    def __init__(self, x: Node) -> None:
+        self.x = x
+
+    def format(self, names: dict[Node, str]) -> str:
+        return f"box({names[self.x]})"
+
+    def remap(self, mapping: dict[Node, Any]) -> Node:
+        return Box(mapping[self.x])
+
+    def lower(self, slots: dict[Node, int], out: int) -> Any:
+        return cir.PyOp(out, [slots[self.x]], [None], _box)
+
+
+def _box(value: Any) -> Any:
+    from .builder import _PRIMITIVES
+
+    if type(value) not in _PRIMITIVES:
+        # A list or a tuple an op made: its VT is not a constant.
+        raise MissingNodes(f"Dynamo IR: no box for a {type(value).__name__}")
+    return variables.ConstantVariable.create(value)
+
+
+class Mutated(Node):
+    """An effect: the VT of x was written. Replay reports it to the tx's side
+    effects (SideEffects.mutation), as the slot did while recording."""
+
+    has_value = False
+
+    def __init__(self, x: Node) -> None:
+        self.x = x
+
+    def format(self, names: dict[Node, str]) -> str:
+        return f"mutated({names[self.x]})"
+
+    def remap(self, mapping: dict[Node, Any]) -> Node:
+        return Mutated(mapping[self.x])
+
+    def lower(self, slots: dict[Node, int], out: int) -> Any:
+        return cir.Mutated(slots[self.x])
 
 
 class Const(Node):
@@ -61,16 +103,15 @@ class Const(Node):
     def format(self, names: dict[Node, str]) -> str:
         return f"const({format_literal(self.value)})"
 
-    def run(self, env: dict[Node, Any]) -> Any:
-        return self.value
-
     def remap(self, mapping: dict[Node, Any]) -> Node:
         return Const(self.value)
 
+    def lower(self, slots: dict[Node, int], out: int) -> Any:
+        return cir.Const(out, self.value)
 
 
-class GuardFailure(Exception):
-    """A guard does not hold at run time: the graph does not apply."""
+# A guard does not hold at run time: the graph does not apply.
+GuardFailure = cir.GuardFailure
 
 
 class Guard(Node):
@@ -86,52 +127,34 @@ class Guard(Node):
     def format(self, names: dict[Node, str]) -> str:
         return f"{self.name}({', '.join(format_operand(a, names) for a in self.args)})"
 
-    def check(self, *values: Any) -> bool:
-        raise NotImplementedError
-
-    def run(self, env: dict[Node, Any]) -> None:
-        values = resolve(self.args, env)
-        if not self.check(*values):
-            raise GuardFailure(f"{self.name}{values!r}")
-
     def remap(self, mapping: dict[Node, Any]) -> Node:
         return type(self)(*resolve(self.args, mapping))
 
+    def lower(self, slots: dict[Node, int], out: int) -> Any:
+        operands = lower_operands(self.args, slots)
+        if operands is None:
+            return None
+        return getattr(cir, type(self).__name__)(out, *operands)
 
 
 class GuardType(Guard):
     name = "guard_type"
 
-    def check(self, x: Any, t: type) -> bool:
-        return type(x) is t
-
 
 class GuardTrue(Guard):
     name = "guard_true"
-
-    def check(self, x: Any) -> bool:
-        return bool(x)
 
 
 class GuardFalse(Guard):
     name = "guard_false"
 
-    def check(self, x: Any) -> bool:
-        return not x
-
 
 class GuardEq(Guard):
     name = "guard_eq"
 
-    def check(self, x: Any, v: Any) -> bool:
-        return type(x) is type(v) and x == v
-
 
 class GuardIs(Guard):
     name = "guard_is"
-
-    def check(self, x: Any, y: Any) -> bool:
-        return x is y
 
 
 class Output(Node):
@@ -145,13 +168,6 @@ class Output(Node):
 
     def format(self, names: dict[Node, str]) -> str:
         return f"output({format_operand(self.x, names)})"
-
-    def run(self, env: dict[Node, Any]) -> Any:
-        if not isinstance(self.x, Node):
-            raise MissingNodes(
-                f"Dynamo IR: no node for the output {type(self.x).__name__}"
-            )
-        return env[self.x]
 
 
 class Raise(Node):
@@ -176,10 +192,5 @@ class Raise(Node):
                 return py
         return self.exc_type
 
-    def run(self, env: dict[Node, Any]) -> None:
-        t = self.python_type()
-        try:
-            exc = t()
-        except TypeError:
-            exc = t.__new__(t)
-        raise exc
+    def lower(self, slots: dict[Node, int], out: int) -> Any:
+        return cir.Raise(self.python_type())

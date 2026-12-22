@@ -42,6 +42,7 @@ _MUTATING_METHODS = {
 _ALLOWED_DIRECT_WRITES = {
     "ConstDictVariable.__init__": "construction",
     "ConstDictVariable.dict_pop": "checks first with check_allowed_side_effect, so a missing key stays a read",
+    "ConstDictVariable.dict_setdefault": "checks first with check_allowed_side_effect, so a present key stays a read",
     "DequeVariable._clamp_maxlen": "only called right after an authorized write",
     "DunderDictVariable.setitem": "items is a SideEffectsProxyDict that records through store_attr",
     "DunderDictVariable.delitem": "items is a SideEffectsProxyDict that records through store_attr",

@@ -521,13 +521,20 @@ class BaseListVariable(VariableTracker):
             kwargs,
         )
 
+    def _record_write(self, tx: "InstructionTranslatorBase") -> None:
+        """Check that this VT may be written and record the write. An op then
+        writes; code that is not an op uses _items_for_write."""
+        tx.output.side_effects.mutation(self)
+        tx.ir_builder.mutated(self)
+
     def _items_for_write(
         self, tx: "InstructionTranslatorBase"
     ) -> list[VariableTracker]:
         """Check that this list may be written and record the write, then return
         the items to write to. Every write goes through here, so the check
         always comes before the write."""
-        tx.output.side_effects.mutation(self)
+        tx.ir_builder.not_an_op(self)
+        self._record_write(tx)
         return self.items
 
     def list_append(
@@ -1187,6 +1194,65 @@ class RangeVariable(BaseListVariable):  # noqa: RVT001
 class ListVariable(BaseListVariable):  # noqa: RVT001
     # PyList_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3776
     _cpython_type = list
+
+    def unbox(self) -> list[VariableTracker]:
+        return self.items
+
+    def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if config.enable_method_specialization:
+            return ir.list_len(tx, ir.unbox(self))
+        return super().sq_length_impl(tx)
+
+    mp_length_impl = sq_length_impl
+
+    def getitem_const(
+        self, tx: "InstructionTranslatorBase", arg: VariableTracker
+    ) -> VariableTracker:
+        # list_subscript: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3689-L3710
+        if config.enable_method_specialization:
+            if pyindex_check(maybe_get_python_type(arg)):
+                i = pynumber_as_ssize_t(tx, arg)
+                return self.sq_item_impl(
+                    tx,
+                    ir.wrap_index(
+                        tx, ir.unbox(i), ir.unbox(ir.list_len(tx, ir.unbox(self)))
+                    ),
+                )
+            if not pyslice_check(arg):
+                raise_type_error(
+                    tx,
+                    f"list indices must be integers or slices, not {arg.python_type_name()}",
+                )
+            return ListVariable(
+                ir.list_slice(tx, ir.unbox(self), ir.unbox(arg)),
+                mutation_type=ValueMutationNew(),
+            )
+        else:
+            return super().getitem_const(tx, arg)
+
+    def sq_item_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        key: VariableTracker,
+    ) -> VariableTracker:
+        # list_item: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L335-L351
+        if config.enable_method_specialization:
+            return ir.list_get(tx, ir.unbox(self), ir.unbox(key))
+        return super().sq_item_impl(tx, key)
+
+    def sq_repeat_impl(
+        self,
+        tx: "InstructionTranslatorBase",
+        count: VariableTracker,
+    ) -> VariableTracker:
+        # list_repeat: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L775-L816
+        if config.enable_method_specialization:
+            return ListVariable(
+                ir.list_repeat(tx, ir.unbox(self), ir.unbox(count)),
+                mutation_type=ValueMutationNew(),
+            )
+        return super().sq_repeat_impl(tx, count)
+
     # CPython 3.14 stopped including the repr of the searched value (gh-121288)
     _index_not_found_msg = (
         "list.index(x): x not in list"
@@ -1324,6 +1390,13 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L865-L890 (list_ass_item)
         if not self.is_mutable():
             return super().sq_ass_item_impl(tx, key, value)
+        if config.enable_method_specialization:
+            self._record_write(tx)
+            if value is None:
+                ir.list_delitem(tx, ir.unbox(self), ir.unbox(key))
+            else:
+                ir.list_setitem(tx, ir.unbox(self), ir.unbox(key), value)
+            return ConstantVariable.create(None)
         # value=None signals delete (CPython NULL sentinel).
         idx = key.nb_index_impl(tx).as_python_constant()
         if not (0 <= idx < len(self.items)):
@@ -1346,6 +1419,21 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3119-L3150 (list_ass_subscript)
         if not self.is_mutable():
             return super().mp_ass_subscript_impl(tx, key, value)
+        if config.enable_method_specialization:
+            if pyindex_check(key.python_type()):
+                i = ir.wrap_index(
+                    tx,
+                    ir.unbox(key.nb_index_impl(tx)),
+                    ir.unbox(ir.list_len(tx, ir.unbox(self))),
+                )
+                return ListVariable.sq_ass_item_impl(self, tx, i, value)
+            if pyslice_check(key):
+                self._record_write(tx)
+                if value is None:
+                    ir.list_delslice(tx, ir.unbox(self), ir.unbox(key))
+                else:
+                    ir.list_setslice(tx, ir.unbox(self), ir.unbox(key), ir.unbox(value))
+                return ConstantVariable.create(None)
         # value=None signals delete (CPython NULL sentinel).
         if pyindex_check(key.python_type()):
             i = pynumber_as_ssize_t(tx, key, IndexError).as_python_constant()
@@ -1404,6 +1492,11 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
                 f"can only concatenate list (not '{other.python_type_name()}') to list",
             )
 
+        if config.enable_method_specialization:
+            return ListVariable(
+                ir.list_concat(tx, ir.unbox(self), ir.unbox(other)),
+                mutation_type=ValueMutationNew(),
+            )
         items = self.items + unpack_iterable(tx, other)
         return ListVariable(items, mutation_type=ValueMutationNew())
 
@@ -1415,6 +1508,10 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
         # Implements PySequence_InPlaceConcat for sequences
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L1464-L1472
         # Uses the native extend, which bypasses a subclass's overridden extend.
+        if config.enable_method_specialization and self.is_mutable():
+            self._record_write(tx)
+            ir.list_extend(tx, ir.unbox(self), ir.unbox(other))
+            return self
         ListVariable.list_extend(self, tx, [other], {})
         return self
 
@@ -1473,6 +1570,9 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         "state",
         *BaseListVariable._nonvar_fields,
     }
+
+    def unbox(self) -> list[VariableTracker]:
+        return self.items
 
     def _rotate(
         self,
@@ -2018,9 +2118,12 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         # tuple() of a tuple is the same object: an op result stays the items.
         self.items: tuple[VariableTracker, ...] = tuple(items)  # type: ignore[assignment]
 
+    def unbox(self) -> tuple[VariableTracker, ...]:
+        return self.items
+
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if config.enable_inline_cache:
-            return ir.tuple_len(tx, self)
+        if config.enable_method_specialization:
+            return ir.tuple_len(tx, ir.unbox(self))
         return super().sq_length_impl(tx)
 
     mp_length_impl = sq_length_impl
@@ -2029,20 +2132,22 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
         # tuplesubscript: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L783-L826
-        if not config.enable_inline_cache:
+        if not config.enable_method_specialization:
             return super().getitem_const(tx, arg)
         if pyindex_check(maybe_get_python_type(arg)):
             i = pynumber_as_ssize_t(tx, arg)
-            return self.sq_item_impl(tx, ir.wrap_index(tx, i, ir.tuple_len(tx, self)))
+            return self.sq_item_impl(
+                tx,
+                ir.wrap_index(
+                    tx, ir.unbox(i), ir.unbox(ir.tuple_len(tx, ir.unbox(self)))
+                ),
+            )
         if not pyslice_check(arg):
             raise_type_error(
-                tx, f"tuple indices must be integers or slices, not {arg.python_type_name()}"
+                tx,
+                f"tuple indices must be integers or slices, not {arg.python_type_name()}",
             )
-        if not all(item.is_python_constant() for item in arg.items):  # type: ignore[attr-defined]
-            tx.ir_builder.unsupported("tuple slice with a non-constant slice")
-            items = self.items[arg.as_index_slice(tx)]  # type: ignore[attr-defined]
-            return TupleVariable(items, mutation_type=ValueMutationNew())
-        items = ir.tuple_slice(tx, self, arg)
+        items = ir.tuple_slice(tx, ir.unbox(self), ir.unbox(arg))
         return TupleVariable(items, mutation_type=ValueMutationNew())
 
     def sq_repeat_impl(
@@ -2051,9 +2156,9 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         count: VariableTracker,
     ) -> VariableTracker:
         # tuplerepeat: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L488-L536
-        if not config.enable_inline_cache:
+        if not config.enable_method_specialization:
             return super().sq_repeat_impl(tx, count)
-        items = ir.tuple_repeat(tx, self, count)
+        items = ir.tuple_repeat(tx, ir.unbox(self), ir.unbox(count))
         return TupleVariable(items, mutation_type=ValueMutationNew())
 
     def sq_item_impl(
@@ -2062,8 +2167,8 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         key: VariableTracker,
     ) -> VariableTracker:
         # tupleitem: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L421-L430
-        if config.enable_inline_cache:
-            return ir.tuple_get(tx, self, key)
+        if config.enable_method_specialization:
+            return ir.tuple_get(tx, ir.unbox(self), ir.unbox(key))
         # No negative index here: tuplesubscript adds the length first.
         i = key.as_python_constant()
         if not 0 <= i < len(self.items):
@@ -2150,8 +2255,8 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         other: VariableTracker,
     ):
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L441-L486 (tuple_concat)
-        if config.enable_inline_cache and type(other) is TupleVariable:
-            items = ir.tuple_concat(tx, self, other)
+        if config.enable_method_specialization:
+            items = ir.tuple_concat(tx, ir.unbox(self), ir.unbox(other))
             return TupleVariable(items, mutation_type=ValueMutationNew())
 
         if len(self.items) == 0 and pytuple_checkexact(other):
@@ -3532,6 +3637,9 @@ class SizeVariable(TupleVariable):  # noqa: RVT001
 class SliceVariable(VariableTracker):  # noqa: RVT001
     # PySlice_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/sliceobject.c#L689
     _cpython_type = slice
+
+    def unbox(self) -> slice:
+        return slice(*(item.unbox() for item in self.items))
 
     def __init__(
         self,
