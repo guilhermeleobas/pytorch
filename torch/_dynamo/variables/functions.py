@@ -4108,8 +4108,6 @@ class FunctoolsPartialVariable(VariableTracker):
 
     _nonvar_fields = {
         "original_cache_hash",
-        "flattenable",
-        "dict_state_source",
         *VariableTracker._nonvar_fields,
     }
 
@@ -4119,12 +4117,6 @@ class FunctoolsPartialVariable(VariableTracker):
         args: list[VariableTracker],
         keywords: dict[str, VariableTracker],
         original_cache_hash: Any = None,
-        flattenable: bool = False,
-        dict_state_source: Source | None = None,
-        native_fields: tuple[
-            VariableTracker, list[VariableTracker], dict[str, VariableTracker]
-        ]
-        | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -4137,15 +4129,6 @@ class FunctoolsPartialVariable(VariableTracker):
         self.keywords = keywords
         # Store cache_hash from the original partial for SAC context_fn caching
         self.original_cache_hash = original_cache_hash
-        # Whether functools.partial(self, ...) unwraps self, as CPython's
-        # partial_new does for a partial whose instance dict was never created.
-        # Callers opt in only when they know the dict is unset.
-        self.flattenable = flattenable
-        # For a partial built from a real object, the source of its dict state
-        # (None while unset), which flattenable was computed from.
-        self.dict_state_source = dict_state_source
-        # Public member projections can differ from the fields partial_new merges.
-        self.native_fields = native_fields
 
     def python_type(self) -> type:
         return functools.partial
@@ -4191,19 +4174,6 @@ class FunctoolsPartialVariable(VariableTracker):
             return self
         return variables.MethodTypeVariable(self, obj)
 
-    def call_obj_hasattr(
-        self, tx: "InstructionTranslatorBase", name: str
-    ) -> ConstantVariable:
-        # functools.partial uses slots, so attributes are constant
-        if name == "__dict__":
-            unimplemented(
-                gb_type="functools.partial instance dictionary",
-                context="partial.__dict__",
-                explanation="Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
-                hints=[*graph_break_hints.SUPPORTABLE],
-            )
-        return VariableTracker.build(tx, hasattr(functools.partial(identity), name))
-
     # func / args / keywords are read-only members on partial objects.
     # https://github.com/python/cpython/blob/v3.13.0/Modules/_functoolsmodule.c#L295-L299
     def _get_func(self, tx: "InstructionTranslatorBase") -> VariableTracker:
@@ -4224,16 +4194,20 @@ class FunctoolsPartialVariable(VariableTracker):
         "keywords": Member(_get_keywords, readonly_setter),
     }
 
+    # The read creates the instance dict, which stops partial_new from flattening.
+    def _get_dict(self, tx: "InstructionTranslatorBase") -> Never:
+        unimplemented(
+            gb_type="functools.partial instance dictionary",
+            context="partial.__dict__",
+            explanation="Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
+            hints=[*graph_break_hints.SUPPORTABLE],
+        )
+
+    tp_getset = {"__dict__": GetSet(_get_dict, unmodeled_setter)}
+
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
-        if name == "__dict__":
-            unimplemented(
-                gb_type="functools.partial instance dictionary",
-                context="partial.__dict__",
-                explanation="Accessing functools.partial.__dict__ can create the instance dictionary, which torch.compile cannot replay.",
-                hints=[*graph_break_hints.SUPPORTABLE],
-            )
         try:
             return super().tp_getattro_impl(tx, name)
         except NotImplementedError:

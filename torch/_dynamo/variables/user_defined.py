@@ -1868,46 +1868,25 @@ class UserDefinedClassVariable(UserDefinedVariable):
             fn = args[0]
             rest_args = args[1:]
             if isinstance(fn, variables.functions.FunctoolsPartialVariable):
-                inner_func, inner_args, inner_keywords = fn.native_fields or (
-                    fn.func,
-                    fn.args,
-                    fn.keywords,
-                )
-                if fn.dict_state_source is not None:
-                    # Guard the flatten decision both ways: the dict state is
-                    # None while the instance dict is unset, a dict once set.
-                    tx.output.current_tracer.traced_sources.add(fn.dict_state_source)
-                    install_guard(
-                        fn.dict_state_source.make_guard(GuardBuilder.TYPE_MATCH)
+                # partial_new flattens fn only while fn has no instance dict. That
+                # is known only for a partial created while tracing.
+                if fn.source or tx.output.side_effects.is_attribute_mutation(fn):
+                    unimplemented(
+                        gb_type="functools.partial() of an existing partial",
+                        context=f"functools.partial({fn})",
+                        explanation="functools.partial() flattens an inner partial only if it has no instance dictionary, which Dynamo does not guard on.",
+                        hints=[
+                            "Create the inner partial inside the compiled function, or the outer partial outside of it.",
+                            *graph_break_hints.SUPPORTABLE,
+                        ],
                     )
-                # CPython fills an inner partial's functools.Placeholder slots
-                # (3.14+) with the outer args. Dynamo does not model that, so
-                # such partials are left wrapped.
-                placeholder = getattr(functools, "Placeholder", None)
-                if (
-                    fn.flattenable
-                    and not tx.output.side_effects.is_attribute_mutation(fn)
-                    and not (
-                        placeholder is not None
-                        and any(
-                            isinstance(v := arg.realize(), UserDefinedObjectVariable)
-                            and v.value is placeholder
-                            for arg in inner_args
-                        )
-                    )
-                ):
-                    # Like CPython's partial_new, merge a nested partial into
-                    # the new one instead of wrapping it.
-                    rest_args = inner_args + rest_args
-                    kwargs = {**inner_keywords, **kwargs}
-                    fn = inner_func
+                rest_args = fn.args + rest_args
+                kwargs = {**fn.keywords, **kwargs}
+                fn = fn.func
             # guards for the produced FunctoolsPartialVariable are installed in FunctoolsPartialVariable ctor from the
             # args and keywords
-            # A partial created while tracing has no instance dict unless
-            # setattr is traced on it, which the is_attribute_mutation check
-            # above sees, so it is not flattened.
             return variables.functions.FunctoolsPartialVariable(  # noqa: RVT001
-                fn, args=rest_args, keywords=kwargs, flattenable=True
+                fn, args=rest_args, keywords=kwargs
             )
         elif self.value is warnings.catch_warnings and not args:
             return variables.CatchWarningsCtxManagerVariable.create(tx, kwargs)

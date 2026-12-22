@@ -5820,6 +5820,17 @@
       ]
     }
   ],
+  "GB2202": [
+    {
+      "Gb_type": "functools.partial() of an existing partial",
+      "Context": "functools.partial({fn})",
+      "Explanation": "functools.partial() flattens an inner partial only if it has no instance dictionary, which Dynamo does not guard on.",
+      "Hints": [
+        "Create the inner partial inside the compiled function, or the outer partial outside of it.",
+        "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
   "GB2464": [
     {
       "Gb_type": "autograd.Function.apply: mark_dirty input not returned",

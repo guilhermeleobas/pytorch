@@ -184,7 +184,6 @@ from .source import (
     FlattenScriptObjectSource,
     FloatTensorSource,
     FSDPNNModuleSource,
-    FunctoolsPartialStateSource,
     GenericAttrSource,
     GetItemSource,
     GlobalSource,
@@ -355,10 +354,6 @@ def _native_method_matches(value: object, expected: NativeMethodMetadata) -> boo
         and value.__self__ is expected.receiver
         and value == getattr(expected.receiver, expected.name)
     )
-
-
-def _functools_partial_state(value: Any) -> object:
-    return functools.partial.__reduce__(value)[2]
 
 
 def _mapping_proxy_mapping(value: object) -> object:
@@ -874,7 +869,6 @@ _CHAINED_SOURCE_LAMBDAS: dict[type[Source], Callable[[Any], Any]] = {
     UnwrapCollectiveTensorSource: unwrap_async_collective_tensor,
     FlattenScriptObjectSource: lambda x: x.__obj_flatten__(),
     ScriptObjectQualifiedNameSource: lambda x: x._type().qualified_name(),
-    FunctoolsPartialStateSource: _functools_partial_state,
     # TODO: migrate this to a C++ accessor that reads the proxy's mapping.
     MappingProxyMappingSource: _mapping_proxy_mapping,
     AttrProxySource: lambda x: x.get_base(),

@@ -499,107 +499,6 @@ partial_fn = functools.partial(fn, scale=2)
             (True, ("asdf",), {"bar": True}, (("asdf", 1), {"bar": True})),
         )
 
-    def test_functools_partial_nested_global_flattened(self):
-        def fn(x):
-            p = functools.partial(global_partial_capture_args, bar=True)
-            return p.func is capture_args, p.args, p.keywords, p(x)
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        self.assertEqual(opt_fn(1), fn(1))
-        self.assertTrue(opt_fn(1)[0])
-        # Guarding must not create the inner partial's __dict__, which would
-        # stop eager from flattening it.
-        self.assertIsNone(global_partial_capture_args.__reduce__()[2][3])
-
-    def test_functools_partial_nested_with_attribute_not_flattened(self):
-        # A partial with an instance __dict__ is wrapped, not flattened.
-        def fn(inner, x):
-            p = functools.partial(inner, bar=True)
-            return p.func is inner, p.args, p.keywords, p(x.sin())
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
-        x = torch.randn(3)
-        inner = functools.partial(capture_args, "asdf")
-        self.assertEqual(opt_fn(inner, x), fn(inner, x))
-        self.assertFalse(opt_fn(inner, x)[0])
-        self.assertEqual(cnt.frame_count, 1)
-
-        inner.attr = "spam"
-        self.assertEqual(opt_fn(inner, x), fn(inner, x))
-        self.assertTrue(opt_fn(inner, x)[0])
-        self.assertEqual(cnt.frame_count, 2)
-
-    def test_functools_partial_nested_with_attribute_then_without(self):
-        # The flatten decision is guarded both ways: code compiled for an inner
-        # partial with an instance dict is not reused for one without.
-        def fn(inner, x):
-            p = functools.partial(inner, bar=True)
-            return p.func is inner, p.args, p.keywords, p(x.sin())
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
-        x = torch.randn(3)
-        inner = functools.partial(capture_args, "asdf")
-        inner.attr = "spam"
-        self.assertEqual(opt_fn(inner, x), fn(inner, x))
-        self.assertTrue(opt_fn(inner, x)[0])
-        self.assertEqual(cnt.frame_count, 1)
-
-        fresh = functools.partial(capture_args, "asdf")
-        self.assertEqual(opt_fn(fresh, x), fn(fresh, x))
-        self.assertFalse(opt_fn(fresh, x)[0])
-        self.assertEqual(cnt.frame_count, 2)
-
-        other = functools.partial(capture_args, "asdf")
-        other.attr = "eggs"
-        self.assertEqual(opt_fn(other, x), fn(other, x))
-        self.assertEqual(cnt.frame_count, 2)
-
-    def test_functools_partial_nested_subclass_flattened(self):
-        # CPython also flattens a partial subclass instance without an instance
-        # dict; before 3.13 only if the subclass keeps partial's __call__.
-        class PartialSubclass(functools.partial):
-            pass
-
-        class PartialSubclassWithCall(functools.partial):
-            def __call__(self, *args, **kwargs):
-                return super().__call__(*args, **kwargs)
-
-        class PartialSubclassWithReduce(functools.partial):
-            def __reduce__(self):
-                return (PartialSubclassWithReduce, (capture_args,))
-
-        def fn(inner, x):
-            p = functools.partial(inner, "b")
-            return p.func is capture_args, p.args, x.sin()
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        x = torch.randn(3)
-        for cls in (
-            PartialSubclass,
-            PartialSubclassWithCall,
-            PartialSubclassWithReduce,
-        ):
-            inner = cls(capture_args, "a")
-            self.assertEqual(opt_fn(inner, x), fn(inner, x))
-        self.assertTrue(opt_fn(PartialSubclass(capture_args, "a"), x)[0])
-
-    @unittest.skipIf(sys.version_info < (3, 14), "functools.Placeholder is 3.14+")
-    def test_functools_partial_nested_placeholder_not_flattened(self):
-        # CPython fills the inner partial's Placeholder slots with the outer
-        # args. Dynamo does not model Placeholder, so the inner partial is left
-        # wrapped instead of being merged into (Placeholder, 1, 2).
-        def fn(inner, x):
-            p = functools.partial(inner, 2)
-            return p.func is inner, p.args, x.sin()
-
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
-        inner = functools.partial(capture_args, functools.Placeholder, 1)
-        res = opt_fn(inner, torch.randn(3))
-        self.assertTrue(res[0])
-        self.assertEqual(res[1], (2,))
-
     def test_functools_partial_nested_merge_order(self):
         # Inner args come before outer args; outer keywords override inner ones.
         def fn(x):
@@ -627,26 +526,6 @@ partial_fn = functools.partial(fn, scale=2)
         self.assertEqual(res.args, ref.args)
         self.assertEqual(res.keywords, ref.keywords)
         self.assertEqual(res(1), ref(1))
-
-    def test_functools_partial_nested_instance_reduce_ignored(self):
-        # The dict state is read through partial's own __reduce__, so an
-        # instance __reduce__ (which itself creates the dict) cannot hide it.
-        def fn(inner, x):
-            p = functools.partial(inner)
-            return p.func is capture_args, p.args, x.sin()
-
-        cnt = torch._dynamo.testing.CompileCounter()
-        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
-        x = torch.randn(3)
-        inner = functools.partial(capture_args, "a")
-        saved = functools.partial.__reduce__(inner)
-        self.assertEqual(opt_fn(inner, x), fn(inner, x))
-        self.assertTrue(opt_fn(inner, x)[0])
-
-        inner.__reduce__ = lambda: saved
-        self.assertEqual(opt_fn(inner, x), fn(inner, x))
-        self.assertFalse(opt_fn(inner, x)[0])
-        self.assertEqual(cnt.frame_count, 2)
 
     @parametrize(
         "case",
@@ -764,127 +643,64 @@ partial_fn = functools.partial(fn, scale=2)
         self.assertEqual(calls, [2, 2])
         self.assertIs(results[0][0].func, results[1][0].func)
 
-    def test_functools_partial_nested_subclass_func_property_not_flattened(self):
-        # CPython merges the native fields, not a subclass's func property.
-        # Dynamo models the property, so such a subclass is left wrapped, and
-        # the returned partial still calls the stored function.
-        def visible(*args, **kwargs):
-            return "visible"
-
-        class PartialWithFuncProperty(functools.partial):
-            @property
-            def func(self):
-                return visible
-
+    def test_functools_partial_nested_existing_graph_breaks(self):
+        # CPython flattens inner only while it has no instance dict, which is
+        # not guarded on, so eager has to build the outer partial.
         def fn(inner, x):
-            return functools.partial(inner, "b"), x.sin()
+            y = x.sin()
+            p = functools.partial(inner, bar=True)
+            return p.func is inner, p.args, p.keywords, p(y.cos())
 
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        opt_fn = torch.compile(fn, backend="eager")
         x = torch.randn(3)
-        inner = PartialWithFuncProperty(capture_args, "a")
-        ref, _ = fn(inner, x)
-        res, _ = opt_fn(inner, x)
-        self.assertEqual(res(1), ref(1))
+        inner = functools.partial(capture_args, "asdf")
+        self.assertEqual(opt_fn(inner, x), fn(inner, x))
+        self.assertFalse(opt_fn(inner, x)[0])
+        inner.attr = "spam"
+        self.assertEqual(opt_fn(inner, x), fn(inner, x))
+        self.assertTrue(opt_fn(inner, x)[0])
 
-    @parametrize("field", ("func", "args", "keywords"))
-    def test_functools_partial_nested_native_fields(self, field):
-        def stored(*args, **kwargs):
-            return "stored", args, kwargs
+        torch._dynamo.reset()
+        strict_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        with self.assertRaisesRegex(Unsupported, "of an existing partial"):
+            strict_fn(inner, x)
 
-        def changed(*args, **kwargs):
-            return "changed", args, kwargs
-
-        def visible(*args, **kwargs):
-            return "visible", args, kwargs
-
-        public = {
-            "func": visible,
-            "args": ("public",),
-            "keywords": {"native": "public", "shared": "public"},
-        }
-
-        class Partial(functools.partial):
-            def __getattribute__(self, name):
-                if name in public:
-                    return public[name]
-                return super().__getattribute__(name)
-
-            def __reduce__(self):
-                raise AssertionError("The subclass reducer must not run")
-
-        def fn(inner, x):
-            p = functools.partial(inner, "outside", shared="outside")
-            projections = inner.func is visible, inner.args, inner.keywords
-            assumptions = (
-                p.func is stored,
-                p.args[0] == "inside",
-                p.keywords["native"] == "before",
-                "added" in p.keywords,
-            )
-            # Use the merged values, so they are value-guarded instead of kept
-            # as lazy pass-through constants that never recompile.
-            return p, projections, assumptions, x.sin() + sum(assumptions)
-
-        graphs, runs, escaped = [], [], []
-
-        def backend(gm, inputs):
-            graphs.append(gm)
-
-            def execute(*args):
-                runs.append(1)
-                return gm.forward(*args)
-
-            return execute
-
-        inner = Partial(stored, "inside", native="before", shared="inside")
-        x = torch.ones(3)
-        compiled = torch.compile(fn, backend=backend, fullgraph=True)
-        stages = 3 if field == "keywords" else 2
-        for stage in range(stages):
-            if stage == 1:
-                func, args, keywords, _ = functools.partial.__reduce__(inner)[2]
-                if field == "func":
-                    new_state = changed, args, keywords, None
-                    functools.partial.__setstate__(inner, new_state)
-                elif field == "args":
-                    new_state = func, ("changed",), keywords, None
-                    functools.partial.__setstate__(inner, new_state)
-                else:
-                    keywords["native"] = "after"
-            elif stage == 2:
-                functools.partial.__reduce__(inner)[2][2]["added"] = "new"
-
-            for _ in range(2):
-                ref, ref_public, ref_assumptions, _ = fn(inner, x)
-                res, res_public, res_assumptions, _ = compiled(inner, x)
-                self.assertIs(res.func, ref.func)
-                self.assertEqual(res.args, ref.args)
-                self.assertEqual(res.keywords, ref.keywords)
-                self.assertEqual(res_public, ref_public)
-                self.assertEqual(res_assumptions, ref_assumptions)
-                if escaped:
-                    self.assertIsNot(res, escaped[-1][0])
-                escaped.append((res, ref()))
-                self.assertIsNone(functools.partial.__reduce__(inner)[2][3])
-            self.assertEqual((len(graphs), len(runs)), (stage + 1, 2 * (stage + 1)))
-
-        for partial, result in escaped:
-            self.assertEqual(partial(), result)
-
-    def test_functools_partial_traced_setattr_not_flattened(self):
-        # setattr creates the instance dict of a partial built while tracing,
-        # so like CPython the outer partial must wrap it, not flatten it.
+    def test_functools_partial_nested_traced_setattr_graph_breaks(self):
+        # setattr creates the instance dict, so CPython does not flatten inner.
         def fn(x):
             inner = functools.partial(capture_args, "a")
             inner.attr = "spam"
             p = functools.partial(inner, bar=True)
             return (p.func is inner, p.func.attr, p.args, p.keywords), p(x.sin())
 
-        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
         x = torch.randn(3)
         ref = fn(x)
         self.assertEqual(ref[0], (True, "spam", (), {"bar": True}))
-        self.assertEqual(opt_fn(x), ref)
+        self.assertEqual(torch.compile(fn, backend="eager")(x), ref)
+        torch._dynamo.reset()
+        with self.assertRaisesRegex(Unsupported, "of an existing partial"):
+            torch.compile(fn, backend="eager", fullgraph=True)(x)
+
+    def test_functools_partial_identity(self):
+        def fn(a, b, x):
+            return a is b, x + 1
+
+        cnt = torch._dynamo.testing.CompileCounter()
+        opt_fn = torch.compile(fn, backend=cnt, fullgraph=True)
+        x = torch.randn(3)
+        a, b = functools.partial(capture_args), functools.partial(capture_args)
+        self.assertEqual(opt_fn(a, a, x), (True, x + 1))
+        self.assertEqual(opt_fn(a, b, x), (False, x + 1))
+        self.assertEqual(cnt.frame_count, 2)
+
+    @parametrize("name", ("func", "__call__", "__doc__", "__name__", "missing"))
+    def test_functools_partial_hasattr(self, name):
+        def fn(x):
+            return x + 1, hasattr(functools.partial(capture_args, "a"), name)
+
+        x = torch.randn(3)
+        opt_fn = torch.compile(fn, backend="eager", fullgraph=True)
+        self.assertEqual(opt_fn(x), fn(x))
 
     def test_classmethod_of_nameless_callable(self):
         # The bound method of classmethod(<callable without __name__>), e.g.
@@ -5019,7 +4835,6 @@ partial_fn = functools.partial(fn, scale=2)
         t = torch.randn(3)
         self.assertEqual(torch.compile(fn, fullgraph=True, backend="eager")(t), fn(t))
 
-    @unittest.expectedFailure
     def test_partials_hasattr_set_attr(self):
         def fn(t):
             f = lambda x, y: torch.sin(x) + torch.cos(y)
