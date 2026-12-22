@@ -89,6 +89,8 @@ class ConvertFrameReturn:
     apply_to_code: bool = True
     guarded_code: GuardedCode | None = None
     skip_reason: str | None = None
+    # False: run guarded_code for this frame only, without a cache entry.
+    store_guarded_code: bool = True
 
 
 def wrap_guarded_code(guarded_code: GuardedCode) -> ConvertFrameReturn:

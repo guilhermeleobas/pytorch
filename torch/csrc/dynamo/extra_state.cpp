@@ -532,12 +532,18 @@ CacheLookupResult record_compile_result(
     bool apply_to_code,
     FrameExecStrategy new_strategy,
     PyObject* guarded_code,
-    PyObject* backend) {
+    PyObject* backend,
+    bool store) {
   CacheLookupResult result{py::none(), ""};
   // Built outside the critical section, since reading guarded_code and
   // setting attributes run Python, then spliced in, which does not.
   std::list<CacheEntry> pending;
-  if (!Py_IsNone(guarded_code)) {
+  if (!Py_IsNone(guarded_code) && !store) {
+    // Run the new code for this frame only: no cache entry, so the next frame
+    // of this code compiles again.
+    result.code = py::handle(guarded_code).attr("code");
+    result.trace_annotation = "Unknown";
+  } else if (!Py_IsNone(guarded_code)) {
     CacheEntry& entry = pending.emplace_back(guarded_code, backend);
     entry.guard_manager.attr("code_ref") = py::weakref((PyObject*)code);
     result.code = entry.code;
