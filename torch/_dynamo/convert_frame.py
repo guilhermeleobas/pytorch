@@ -1767,7 +1767,10 @@ def _compile(
             # they are benign and do not generate any new graphs.
             hooks.guard_export_fn(output.guards)
 
-        return wrap_guarded_code(guarded_code), tracer_output
+        result = wrap_guarded_code(guarded_code)
+        # The inline cache installs no guards, so compiled code is never reused.
+        result.store_guarded_code = not config.enable_inline_cache
+        return result, tracer_output
 
     metrics_context = get_metrics_context()
     package_code_context = (

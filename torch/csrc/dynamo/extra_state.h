@@ -241,7 +241,8 @@ CacheLookupResult record_compile_result(
     bool apply_to_code,
     FrameExecStrategy new_strategy,
     PyObject* guarded_code,
-    PyObject* backend);
+    PyObject* backend,
+    bool store);
 
 // These return copies that hold their own references, so they stay valid after
 // torch._dynamo.reset() frees the cached entries.  Copies of the same entry
