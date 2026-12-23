@@ -115,7 +115,7 @@ def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> An
             return fn(tx, *args)
         if graph is not None:
             try:
-                out = _wrap(tx, graph.program(*args, tx=tx))
+                out = _wrap(tx, graph.program(tx, *args))
             except Exception:
                 counters["m_cache"]["m_cache_replay_error"] += 1
                 return fn(tx, *args)

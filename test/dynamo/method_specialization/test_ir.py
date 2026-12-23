@@ -8,7 +8,7 @@ from unittest import mock
 import torch._dynamo.test_case
 from torch._dynamo.ir import builder, ir
 from torch._dynamo.ir.instruction import GuardFailure
-from torch._dynamo.ir.recordgraph import Program, RecordGraph
+from torch._dynamo.ir.recordgraph import RecordGraph
 from torch._dynamo.testing import replay_values as replay
 from torch._dynamo.variables.constant import ConstantVariable
 from torch.testing._internal.common_utils import HardwareClassification
@@ -163,7 +163,7 @@ def _cpp_op(op, n):
 
     node_cls = cir.CallOp if isinstance(op.fn, cir.COp) else cir.PyOp
     node = node_cls(n, list(range(n)), [None] * n, op.fn)
-    return Program(n, n + 1, n, [node])
+    return functools.partial(cir.Program(n, n + 1, n, [node]), None)
 
 
 def _pynumber_as_ssize_t(x, err):
