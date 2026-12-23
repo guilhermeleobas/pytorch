@@ -28,43 +28,22 @@ is a const node each time it is an operand.
     already has.
   - guard(g, *args) appends a guard node: a decision the slot made on a
     traced value.
-- RecordGraph.compile() gives the Program of the graph: program(*values)
+- RecordGraph.compile() gives the Program of the graph: program(tx, *values)
   runs the nodes on the given inputs, and the same inputs must give the
   same output. A cache hit runs it.
 """
 
 from __future__ import annotations
 
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING
+
+from torch._C._dynamo import ir as cir
 
 from .instruction import Input, Output
 
 
 if TYPE_CHECKING:
-    from torch._C._dynamo import ir as cir
-
     from .node import Node
-
-
-class Program:
-    """The replay of a graph: runs its C++ nodes in order. slots has the inputs
-    and then the value of each node; output is the slot of the result, or -1."""
-
-    def __init__(
-        self, num_inputs: int, num_slots: int, output: int, nodes: list[cir.Node]
-    ) -> None:
-        self.num_inputs = num_inputs
-        self.num_slots = num_slots
-        self.output = output
-        self.nodes = nodes
-
-    def __call__(self, *args: Any, tx: Any = None) -> Any:
-        if len(args) != self.num_inputs:
-            raise TypeError("Dynamo IR: wrong number of inputs")
-        slots = [*args, *[None] * (self.num_slots - self.num_inputs)]
-        for node in self.nodes:
-            node.run(slots, tx)
-        return slots[self.output] if self.output >= 0 else None
 
 
 class RecordGraph:
@@ -73,7 +52,7 @@ class RecordGraph:
     def __init__(self) -> None:
         self.nodes: list[Node] = []
         # The program of the graph (compile()), set when a cache stores it.
-        self.program: Program | None = None
+        self.program: cir.Program | None = None
 
     def append(self, node: Node) -> None:
         self.nodes.append(node)
@@ -82,8 +61,8 @@ class RecordGraph:
     def inputs(self) -> list[Input]:
         return [n for n in self.nodes if isinstance(n, Input)]
 
-    def compile(self) -> Program | None:
-        """The graph as a Program: program(*values) runs the nodes on values,
+    def compile(self) -> cir.Program | None:
+        """The graph as a Program: program(tx, *values) runs the nodes on values,
         one for each input. None if a node has no C++ node."""
         inputs = self.inputs
         slots: dict[Node, int] = {n: i for i, n in enumerate(inputs)}
@@ -94,7 +73,7 @@ class RecordGraph:
             if isinstance(node, Output):
                 if node.x not in slots:
                     return None
-                return Program(len(inputs), len(slots), slots[node.x], nodes)
+                return cir.Program(len(inputs), len(slots), slots[node.x], nodes)
             out = len(slots) if node.has_value else -1
             cpp = node.lower(slots, out)
             if cpp is None:
@@ -103,7 +82,7 @@ class RecordGraph:
             if node.has_value:
                 slots[node] = out
         # No output: the graph gives None (or raises at its raise node).
-        return Program(len(inputs), len(slots), -1, nodes)
+        return cir.Program(len(inputs), len(slots), -1, nodes)
 
     def __str__(self) -> str:
         names: dict[Node, str] = {}
