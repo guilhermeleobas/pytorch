@@ -454,7 +454,7 @@ def replay_values(graph: "RecordGraph", *values: Any) -> Any:
     program = graph.compile()
     if program is None:
         raise AssertionError(f"no C++ program for the graph:\n{graph}")
-    return value(program(*map(box, values)))
+    return value(program(None, *map(box, values)))
 
 
 def standard_test(
