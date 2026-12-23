@@ -45,10 +45,9 @@ PyObject* torch_c_dynamo_ir_init() {
       .def_readonly("name", &COp::name)
       .def_readonly("arity", &COp::arity)
       .def("__repr__", [](const COp& op) { return "<C op " + op.name + ">"; })
-      .def("__call__", [](const COp& op, const py::args& args) {
+      .def("__call__", [](const COp& op, py::handle tx, const py::args& args) {
         PyObject* const* argv = &PyTuple_GET_ITEM(args.ptr(), 0);
-        size_t nargs = PyTuple_GET_SIZE(args.ptr());
-        PyObject* r = op.fn(argv, nargs);
+        PyObject* r = op.fn(tx.ptr(), argv, PyTuple_GET_SIZE(args.ptr()));
         if (r == nullptr) {
           throw py::error_already_set();
         }

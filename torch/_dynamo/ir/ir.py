@@ -1,7 +1,7 @@
 """The Dynamo IR ops (@op). Each op is an OpNode class (node.py) for the
 Python operation it names on plain values: tuple_get(t, i) is t[i].
-ir.tuple_get.fn(t, i) only computes; ir.tuple_get(tx, unbox(t), unbox(i)) also records it
-(tx.ir_builder.call, builder.py).
+ir.tuple_get.fn(tx, t, i) only computes; ir.tuple_get(tx, unbox(t), unbox(i))
+also records it (tx.ir_builder.call, builder.py).
 
 A value is a Python object: a primitive, a tuple of values, or an FX proxy for
 a symbolic int, float or bool (SymInt, SymFloat, SymBool). On bad input an op
@@ -22,6 +22,7 @@ from .node import op, Unboxed, unsupported
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from ..symbolic_convert import InstructionTranslatorBase
     from .builder import IRBuilder
 
 
@@ -246,11 +247,10 @@ def sym_concrete(u: Any) -> bool | int | float:
 
 
 @op
-def sym_call(fn: Callable[..., Any], *args: Any) -> Any:
+def sym_call(tx: InstructionTranslatorBase, fn: Callable[..., Any], *args: Any) -> Any:
     """fn(*args) with a symbolic operand, as a new FX node. A primitive operand
     is a constant in the node. The int and float ops use it."""
     import torch
-    from torch._dynamo.symbolic_convert import InstructionTranslator
     from torch._dynamo.utils import set_example_value
 
     examples = [sym_example(a) if is_sym(a) else a for a in args]
@@ -261,7 +261,6 @@ def sym_call(fn: Callable[..., Any], *args: Any) -> Any:
         unsupported(f"{fn.__name__} on {', '.join(map(repr, examples))}")
     if not isinstance(example, (torch.SymInt, torch.SymFloat, torch.SymBool)):
         return example
-    tx = InstructionTranslator.current_tx()
     proxy = tx.output.create_proxy("call_function", fn, args, {})
     set_example_value(proxy.node, example)
     tx.output.current_tracer.track_produced_symints(example, proxy)

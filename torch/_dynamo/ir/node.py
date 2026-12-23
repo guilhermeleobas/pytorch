@@ -130,7 +130,7 @@ class _OpMeta(type):
 
 
 class OpNode(Node, metaclass=_OpMeta):
-    """`fn(*args, **kwargs)` on the values of the operands. @op makes a
+    """`fn(tx, *args, **kwargs)` on the values of the operands. @op makes a
     subclass for each op, with fn and name. ir.tuple_len(tx, t) computes and
     records; ir.tuple_len.node(t) only makes the node."""
 
@@ -167,12 +167,12 @@ def op(
     *,
     name: str | None = None,
 ) -> Any:
-    """@op or @op(name=...): make fn an OpNode subclass. fn gives a
-    value, or None for a write. ir.tuple_len(tx, ir.unbox(t)) computes and records it;
-    ir.tuple_len.fn(t) only computes. An op gets each argument as the call gives
-    it: ir.unbox(vt) is the storage of vt, and vt is the VT itself (the value a
-    write stores in a list). fn can be a
-    C op (cir.COp): record time calls it, and replay runs it in a CallOp node."""
+    """@op or @op(name=...): make fn an OpNode subclass. fn takes the tx first,
+    and gives a value, or None for a write. ir.tuple_len(tx, ir.unbox(t))
+    computes and records it; ir.tuple_len.fn(tx, t) only computes. An op gets
+    each argument as the call gives it: ir.unbox(vt) is the storage of vt, and
+    vt is the VT itself (the value a write stores in a list). fn can be a C op
+    (cir.COp): record time calls it, and replay runs it in a CallOp node."""
 
     def make(f: Callable[..., Any]) -> type[OpNode]:
         n = name or (f.name if isinstance(f, cir.COp) else f.__name__)
