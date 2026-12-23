@@ -81,7 +81,7 @@ inline Py_ssize_t as_ssize(PyObject* i) {
   return PyLong_AsSsize_t(i);
 }
 
-// An op: fn(*operands), its Python fn.
+// An op: fn(tx, *operands), its Python fn.
 struct PyOp : Node {
   std::vector<Operand> args;
   py::object fn;
@@ -89,33 +89,30 @@ struct PyOp : Node {
       : args(operands(slots, literals)), fn(std::move(fn_)) {
     out = out_;
   }
-  bool run(PyObject** slots, PyObject* /*tx*/) override {
-    PyObject* argv[8];
-    if (args.size() > 8) {
-      PyErr_SetString(
-          PyExc_ValueError, "Dynamo IR: op with more than 8 operands");
-      return false;
-    }
-    for (size_t i = 0; i < args.size(); i++) {
-      argv[i] = args[i].get(slots);
+  bool run(PyObject** slots, PyObject* tx) override {
+    c10::SmallVector<PyObject*, 8> argv{tx};
+    for (const auto& a : args) {
+      argv.push_back(a.get(slots));
     }
     return set_out(
-        slots, out, PyObject_Vectorcall(fn.ptr(), argv, args.size(), nullptr));
+        slots,
+        out,
+        PyObject_Vectorcall(fn.ptr(), argv.data(), argv.size(), nullptr));
   }
 };
 
 // The op itself, like a CPython slot function: a new reference, or nullptr
 // with a Python error set. It trusts its operands: the slot code picks the op
 // from the VT types, and the cache key and the ops that make the operands keep
-// those types at replay.
-using OpFn = PyObject* (*)(PyObject* const* args, size_t nargs);
+// those types at replay. tx: the tx of the trace (None in a test).
+using OpFn = PyObject* (*)(PyObject* tx, PyObject* const* args, size_t nargs);
 
-// A C op. Python calls it (__call__) at record time; a CallOp node runs fn at
+// A C op. Python calls it (__call__) at record time; a CallOp node runs it at
 // replay.
 struct COp {
   std::string name;
   OpFn fn = nullptr;
-  int arity = -1; // -1: any number of operands
+  int arity = -1; // operands, without the tx. -1: any number
 };
 
 // The node of a COp.
@@ -130,12 +127,12 @@ struct CallOp : Node {
       : fn(op.fn), args(operands(slots, literals)) {
     out = out_;
   }
-  bool run(PyObject** slots, PyObject* /*tx*/) override {
+  bool run(PyObject** slots, PyObject* tx) override {
     c10::SmallVector<PyObject*, 8> argv;
     for (const auto& a : args) {
       argv.push_back(a.get(slots));
     }
-    return set_out(slots, out, fn(argv.data(), argv.size()));
+    return set_out(slots, out, fn(tx, argv.data(), argv.size()));
   }
 };
 

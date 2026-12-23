@@ -292,7 +292,7 @@ class IRBuilder:
         values = [_argument(a) for a in args]
         kwvalues = {k: _argument(v) for k, v in kwargs.items()}
         try:
-            result = op.fn(*values, **kwvalues)
+            result = op.fn(self._tx(), *values, **kwvalues)
         except MissingNodes:
             raise
         except Exception as e:
@@ -414,6 +414,11 @@ def plain(a: object) -> Any:
     if issubclass(type(a), variables.VariableTracker):
         return a.unbox()  # type: ignore[attr-defined]
     return a
+
+
+def run_unbox(tx: InstructionTranslatorBase, a: object) -> Any:
+    """What an unbox node runs."""
+    return plain(a)
 
 
 @contextlib.contextmanager
