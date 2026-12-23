@@ -1,4 +1,5 @@
 # Owner(s): ["module: dynamo"]
+import functools
 import operator
 import sys
 import warnings
@@ -116,30 +117,31 @@ v4 = int_add(v2, v3)
         self.assertEqual(replay(graph, 5, 6), 11)
 
     def test_ops_run_outside_recording(self):
-        self.assertEqual(ir.int_add.fn(3, 4), 7)
+        self.assertEqual(ir.int_add.fn(None, 3, 4), 7)
         self.assertEqual(ir.int_add.name, "int_add")
 
     def test_int_unary_ops(self):
-        self.assertIs(ir.int_bool.fn(3), True)
-        self.assertEqual(ir.int_int.fn(True), 1)
-        self.assertEqual(ir.int_index.fn(3), 3)
+        self.assertIs(ir.int_bool.fn(None, 3), True)
+        self.assertEqual(ir.int_int.fn(None, True), 1)
+        self.assertEqual(ir.int_index.fn(None, 3), 3)
 
     def test_float_unary_ops(self):
-        self.assertIs(ir.float_bool.fn(2.5), True)
-        self.assertEqual(ir.float_float.fn(2.5), 2.5)
+        self.assertIs(ir.float_bool.fn(None, 2.5), True)
+        self.assertEqual(ir.float_float.fn(None, 2.5), 2.5)
 
 
 class IROpsTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
     def test_pynumber_as_ssize_t(self):
-        self.assertEqual(ir.pynumber_as_ssize_t.fn(True, IndexError), 1)
+        self.assertEqual(ir.pynumber_as_ssize_t.fn(None, True, IndexError), 1)
         msg = "cannot fit 'int' into an index-sized integer"
         self.assertEqual(
-            run(ir.pynumber_as_ssize_t.fn, 2**70, IndexError), ("err", IndexError, msg)
+            run(ir.pynumber_as_ssize_t.fn, None, 2**70, IndexError),
+            ("err", IndexError, msg),
         )
         self.assertEqual(
-            run(ir.pynumber_as_ssize_t.fn, 2**70, OverflowError),
+            run(ir.pynumber_as_ssize_t.fn, None, 2**70, OverflowError),
             ("err", OverflowError, msg),
         )
 
@@ -285,7 +287,9 @@ class CppOpsTests(torch._dynamo.test_case.TestCase):
     def check(self, op, *args):
         n = len(args)
         self.assertEqual(
-            _outcome(_cpp_op(op, n), *args), _outcome(op.fn, *args), (op.name, args)
+            _outcome(_cpp_op(op, n), *args),
+            _outcome(op.fn, None, *args),
+            (op.name, args),
         )
 
     def check_c_op(self, op, reference, *args):
@@ -293,7 +297,7 @@ class CppOpsTests(torch._dynamo.test_case.TestCase):
         what reference gives. The op trusts its operands: args are of the types
         the slot code calls it with."""
         want = _outcome(reference, *args)
-        got = _outcome(op.fn, *args)
+        got = _outcome(op.fn, None, *args)
         replayed = _outcome(_cpp_op(op, len(args)), *args)
         self.assertEqual(got, want, (op.name, args))
         self.assertEqual(replayed, want, (op.name, args))
@@ -382,7 +386,8 @@ class CppOpsTests(torch._dynamo.test_case.TestCase):
         """A C list write: on copies of t, its fn and a replayed CallOp give
         what reference gives, and leave t as reference leaves it."""
         outcomes = []
-        for f in (reference, op.fn, _cpp_op(op, 1 + len(args))):
+        fn = functools.partial(op.fn, None)
+        for f in (reference, fn, _cpp_op(op, 1 + len(args))):
             u = list(t)
             outcomes.append((_outcome(f, u, *args), u))
         self.assertEqual(outcomes[1], outcomes[0], (op.name, t, args))
@@ -447,7 +452,7 @@ class CppOpsTests(torch._dynamo.test_case.TestCase):
                 self.check_c_write(ir.list_extend, extend, t, v)
         # t extends itself: from a snapshot.
         t = [1, 2]
-        ir.list_extend.fn(t, t)
+        ir.list_extend.fn(None, t, t)
         self.assertEqual(t, [1, 2, 1, 2])
 
 
