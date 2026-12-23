@@ -149,5 +149,6 @@ void init_tuple_ops(py::module& m);
 void init_list_ops(py::module& m);
 void init_dict_ops(py::module& m);
 void init_set_ops(py::module& m);
+void init_cache(py::module& m);
 
 } // namespace torch::dynamo::ir

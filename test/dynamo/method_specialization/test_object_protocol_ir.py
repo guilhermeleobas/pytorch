@@ -944,7 +944,7 @@ class CachedIRTests(torch._dynamo.test_case.TestCase):
         for fn, python, values, other in cases:
             with self.subTest(fn=fn.__name__, values=values):
                 trace(fn, *values)
-                (graph,) = fn.cache.values()
+                ((graph,),) = fn.cache.values()
                 for args in (values, other):
                     self.assertEqual(replay(graph, *args), python(*args))
 
