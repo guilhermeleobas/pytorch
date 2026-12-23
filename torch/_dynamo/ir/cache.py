@@ -1,5 +1,7 @@
 """@m_cached: record a Dynamo function fn(tx, *vts) once per tuple of VT
-types, then replay the RecordGraph in place of calling fn.
+types, then replay the RecordGraph in place of calling fn. The key of a user
+object also has its class and the class's tp_version_tag. The lookup and the
+replay are in C++ (cir.CachedFn, cache.cpp); this file records.
 
 On a replay that does not apply (a guard fails, an op raises) fn runs, so it
 gives Dynamo's own result or exception. Inside the recording of another
@@ -17,9 +19,10 @@ from __future__ import annotations
 
 import functools
 import logging
-from typing import Any, TYPE_CHECKING
+from typing import Any, NamedTuple, TYPE_CHECKING
 
 import torch._logging
+from torch._C._dynamo import ir as cir
 
 from .. import variables
 from ..utils import counters
@@ -66,6 +69,15 @@ def _wrap(tx: Any, value: Any) -> Any:
     return value  # a VT, e.g. the item tuple_get gives
 
 
+class ClassKey(NamedTuple):
+    """The part of an @m_cached key for a VT whose type does not fix the Python
+    class: a user object or a lazy VT."""
+
+    vt: type
+    cls: type
+    tag: int
+
+
 def _effects(tx: Any) -> tuple[int, int]:
     """What a recording can change that is not a node yet: FX nodes and guards.
     A replay would skip them, so a recording that changes them is not stored.
@@ -79,15 +91,15 @@ def _effects(tx: Any) -> tuple[int, int]:
 # A key whose recording was not stored this many times in a row: fn runs
 # with no recording from then on.
 _BYPASS_LIMIT = 3
-_BYPASS: Any = object()
+_BYPASS: Any = None
 
 
 def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> Any:
     """store: fn is a store (x[k] = v), whose result is None for every value."""
     if fn is None:
         return functools.partial(m_cached, store=store)
-    # key -> its graph, or _BYPASS.
-    cache: dict[tuple[Any, ...], Any] = {}
+    # key -> its graphs, tried in order (one for now), or [_BYPASS].
+    cache: dict[tuple[Any, ...], list[Any]] = {}
     # key -> recordings in a row that were not stored.
     bypasses: dict[tuple[Any, ...], int] = {}
     _caches.append(cache)
@@ -98,31 +110,16 @@ def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> An
         n = bypasses.get(key, 0) + 1
         bypasses[key] = n
         if n >= _BYPASS_LIMIT:
-            cache[key] = _BYPASS
+            cache[key] = [_BYPASS]
 
-    @functools.wraps(fn)
-    def wrapper(tx: InstructionTranslatorBase, *args: VariableTracker, **kwargs) -> Any:
-        # The cache key: the type of each VT argument, and each other
-        # argument itself, since the graph has it as a constant.
-        if kwargs or not tx.ir_builder.cache_enabled:
-            return fn(tx, *args, **kwargs)
-        # Inside another recording, the graph is copied into the outer graph.
-        vt = variables.VariableTracker
-        key = tuple(type(a) if isinstance(a, vt) else a for a in args)
-        graph = cache.get(key)
-        if graph is _BYPASS:
-            counters["m_cache"]["m_cache_skip"] += 1
+    def record(
+        tx: InstructionTranslatorBase, key: tuple[Any, ...], *args: VariableTracker
+    ) -> Any:
+        """Run fn for a call that no graph of the key applies to, and store its
+        graph."""
+        if key in cache:
+            counters["m_cache"]["m_cache_replay_error"] += 1
             return fn(tx, *args)
-        if graph is not None:
-            try:
-                out = _wrap(tx, graph.program(tx, *args))
-            except Exception:
-                counters["m_cache"]["m_cache_replay_error"] += 1
-                return fn(tx, *args)
-            counters["m_cache"]["m_cache_hit"] += 1
-            return (
-                tx.ir_builder.splice(graph, args, out) if tx.ir_builder.enabled else out
-            )
         graph = RecordGraph()
         effects = _effects(tx)
         try:
@@ -149,7 +146,7 @@ def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> An
             graph.program = graph.compile()
             stored = graph.program is not None
         if stored:
-            cache[key] = graph
+            cache[key] = [graph]
             bypasses.pop(key, None)
             counters["m_cache"]["m_cache_miss"] += 1
             if dynamo_ir_log.isEnabledFor(logging.DEBUG):
@@ -159,5 +156,4 @@ def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> An
             bypass(key)
         return tx.ir_builder.splice(graph, args, out) if tx.ir_builder.enabled else out
 
-    wrapper.cache = cache  # type: ignore[attr-defined]
-    return wrapper
+    return functools.wraps(fn)(cir.CachedFn(fn, record, cache))
