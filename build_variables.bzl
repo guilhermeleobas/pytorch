@@ -992,6 +992,7 @@ libtorch_python_core_sources = [
     "torch/csrc/dynamo/global_state_guard.cpp",
     "torch/csrc/dynamo/guards.cpp",
     "torch/csrc/dynamo/inductor_runtime_helpers.cpp",
+    "torch/csrc/dynamo/ir/cache.cpp",
     "torch/csrc/dynamo/ir/common.cpp",
     "torch/csrc/dynamo/ir/constant_ops.cpp",
     "torch/csrc/dynamo/ir/dict_ops.cpp",

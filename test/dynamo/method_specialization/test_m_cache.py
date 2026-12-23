@@ -92,7 +92,7 @@ class IRCacheTests(torch._dynamo.test_case.TestCase):
             self.assertEqual(out.value, 11)
             hits = {"m_cache_hit": 1} if warm else {}
             self.assertEqual(counters["m_cache"], {"m_cache_miss": 2, **hits})
-            (graph,) = first_plus_one.cache.values()
+            ((graph,),) = first_plus_one.cache.values()
             self.assertExpectedInline(
                 str(graph),
                 """\

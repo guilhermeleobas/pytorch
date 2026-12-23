@@ -6,11 +6,9 @@
 //
 // The nodes are in common.h, instructions.cpp and the *_ops.cpp files.
 
-#include <c10/util/ScopeExit.h>
 #include <torch/csrc/dynamo/ir/common.h>
 #include <torch/csrc/dynamo/ir/ir.h>
-
-#include <algorithm>
+#include <torch/csrc/dynamo/ir/program.h>
 
 namespace torch::dynamo {
 
@@ -18,52 +16,18 @@ using namespace torch::dynamo::ir;
 
 namespace {
 
-// The replay of a graph: runs its nodes in order. The slots have the inputs and
-// then the value of each node. output is the slot of the result, or -1.
-struct Program {
-  size_t num_inputs = 0;
-  size_t num_slots = 0;
-  int output = -1;
-  std::vector<NodePtr> nodes;
-
-  // The inputs are borrowed. A new reference, or nullptr with a Python error
-  // set.
-  PyObject* run(PyObject* tx, PyObject* const* inputs) const {
-    c10::SmallVector<PyObject*, 16> slots(num_slots, nullptr);
-    std::copy_n(inputs, num_inputs, slots.begin());
-    auto clear = c10::make_scope_exit([&] {
-      for (size_t i = num_inputs; i < num_slots; i++) {
-        Py_XDECREF(slots[i]);
-      }
-    });
-    for (const auto& node : nodes) {
-      if (!node->run(slots.data(), tx)) {
-        return nullptr;
-      }
-    }
-    return Py_NewRef(output >= 0 ? slots[output] : Py_None);
-  }
-};
-
 // program(tx, *inputs). A plain CPython method: the argument handling of a
 // pybind method costs more than a small node.
 PyObject* program_call(
     PyObject* self,
     PyObject* const* args,
     Py_ssize_t nargs) {
-  try {
-    const auto& program = *py::handle(self).cast<Program*>();
-    if (static_cast<size_t>(nargs) != program.num_inputs + 1) {
-      PyErr_SetString(PyExc_TypeError, "Dynamo IR: wrong number of inputs");
-      return nullptr;
-    }
-    return program.run(args[0], args + 1);
-  } catch (py::error_already_set& e) {
-    e.restore();
-  } catch (const std::exception& e) {
-    PyErr_SetString(PyExc_RuntimeError, e.what());
+  if (nargs == 0) {
+    PyErr_SetString(PyExc_TypeError, "Dynamo IR: a program needs the tx");
+    return nullptr;
   }
-  return nullptr;
+  const auto& program = *py::handle(self).cast<Program*>();
+  return program.run(args[0], args + 1, static_cast<size_t>(nargs) - 1);
 }
 
 PyMethodDef program_call_def = {
@@ -124,6 +88,7 @@ PyObject* torch_c_dynamo_ir_init() {
   init_list_ops(py_m);
   init_dict_ops(py_m);
   init_set_ops(py_m);
+  init_cache(py_m);
   return m;
 }
 
