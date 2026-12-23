@@ -43,9 +43,9 @@ class Unbox(Node):
         return Unbox(mapping[self.x])
 
     def lower(self, slots: dict[Node, int], out: int) -> Any:
-        from .builder import plain
+        from .builder import run_unbox
 
-        return cir.PyOp(out, [slots[self.x]], [None], plain)
+        return cir.PyOp(out, [slots[self.x]], [None], run_unbox)
 
 
 class Box(Node):
@@ -65,7 +65,7 @@ class Box(Node):
         return cir.PyOp(out, [slots[self.x]], [None], _box)
 
 
-def _box(value: Any) -> Any:
+def _box(tx: Any, value: Any) -> Any:
     from .builder import _PRIMITIVES
 
     if type(value) not in _PRIMITIVES:

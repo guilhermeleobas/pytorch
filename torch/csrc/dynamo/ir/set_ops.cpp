@@ -8,7 +8,7 @@ namespace torch::dynamo::ir {
 namespace {
 
 // len(s)
-PyObject* set_len(PyObject* const* args, size_t /*nargs*/) {
+PyObject* set_len(PyObject* /*tx*/, PyObject* const* args, size_t /*nargs*/) {
   return PyLong_FromSsize_t(PyDict_GET_SIZE(args[0]));
 }
 

@@ -8,48 +8,48 @@ namespace torch::dynamo::ir {
 namespace {
 
 // An abstract API call on two primitives (operator.sub is PyNumber_Subtract).
-#define IR_BINARY(name, api)                      \
-  PyObject* name(PyObject* const* args, size_t) { \
-    return api(args[0], args[1]);                 \
+#define IR_BINARY(name, api)                                        \
+  PyObject* name(PyObject* /*tx*/, PyObject* const* args, size_t) { \
+    return api(args[0], args[1]);                                   \
   }
 
-#define IR_COMPARE(name, op)                           \
-  PyObject* name(PyObject* const* args, size_t) {      \
-    return PyObject_RichCompare(args[0], args[1], op); \
+#define IR_COMPARE(name, op)                                        \
+  PyObject* name(PyObject* /*tx*/, PyObject* const* args, size_t) { \
+    return PyObject_RichCompare(args[0], args[1], op);              \
   }
 
 // type.__slot__(a, b): the slot of type (int.__add__ is long_add). The slot
 // needs a to be a type instance (a subclass too); it takes any b.
-#define IR_SLOT_BINARY(name, Type, slot)              \
-  PyObject* name(PyObject* const* args, size_t) {     \
-    return Type.tp_as_number->slot(args[0], args[1]); \
+#define IR_SLOT_BINARY(name, Type, slot)                            \
+  PyObject* name(PyObject* /*tx*/, PyObject* const* args, size_t) { \
+    return Type.tp_as_number->slot(args[0], args[1]);               \
   }
 
 // type.__slot__(a): the unary slot of type (int.__neg__ is long_neg), on a
 // type instance (a subclass too: int.__index__ of an IntEnum member).
-#define IR_SLOT_UNARY(name, Type, slot)           \
-  PyObject* name(PyObject* const* args, size_t) { \
-    return Type.tp_as_number->slot(args[0]);      \
+#define IR_SLOT_UNARY(name, Type, slot)                             \
+  PyObject* name(PyObject* /*tx*/, PyObject* const* args, size_t) { \
+    return Type.tp_as_number->slot(args[0]);                        \
   }
 
 // type.__bool__(a): nb_bool gives a C int; the slot wrapper gives a bool.
-#define IR_SLOT_BOOL(name, Type)                  \
-  PyObject* name(PyObject* const* args, size_t) { \
-    int r = Type.tp_as_number->nb_bool(args[0]);  \
-    return r < 0 ? nullptr : PyBool_FromLong(r);  \
+#define IR_SLOT_BOOL(name, Type)                                    \
+  PyObject* name(PyObject* /*tx*/, PyObject* const* args, size_t) { \
+    int r = Type.tp_as_number->nb_bool(args[0]);                    \
+    return r < 0 ? nullptr : PyBool_FromLong(r);                    \
   }
 
 // A slot of a type that is not a number slot, on an instance of that type
 // (str.__len__ is sq_length, int.__repr__ is tp_repr).
-#define IR_TYPE_UNARY(name, type_ptr, f)          \
-  PyObject* name(PyObject* const* args, size_t) { \
-    return f(type_ptr, args[0]);                  \
+#define IR_TYPE_UNARY(name, type_ptr, f)                            \
+  PyObject* name(PyObject* /*tx*/, PyObject* const* args, size_t) { \
+    return f(type_ptr, args[0]);                                    \
   }
 
 // str and bytes sequence slots: a is an exact str (bytes).
-#define IR_SEQ_BINARY(name, type_ptr, f)          \
-  PyObject* name(PyObject* const* args, size_t) { \
-    return f(args[0], args[1]);                   \
+#define IR_SEQ_BINARY(name, type_ptr, f)                            \
+  PyObject* name(PyObject* /*tx*/, PyObject* const* args, size_t) { \
+    return f(args[0], args[1]);                                     \
   }
 
 PyObject* slot_repr(PyTypeObject* t, PyObject* a) {

@@ -23,7 +23,10 @@ int long_sign(PyObject* x) {
 // Py_ssize_t range raises err("cannot fit 'int' into an index-sized
 // integer"), or clips to the range when err is None. A C ssize_t, so a bool or
 // an int subclass comes back as a plain int.
-PyObject* pynumber_as_ssize_t(PyObject* const* args, size_t /*nargs*/) {
+PyObject* pynumber_as_ssize_t(
+    PyObject* /*tx*/,
+    PyObject* const* args,
+    size_t /*nargs*/) {
   PyObject* x = args[0];
   PyObject* err = args[1];
   Py_ssize_t v = PyLong_AsSsize_t(x);
@@ -45,14 +48,20 @@ PyObject* pynumber_as_ssize_t(PyObject* const* args, size_t /*nargs*/) {
 // wrap_index(i, n): i + n if i is negative, else i: the index
 // PySequence_GetItem, PySequence_SetItem and PySequence_DelItem give to the
 // slot.
-PyObject* wrap_index(PyObject* const* args, size_t /*nargs*/) {
+PyObject* wrap_index(
+    PyObject* /*tx*/,
+    PyObject* const* args,
+    size_t /*nargs*/) {
   PyObject* i = args[0];
   return long_sign(i) < 0 ? PyNumber_Add(i, args[1]) : Py_NewRef(i);
 }
 
 // The slot took its no-source path (no guards): a VT with a source is not
 // this graph.
-PyObject* vt_no_source(PyObject* const* args, size_t /*nargs*/) {
+PyObject* vt_no_source(
+    PyObject* /*tx*/,
+    PyObject* const* args,
+    size_t /*nargs*/) {
   PyObject* source = PyObject_GetAttr(args[0], str_source);
   if (source == nullptr) {
     return nullptr;
@@ -66,7 +75,10 @@ PyObject* vt_no_source(PyObject* const* args, size_t /*nargs*/) {
 }
 
 // The slot took its write path: an immutable VT is not this graph.
-PyObject* vt_mutable(PyObject* const* args, size_t /*nargs*/) {
+PyObject* vt_mutable(
+    PyObject* /*tx*/,
+    PyObject* const* args,
+    size_t /*nargs*/) {
   PyObject* r = PyObject_CallMethodNoArgs(args[0], str_is_mutable);
   if (r == nullptr) {
     return nullptr;

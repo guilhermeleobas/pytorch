@@ -19,7 +19,7 @@ is tracked by its identity, so a primitive (an int, a str) is not tracked: it
 is a const node each time it is an operand.
 
 - An op (an OpNode subclass) names a Python operation on plain values:
-  tuple_get(t, i) is t[i]. ir.tuple_get.fn(t, i) only computes;
+  tuple_get(t, i) is t[i]. ir.tuple_get.fn(tx, t, i) only computes;
   ir.tuple_get(tx, unbox(t), unbox(i)) computes and records.
 - tx.ir_builder (builder.py) records. It is a disabled IRBuilder, which records nothing,
   except while record() runs a bytecode instruction:
@@ -37,12 +37,12 @@ from __future__ import annotations
 
 from typing import Any, TYPE_CHECKING
 
-from torch._C._dynamo import ir as cir
-
 from .instruction import Input, Output
 
 
 if TYPE_CHECKING:
+    from torch._C._dynamo import ir as cir
+
     from .node import Node
 
 
