@@ -990,6 +990,7 @@ libtorch_python_core_sources = [
     "torch/csrc/dynamo/extra_state.cpp",
     "torch/csrc/dynamo/framelocals_mapping.cpp",
     "torch/csrc/dynamo/guards.cpp",
+    "torch/csrc/dynamo/ir/cache.cpp",
     "torch/csrc/dynamo/ir/common.cpp",
     "torch/csrc/dynamo/ir/constant_ops.cpp",
     "torch/csrc/dynamo/ir/dict_ops.cpp",
