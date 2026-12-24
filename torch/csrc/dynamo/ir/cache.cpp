@@ -47,8 +47,6 @@ struct PyObjects {
 };
 
 PyObject* str_ir_builder = nullptr;
-PyObject* str_cache_enabled = nullptr;
-PyObject* str_enabled = nullptr;
 PyObject* str_splice = nullptr;
 PyObject* str_program = nullptr;
 PyObject* str_unwrap = nullptr;
@@ -66,12 +64,34 @@ py::object steal(PyObject* r) {
   return py::reinterpret_steal<py::object>(r);
 }
 
-bool attr_is_true(const py::object& o, PyObject* name) {
-  int r = PyObject_IsTrue(steal(PyObject_GetAttr(o.ptr(), name)).ptr());
-  if (r < 0) {
+// The base class of IRBuilder: the flags that each lookup reads.
+struct BuilderFlags {
+  PyObject_HEAD
+  // Use the cache.
+  char cache_enabled;
+  // The builder records.
+  char enabled;
+};
+
+std::array<PyMemberDef, 3> builder_flags_members{
+    {{"cache_enabled",
+      T_BOOL,
+      offsetof(BuilderFlags, cache_enabled),
+      0,
+      nullptr},
+     {"enabled", T_BOOL, offsetof(BuilderFlags, enabled), 0, nullptr},
+     {nullptr}}};
+
+PyTypeObject builder_flags_type = {PyVarObject_HEAD_INIT(nullptr, 0)
+};
+
+const BuilderFlags& flags(const py::object& builder) {
+  if (!PyObject_TypeCheck(builder.ptr(), &builder_flags_type)) {
+    PyErr_Format(
+        PyExc_TypeError, "expected an IRBuilder, got %R", builder.ptr());
     throw py::error_already_set();
   }
-  return r == 1;
+  return *(BuilderFlags*)builder.ptr();
 }
 
 // cls.tp_version_tag, which CPython changes when cls or a base changes. 0 if
@@ -123,13 +143,28 @@ py::object key_part(PyObject* a) {
       PyType_IsSubtype(t, objects.vt) ? (PyObject*)t : a);
 }
 
+// d[key], or null if d has no key.
+py::object dict_get(PyObject* d, PyObject* key) {
+  PyObject* found = nullptr;
+  if (PyDict_GetItemRef(d, key, &found) < 0) {
+    throw py::error_already_set();
+  }
+  return py::reinterpret_steal<py::object>(found);
+}
+
+// counters["m_cache"][name] += 1. The dict calls skip the Python __setitem__
+// lookup of Counter.
 void count(PyObject* name) {
-  auto counter =
-      steal(PyObject_GetItem(PyObjects::get().counters, str_m_cache));
-  auto one = steal(PyLong_FromLong(1));
-  auto old = steal(PyObject_GetItem(counter.ptr(), name));
-  auto value = steal(PyNumber_Add(old.ptr(), one.ptr()));
-  if (PyObject_SetItem(counter.ptr(), name, value.ptr()) < 0) {
+  PyObject* counters = PyObjects::get().counters;
+  auto counter = dict_get(counters, str_m_cache);
+  if (!counter) {
+    // The defaultdict makes it.
+    counter = steal(PyObject_GetItem(counters, str_m_cache));
+  }
+  auto old = dict_get(counter.ptr(), name);
+  Py_ssize_t n = old ? PyLong_AsSsize_t(old.ptr()) : 0;
+  auto value = steal(PyLong_FromSsize_t(n + 1));
+  if (PyDict_SetItem(counter.ptr(), name, value.ptr()) < 0) {
     throw py::error_already_set();
   }
 }
@@ -186,18 +221,14 @@ py::object call(
   }
   PyObject* tx = args[0];
   auto builder = steal(PyObject_GetAttr(tx, str_ir_builder));
-  if (!attr_is_true(builder, str_cache_enabled)) {
+  if (!flags(builder).cache_enabled) {
     return call_fn();
   }
   auto key = steal(PyTuple_New(static_cast<Py_ssize_t>(n) - 1));
   for (size_t i = 1; i < n; i++) {
     PyTuple_SET_ITEM(key.ptr(), i - 1, key_part(args[i]).release().ptr());
   }
-  PyObject* found = nullptr;
-  if (PyDict_GetItemRef(self->cache, key.ptr(), &found) < 0) {
-    throw py::error_already_set();
-  }
-  auto graphs = py::reinterpret_steal<py::object>(found);
+  auto graphs = dict_get(self->cache, key.ptr());
   for (Py_ssize_t i = 0; graphs && i < PyList_GET_SIZE(graphs.ptr()); i++) {
     auto graph = steal(PyList_GetItemRef(graphs.ptr(), i));
     if (graph.is_none()) {
@@ -210,7 +241,7 @@ py::object call(
     }
     count(str_m_cache_hit);
     // Inside another recording, the graph is copied into the outer graph.
-    if (attr_is_true(builder, str_enabled)) {
+    if (flags(builder).enabled) {
       auto inputs = steal(PyTuple_New(static_cast<Py_ssize_t>(n) - 1));
       for (size_t j = 1; j < n; j++) {
         PyTuple_SET_ITEM(inputs.ptr(), j - 1, Py_NewRef(args[j]));
@@ -305,8 +336,6 @@ PyTypeObject cached_fn_type = {PyVarObject_HEAD_INIT(nullptr, 0)
 
 void init_cache(py::module& m) {
   str_ir_builder = PyUnicode_InternFromString("ir_builder");
-  str_cache_enabled = PyUnicode_InternFromString("cache_enabled");
-  str_enabled = PyUnicode_InternFromString("enabled");
   str_splice = PyUnicode_InternFromString("splice");
   str_program = PyUnicode_InternFromString("program");
   str_unwrap = PyUnicode_InternFromString("unwrap");
@@ -333,6 +362,16 @@ void init_cache(py::module& m) {
     throw py::error_already_set();
   }
   m.attr("CachedFn") = py::handle((PyObject*)&cached_fn_type);
+
+  builder_flags_type.tp_name = "torch._C._dynamo.ir.BuilderFlags";
+  builder_flags_type.tp_basicsize = sizeof(BuilderFlags);
+  builder_flags_type.tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE;
+  builder_flags_type.tp_new = PyType_GenericNew;
+  builder_flags_type.tp_members = builder_flags_members.data();
+  if (PyType_Ready(&builder_flags_type) < 0) {
+    throw py::error_already_set();
+  }
+  m.attr("BuilderFlags") = py::handle((PyObject*)&builder_flags_type);
 
   m.def("type_version", [](const py::type& cls) {
     return type_version((PyTypeObject*)cls.ptr());
