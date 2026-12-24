@@ -994,6 +994,7 @@ libtorch_python_core_sources = [
     "torch/csrc/dynamo/ir/common.cpp",
     "torch/csrc/dynamo/ir/constant_ops.cpp",
     "torch/csrc/dynamo/ir/dict_ops.cpp",
+    "torch/csrc/dynamo/ir/getattr_ops.cpp",
     "torch/csrc/dynamo/ir/instructions.cpp",
     "torch/csrc/dynamo/ir/list_ops.cpp",
     "torch/csrc/dynamo/ir/misc.cpp",

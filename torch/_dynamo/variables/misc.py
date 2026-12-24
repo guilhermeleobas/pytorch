@@ -487,6 +487,7 @@ class SuperVariable(VariableTracker):
             return self.objvar.call_base_method(tx, name, args, kwargs)
         elif inner_fn is object.__getattribute__:
             attr_name = args[0].value  # type: ignore[attr-defined]
+            tx.ir_builder.pin(args[0])
             # object.__getattribute__ IS PyObject_GenericGetAttr.  Delegate
             # to the shared implementation so that __dict__, __class__,
             # polyfilled C descriptors, etc. are all handled consistently.

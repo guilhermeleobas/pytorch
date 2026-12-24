@@ -1,14 +1,16 @@
 """@m_cached: record a Dynamo function fn(tx, *vts) once per tuple of VT
 types, then replay the RecordGraph in place of calling fn. The key of a user
-object also has its class and the class's tp_version_tag. The lookup and the
-replay are in C++ (cir.CachedFn, cache.cpp); this file records.
+object also has its class and the class's tp_version_tag, and can have more
+than one graph (_MAX_CLASS_GRAPHS). The lookup and the replay are in C++
+(cir.CachedFn, cache.cpp); this file records.
 
 On a replay that does not apply (a guard fails, an op raises) fn runs, so it
 gives Dynamo's own result or exception. Inside the recording of another
 function, the graph is copied into the outer graph (IRBuilder.splice).
 
 counters["m_cache"] counts each call: m_cache_hit (replayed), m_cache_miss
-(recorded and stored), m_cache_bypass (recorded, not
+(recorded and stored), m_cache_unsupported (a class with no version tag: fn
+runs, nothing is recorded), m_cache_bypass (recorded, not
 stored: the path raised,
 has no nodes, or its output is not a node) and m_cache_replay_error (the
 replay raised, fn ran). With TORCH_LOGS=+dynamo_ir, each stored graph is
@@ -69,6 +71,9 @@ def _wrap(tx: Any, value: Any) -> Any:
     return value  # a VT, e.g. the item tuple_get gives
 
 
+type_version = cir.type_version
+
+
 class ClassKey(NamedTuple):
     """The part of an @m_cached key for a VT whose type does not fix the Python
     class: a user object or a lazy VT."""
@@ -78,54 +83,72 @@ class ClassKey(NamedTuple):
     tag: int
 
 
-def _effects(tx: Any) -> tuple[int, int]:
-    """What a recording can change that is not a node yet: FX nodes and guards.
-    A replay would skip them, so a recording that changes them is not stored.
-    Side effects are not checked: a replay can drop a write."""
+def _has_class(key: tuple[Any, ...]) -> bool:
+    return any(type(k) is ClassKey for k in key)
+
+
+def _num_fx_nodes(tx: Any) -> int:
+    """FX nodes are not in the graph yet: a replay would skip them, so a
+    recording that adds one is not stored. Frame guards and side effects are
+    not checked: a replay can drop them."""
     output = getattr(tx, "output", None)
-    if output is None:
-        return (0, 0)
-    return (len(output.graph.nodes), len(output.guards))
+    return 0 if output is None else len(output.graph.nodes)
 
 
 # A key whose recording was not stored this many times in a row: fn runs
 # with no recording from then on.
 _BYPASS_LIMIT = 3
 _BYPASS: Any = None
+# A name is not in the instance __dict__ of a user object, or it is: as a
+# constant (a graph for each type), another value or a pending write.
+_MAX_CLASS_GRAPHS = 4
 
 
 def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> Any:
     """store: fn is a store (x[k] = v), whose result is None for every value."""
     if fn is None:
         return functools.partial(m_cached, store=store)
-    # key -> its graphs, tried in order (one for now), or [_BYPASS].
+    # key -> its graphs, tried in order. A last _BYPASS stops more recordings.
     cache: dict[tuple[Any, ...], list[Any]] = {}
     # key -> recordings in a row that were not stored.
     bypasses: dict[tuple[Any, ...], int] = {}
     _caches.append(cache)
     _caches.append(bypasses)
 
-    def bypass(key: tuple[Any, ...]) -> None:
+    def bypass(tx: InstructionTranslatorBase, key: tuple[Any, ...]) -> None:
         counters["m_cache"]["m_cache_bypass"] += 1
+        if tx.ir_builder.enabled:
+            # The outer recording fails too and runs fn again: count it once.
+            return
         n = bypasses.get(key, 0) + 1
         bypasses[key] = n
         if n >= _BYPASS_LIMIT:
-            cache[key] = [_BYPASS]
+            cache.setdefault(key, []).append(_BYPASS)
 
     def record(
         tx: InstructionTranslatorBase, key: tuple[Any, ...], *args: VariableTracker
     ) -> Any:
         """Run fn for a call that no graph of the key applies to, and store its
         graph."""
-        if key in cache:
-            counters["m_cache"]["m_cache_replay_error"] += 1
+        if tx.ir_builder.inlines:
+            # An inlined frame records into the graph of its caller, where the
+            # nodes of the args are.
             return fn(tx, *args)
+        graphs = cache.get(key, ())
+        if any(type(k) is ClassKey and k.tag == 0 for k in key):
+            # The class has no version tag: a change to it would not be seen.
+            counters["m_cache"]["m_cache_unsupported"] += 1
+            return fn(tx, *args)
+        if graphs:
+            counters["m_cache"]["m_cache_replay_error"] += 1
+            if len(graphs) >= (_MAX_CLASS_GRAPHS if _has_class(key) else 1):
+                return fn(tx, *args)
         graph = RecordGraph()
-        effects = _effects(tx)
+        fx_nodes = _num_fx_nodes(tx)
         try:
             out = builder.record(tx, list(args), lambda: fn(tx, *args), graph, store)
         except MissingNodes:
-            bypass(key)
+            bypass(tx, key)
             return fn(tx, *args)
         except BaseException:
             counters["m_cache"]["m_cache_bypass"] += 1
@@ -136,7 +159,7 @@ def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> An
         stored = (
             isinstance(last, Output)
             and isinstance(last.x, Node)
-            and _effects(tx) == effects
+            and _num_fx_nodes(tx) == fx_nodes
             # A store with no effect node wrote in code that is not recorded (a
             # user __setitem__): a replay would drop the write.
             and not (store and not any(isinstance(n, Mutated) for n in graph.nodes))
@@ -146,14 +169,14 @@ def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> An
             graph.program = graph.compile()
             stored = graph.program is not None
         if stored:
-            cache[key] = [graph]
+            cache.setdefault(key, []).append(graph)
             bypasses.pop(key, None)
             counters["m_cache"]["m_cache_miss"] += 1
             if dynamo_ir_log.isEnabledFor(logging.DEBUG):
                 types = ", ".join(getattr(t, "__name__", repr(t)) for t in key)
                 dynamo_ir_log.debug("%s (%s)\n%s\n", fn.__qualname__, types, graph)
         else:
-            bypass(key)
+            bypass(tx, key)
         return tx.ir_builder.splice(graph, args, out) if tx.ir_builder.enabled else out
 
     return functools.wraps(fn)(cir.CachedFn(fn, record, cache))
