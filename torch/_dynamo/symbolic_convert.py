@@ -223,6 +223,7 @@ from .variables.misc import CellVariable, NullVariable, UnknownVariable
 from .variables.nn_module import NNModuleVariable, UnspecializedNNModuleVariable
 from .variables.object_protocol import (
     _is_skipped_constant_property,
+    build_map,
     generic_delitem,
     generic_getattr,
     generic_getitem,
@@ -4064,8 +4065,7 @@ class InstructionTranslatorBase(
             return
 
         items = self.popn(inst.argval * 2)
-        d = dict(zip(items[::2], items[1::2]))
-        self.push(VariableTracker.build(self, d))
+        self.push(build_map(self, *items))
 
     def BUILD_CONST_KEY_MAP(self, inst: Instruction) -> None:
         keys = self.pop()
@@ -4079,12 +4079,7 @@ class InstructionTranslatorBase(
         if len(keys) != len(values):
             raise AssertionError("expected len(keys) == len(values) to be true")
 
-        self.push(
-            VariableTracker.build(
-                self,
-                dict(zip(keys, values)),
-            )
-        )
+        self.push(build_map(self, *itertools.chain(*zip(keys, values))))
 
     def MAP_ADD(self, inst: Instruction) -> None:
         k, v = self.popn(2)

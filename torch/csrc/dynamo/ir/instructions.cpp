@@ -246,6 +246,17 @@ struct GuardIs : Guard {
   }
 };
 
+// x is not y
+struct GuardIsNot : Guard {
+  using Guard::Guard;
+  const char* name() const override {
+    return "guard_is_not";
+  }
+  int check(PyObject** slots) override {
+    return args[0].get(slots) != args[1].get(slots);
+  }
+};
+
 template <typename T>
 void def_guard(py::module& m, const char* name) {
   py::class_<T, Guard, std::shared_ptr<T>>(m, name).def(
@@ -283,6 +294,7 @@ void init_instructions(py::module& m) {
   def_guard<GuardFalse>(m, "GuardFalse");
   def_guard<GuardEq>(m, "GuardEq");
   def_guard<GuardIs>(m, "GuardIs");
+  def_guard<GuardIsNot>(m, "GuardIsNot");
 }
 
 } // namespace torch::dynamo::ir

@@ -99,6 +99,43 @@ vt_mutable = op(cir.vt_mutable)
 # dict: the storage is the dict of HashableTracker keys to value VTs
 # (torch/csrc/dynamo/ir/dict_ops.cpp).
 dict_len = op(cir.dict_len)
+# A lookup: the hash of the key, the first entry with that hash, and a compare
+# with its key. An entry is a (tracker, value) tuple.
+const_hash = op(cir.const_hash)
+dict_find = op(cir.dict_find)
+entry_key = op(cir.entry_key)
+entry_value = op(cir.entry_value)
+const_equal = op(cir.const_equal)
+guard_vt_type = op(cir.guard_vt_type)
+# The dict writes. Each runs after a mutated() effect node.
+dict_insert = op(cir.dict_insert)
+dict_replace = op(cir.dict_replace)
+dict_delete = op(cir.dict_delete)
+dict_popitem = op(cir.dict_popitem)
+dict_clear = op(cir.dict_clear)
+reconstruct_all = op(cir.reconstruct_all)
+check_side_effect = op(cir.check_side_effect)
+# Whole dicts.
+dict_empty = op(cir.dict_empty)
+dict_copy = op(cir.dict_copy)
+dict_merge = op(cir.dict_merge)
+# dict == dict compares each entry.
+
+
+@op
+def dict_vt_new(tx: InstructionTranslatorBase, storage: Any) -> Any:
+    """The VT of a new dict."""
+    mutation_type = variables.base.ValueMutationNew()
+    return variables.ConstDictVariable(storage, mutation_type=mutation_type)
+
+
+@op
+def view_new(tx: InstructionTranslatorBase, cls: Any, d: Any) -> Any:
+    """The VT of a new view (cls) of the dict VT d."""
+    return cls.create(d)
+
+
+view_dict = op(cir.view_dict)
 
 
 # set: the storage is the dict of HashableTracker elements

@@ -18,6 +18,9 @@ namespace py = pybind11;
 // The exceptions the nodes raise, made by init_exceptions().
 extern PyObject* guard_failure;
 extern PyObject* missing_nodes;
+// An op that runs user code failed: the error goes to the caller of the replay,
+// because the slot would run the user code again.
+extern thread_local bool user_error;
 // Interned attribute names, set by init_strings().
 extern PyObject* str_output;
 extern PyObject* str_side_effects;
