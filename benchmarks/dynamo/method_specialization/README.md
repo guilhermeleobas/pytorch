@@ -51,13 +51,15 @@ the branch in `config.toml` carries its own numbers.
    and measures every new commit that has no numbers, oldest first, in the
    worktree of `config.toml`, and updates the page, `dashboard/index.html`. Each
    commit takes about 8 minutes, plus the build.
-2. Before a push, write the numbers in the commit messages:
+2. Before a push, write the numbers in the commits:
 
    ```bash
    python3 benchmarks/dynamo/method_specialization/stamp.py
    ```
 
-   It changes only the messages, but the commits get new hashes: do not run it
+   It adds a short line to each message, and the data of the page
+   (`dashboard/data.js`) to the newest commit. So a clone of the branch shows the
+   numbers: open `dashboard/index.html`. The commits get new hashes: do not run it
    while another session commits to the branch.
 3. Push. The pre-push hook (`check.py`) refuses a commit with no numbers, and a
    newest commit whose code changed after the measurement. `--no-verify` skips it.
