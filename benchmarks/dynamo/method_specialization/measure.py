@@ -168,6 +168,52 @@ def run_tests(repo: pathlib.Path, python: str, paths: list[str], flag: bool) -> 
     return {"passed": passed, "failed": len(failed), "failures": sorted(failed)}
 
 
+def run_cpython_tests(repo: pathlib.Path, python: str) -> dict[str, dict]:
+    """Tracing time of each file, flag off and on, over the tests that pass in both."""
+    out = WORK / "cpython.json"
+    out.unlink(missing_ok=True)
+    folder = repo / CONFIG["cpython_tests"]
+    files = sorted(str(p.relative_to(repo)) for p in folder.rglob("test_*.py"))
+    workers = ["-n", str(CONFIG["cpython_workers"]), "--dist", "worksteal"]
+    plugins = ["-p", "cpython_tests", "-p", "no:cacheprovider"]
+    r = subprocess.run(
+        [python, "-bb", "-m", "pytest", "-q", *workers, *plugins, *files],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        cwd=repo,
+        env={
+            **os.environ,
+            "PYTORCH_TEST_WITH_DYNAMO": "1",
+            "PYTHONPATH": str(ROOT),
+            "M_CACHE_BENCH_OUT": str(out),
+            "M_CACHE_BENCH_CPU": str(CONFIG["cpu"]),
+            "M_CACHE_BENCH_REPS": str(CONFIG["cpython_reps"]),
+        },
+    )
+    # 0: all tests passed, 1: some failed. Any other code is an incomplete run.
+    if r.returncode not in (0, 1) or not out.exists():
+        raise SystemExit(f"The CPython tests failed:\n{(r.stdout + r.stderr)[-2000:]}")
+    results = {
+        f: {"passed_off": 0, "passed_both": 0, "off": 0.0, "on": 0.0} for f in files
+    }
+    for test, rows in json.loads(out.read_text()).items():
+        if not rows:
+            print(f"Crashed or did not end: {test}", flush=True)
+            continue
+        f = results[test.split("::")[0]]
+        off = [r for r in rows if not r[0]]
+        on = [r for r in rows if r[0]]
+        if not all(ok for _, ok, _ in off):
+            continue
+        f["passed_off"] += 1
+        if all(ok for _, ok, _ in on):
+            f["passed_both"] += 1
+            f["off"] += min(s for _, _, s in off)
+            f["on"] += min(s for _, _, s in on)
+    return {pathlib.Path(f).stem: r for f, r in results.items()}
+
+
 def measure(
     repo: pathlib.Path,
     python: str | None = None,
@@ -178,9 +224,10 @@ def measure(
 ) -> dict:
     repo = pathlib.Path(git(repo, "rev-parse", "--show-toplevel")).resolve()
     key = common.code_key(repo)
-    if not force and (r := common.load(key)):
+    old = None if force else common.load(key)
+    if old and "cpython_tests" in old:
         print(f"This code already has numbers: {common.result_path(key)}")
-        return r
+        return old
     if git(
         repo,
         "status",
@@ -205,6 +252,18 @@ def measure(
         def step(text: str) -> None:
             print(f"[{datetime.datetime.now():%H:%M:%S}] {text}", flush=True)
 
+        step("CPython tests")
+        cpython_tests = run_cpython_tests(repo, python)
+        if old:  # measured before the CPython tests were part of the results
+            if common.code_key(repo) != key:
+                raise SystemExit(
+                    "HEAD changed during the measurement. Nothing was saved."
+                )
+            common.save(
+                common.result_path(key), {**old, "cpython_tests": cpython_tests}
+            )
+            return common.load(key)
+        wait_until_quiet()
         step("bytecodes in Dynamo")
         cases = run_bytecodes(python, "dynamo")
         step("bytecodes in CPython")
@@ -247,6 +306,7 @@ def measure(
         "cases": cases,
         "models": models,
         "tests": results,
+        "cpython_tests": cpython_tests,
         "summary": common.summarize(cases, models),
     }
     common.save(common.result_path(key), result)
