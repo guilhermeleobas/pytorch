@@ -20,6 +20,7 @@ struct PyObjects {
   PyTypeObject* lazy_vt;
   PyTypeObject* user_vt;
   PyTypeObject* class_key;
+  PyTypeObject* graph_result_cache;
   PyObject* wrap;
   PyObject* counters;
 
@@ -41,6 +42,7 @@ struct PyObjects {
         (PyTypeObject*)attr(variables, "LazyVariableTracker"),
         (PyTypeObject*)attr(variables, "UserDefinedObjectVariable"),
         (PyTypeObject*)attr(cache, "ClassKey"),
+        (PyTypeObject*)attr(cache, "GraphResultCache"),
         attr(cache, "_wrap"),
         attr(utils, "counters")};
   }
@@ -55,6 +57,10 @@ PyObject* str_python_type = nullptr;
 PyObject* str_m_cache = nullptr;
 PyObject* str_m_cache_hit = nullptr;
 PyObject* str_m_cache_skip = nullptr;
+PyObject* str_lazy_result = nullptr;
+PyObject* str_created = nullptr;
+PyObject* str__cache = nullptr;
+PyObject* str_vt_cls = nullptr;
 
 // Owns r, a new reference. Throws the Python error if r is null.
 py::object steal(PyObject* r) {
@@ -127,6 +133,11 @@ py::object key_part(PyObject* a) {
   const auto& objects = PyObjects::get();
   PyTypeObject* t = Py_TYPE(a);
   if (t == objects.lazy_vt) {
+    // The result of a graph: its real VT has the same key.
+    auto cache = steal(PyObject_GetAttr(a, str__cache));
+    if (Py_TYPE(cache.ptr()) == objects.graph_result_cache) {
+      return steal(PyObject_GetAttr(cache.ptr(), str_vt_cls));
+    }
     // The VT itself if it is not realized.
     auto vt = steal(PyObject_CallMethodNoArgs(a, str_unwrap));
     if (vt.ptr() != a) {
@@ -152,14 +163,14 @@ py::object dict_get(PyObject* d, PyObject* key) {
   return py::reinterpret_steal<py::object>(found);
 }
 
-// counters["m_cache"][name] += 1. The dict calls skip the Python __setitem__
+// counters[group][name] += 1. The dict calls skip the Python __setitem__
 // lookup of Counter.
-void count(PyObject* name) {
+void count(PyObject* group, PyObject* name) {
   PyObject* counters = PyObjects::get().counters;
-  auto counter = dict_get(counters, str_m_cache);
+  auto counter = dict_get(counters, group);
   if (!counter) {
     // The defaultdict makes it.
-    counter = steal(PyObject_GetItem(counters, str_m_cache));
+    counter = steal(PyObject_GetItem(counters, group));
   }
   auto old = dict_get(counter.ptr(), name);
   Py_ssize_t n = old ? PyLong_AsSsize_t(old.ptr()) : 0;
@@ -185,6 +196,9 @@ py::object replay(
     PyObject* vt = PyObject_Vectorcall(objects.wrap, argv.data(), 2, nullptr);
     Py_DECREF(r);
     r = vt;
+    if (r != nullptr && Py_TYPE(r) == objects.lazy_vt) {
+      count(str_lazy_result, str_created);
+    }
   }
   if (r == nullptr) {
     if (!PyErr_ExceptionMatches(PyExc_Exception)) {
@@ -232,14 +246,14 @@ py::object call(
   for (Py_ssize_t i = 0; graphs && i < PyList_GET_SIZE(graphs.ptr()); i++) {
     auto graph = steal(PyList_GetItemRef(graphs.ptr(), i));
     if (graph.is_none()) {
-      count(str_m_cache_skip);
+      count(str_m_cache, str_m_cache_skip);
       return call_fn();
     }
     auto out = replay(graph, tx, args + 1, n - 1);
     if (!out) {
       continue;
     }
-    count(str_m_cache_hit);
+    count(str_m_cache, str_m_cache_hit);
     // Inside another recording, the graph is copied into the outer graph.
     if (flags(builder).enabled) {
       auto inputs = steal(PyTuple_New(static_cast<Py_ssize_t>(n) - 1));
@@ -344,6 +358,10 @@ void init_cache(py::module& m) {
   str_m_cache = PyUnicode_InternFromString("m_cache");
   str_m_cache_hit = PyUnicode_InternFromString("m_cache_hit");
   str_m_cache_skip = PyUnicode_InternFromString("m_cache_skip");
+  str_lazy_result = PyUnicode_InternFromString("lazy_result");
+  str_created = PyUnicode_InternFromString("created");
+  str__cache = PyUnicode_InternFromString("_cache");
+  str_vt_cls = PyUnicode_InternFromString("vt_cls");
 
   cached_fn_type.tp_name = "torch._C._dynamo.ir.CachedFn";
   cached_fn_type.tp_basicsize = sizeof(CachedFn);

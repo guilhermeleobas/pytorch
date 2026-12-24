@@ -104,7 +104,9 @@ class IRBuilder(cir.BuilderFlags):
     def _bind(self, obj: object, node: Node) -> None:
         self.ids[id(obj)] = node
         self.keep.append(obj)
-        if self.inlines and issubclass(type(obj), variables.LazyVariableTracker):
+        if (self.inlines and issubclass(type(obj), variables.LazyVariableTracker)) or (
+            type(obj) is variables.LazyVariableTracker and obj.is_graph_result()
+        ):
             self.lazy.append((obj, node))  # type: ignore[arg-type]
 
     def lookup(self, a: object) -> Node | None:
