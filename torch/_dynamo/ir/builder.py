@@ -453,14 +453,10 @@ class IRBuilder(cir.BuilderFlags):
         node = self.lookup(vt)
         if node is None and id(vt) in self.literals:
             node = self.source(vt)
-        elif (
-            node is None
-            and issubclass(type(vt), variables.ConstantVariable)
-            and vt.value is None
-        ):  # type: ignore[attr-defined]
+        elif self.wrote and vt is variables.constant.CONSTANT_VARIABLE_NONE:
             # A store's None. Another constant no op made may come from a read
             # that is not an op: no node, so the graph is not stored.
-            node = self.source(vt)
+            node = self.source(self.literal(vt))
         self.graph.append(Output(node if node is not None else vt))
 
 
@@ -549,7 +545,6 @@ def record(
     inputs: list[VariableTracker],
     run: Callable[[], VariableTracker | None],
     graph: RecordGraph,
-    store: bool = False,
 ) -> VariableTracker | None:
     """Run `run` with tx.ir_builder recording into `graph`, and return its
     result. A result of None (a store) has no output node; an exception ends
@@ -561,9 +556,6 @@ def record(
     try:
         out = run()
         if out is not None:
-            if store and out is variables.constant.CONSTANT_VARIABLE_NONE:
-                # A store's result is None for every value.
-                builder.literals.add(id(out))
             builder.output(out)
             graph.sink_builds()
     except MissingNodes as e:

@@ -1808,6 +1808,10 @@ class CallMethodVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
+        if type(self.obj) is variables.ConstDictVariable and not kwargs:
+            from .object_protocol import call_dict_method
+
+            return call_dict_method(tx, self.obj, self.method_name, *args)
         return self.obj.call_method(tx, self.method_name, args, kwargs)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:

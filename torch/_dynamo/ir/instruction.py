@@ -155,6 +155,10 @@ class GuardIs(Guard):
     name = "guard_is"
 
 
+class GuardIsNot(Guard):
+    name = "guard_is_not"
+
+
 class Output(Node):
     """The graph's result. x is a VT when no node made the result (a slot that
     folded it): then the graph cannot be replayed."""
