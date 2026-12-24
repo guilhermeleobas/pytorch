@@ -315,7 +315,24 @@ class CppOpsTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(
             c_ops - set(_REFERENCE),
             {
+                "attr_source",
+                "guard_dict_unmodified",
+                "guard_no_pending_attr",
+                "guard_not_in_instance_dict",
+                "guard_not_in_pydict",
+                "instance_dict",
+                "lazy_constant",
+                "member_get",
+                "method_function",
+                "method_new",
+                "module_stack_source",
+                "mro_source",
+                "nn_module_source",
+                "pending_attr",
+                "pydict_contains",
+                "pydict_getitem",
                 "pynumber_as_ssize_t",
+                "pytype_lookup",
                 "wrap_index",
                 *(
                     n

@@ -69,6 +69,7 @@ from ..guards import (
     is_portable_function_guard,
     strip_local_scope,
 )
+from ..ir import ir
 from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
@@ -251,6 +252,7 @@ def _safe_c_tp_hash_funcs() -> OrderedSet[object]:
 
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
+    from torch._dynamo.ir.node import Node
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
 
@@ -4257,7 +4259,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if name in instance_dict:
             subobj = instance_dict[name]
             source = self.maybe_wrap_nn_module_source_for_instance(tx, name, source)
-            return VariableTracker.build(tx, subobj, source)
+            return VariableTracker.build(tx, instance_dict[name], source)
 
         return None
 

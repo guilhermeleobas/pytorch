@@ -47,6 +47,7 @@ from ..exc import (
 )
 from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..ir import ir
+from ..ir.instruction import GuardType
 from ..source import (
     AttrSource,
     DictGetItemSource,
@@ -105,6 +106,7 @@ from .object_protocol import (
 
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
+    from torch._dynamo.ir.node import Node
     from torch._dynamo.side_effects import SideEffects
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
@@ -764,7 +766,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # dict_subscript: https://github.com/python/cpython/blob/62a6e898e01/Objects/dictobject.c#L3673-L3706
         # Unhashable key check happens inside HashableTracker (tp_hash_impl → TypeError).
         if not hasattr(self.python_type(), "__missing__"):
-            return self.getitem_const_raise_exception_if_absent(tx, key)
+            value = self.getitem_const_raise_exception_if_absent(tx, key)
+            live = self._live_dict_node(tx, key)
+            if live is not None and value.is_python_constant():
+                args = (live, ir.unbox(key))
+                return tx.ir_builder.emit(ir.pydict_getitem, args, {}, out=value)
+            return value
         hashed = self._lookup_key(tx, key)
         value = self.items.get(hashed)
         if value is None or istype(value, variables.DeletedVariable):
@@ -789,7 +796,33 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         value = self.items.get(key)
         contains = value is not None and type(value) is not variables.DeletedVariable
         self.install_dict_contains_guard(tx, key, key_present=contains)
-        return VariableTracker.build(tx, contains)
+        out = VariableTracker.build(tx, contains)
+        live = self._live_dict_node(tx, item)
+        if live is not None:
+            args = (live, ir.unbox(item))
+            return tx.ir_builder.emit(ir.pydict_contains, args, {}, out=out)
+        return out
+
+    def _live_dict_node(
+        self, tx: "InstructionTranslatorBase", key: VariableTracker
+    ) -> "Node | None":
+        """The node of the live dict of self, to read the string key in an
+        inlined frame that is recorded."""
+        b = tx.ir_builder
+        node = b.built_from(self) if b.inlines else None
+        if (
+            node is None
+            or type(self) is not ConstDictVariable
+            or not isinstance(key, ConstantVariable)
+            or type(key.value) is not str
+        ):
+            return None
+        if tx.output.side_effects.is_modified(self):
+            b.unsupported("a write to the dict")
+        if not isinstance(node, ir.pytype_lookup):
+            b.graph.append(GuardType(node, dict))
+        b.emit(ir.guard_dict_unmodified, (node,), {})
+        return node
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         name = strip_local_scope(self.source.name) if self.source else "dict"
@@ -2442,6 +2475,30 @@ class DunderDictVariable(ConstDictVariable):
         self.owner = vt
         self.items = SideEffectsProxyDict(vt, tx)
 
+    def dunder_dict_get(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        """obj.__dict__.get(name). As IR nodes, it is a read of obj's attribute."""
+        from .object_protocol import _emit_instance_attr
+
+        result = self.dict_get(tx, args, kwargs)
+        b = tx.ir_builder
+        if not b.inlines:
+            return result
+        b.pin(args[0])
+        name = args[0].as_python_constant()
+        value = self.owner.lookup_instance_dict(tx, name)  # type: ignore[attr-defined]
+        if value is not None and not value.is_constant_none():
+            b.unsupported("__dict__.get of a name that is present")
+        value = _emit_instance_attr(tx, self.owner, name, value)
+        if value is None:
+            return args[1] if len(args) == 2 else b.literal(result)
+        b.guard(GuardType, value, type(None))
+        return b.literal(ConstantVariable.create(None))
+
     def unbox(self) -> Any:
         # The storage is not a dict, which the C ops read.
         raise NotImplementedError(f"{type(self).__name__} has no unbox")
@@ -2511,6 +2568,7 @@ class DunderDictVariable(ConstDictVariable):
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/dictobject.c#L5252-L5273
     tp_methods = {
+        "get": Method(dunder_dict_get),
         "copy": Method(dict_copy),
     }
 

@@ -50,6 +50,8 @@ from ..guards import (
     install_not_in_instance_dict_guard,
     make_dupe_guard,
 )
+from ..ir import ir
+from ..ir.instruction import GuardType
 from ..mutation_guard import GenerationTracker
 from ..source import (
     AttrSource,
@@ -1338,6 +1340,25 @@ class NNModuleVariable(VariableTracker):
         return VariableTracker.build(tx, len(module))  # type: ignore[arg-type]
 
 
+# The names that UnspecializedNNModuleVariable.tp_getattro_impl models itself.
+_NO_GRAPH_NAMES = frozenset(
+    (
+        "_backward_hooks",
+        "_backward_pre_hooks",
+        "_forward_hooks",
+        "_forward_hooks_with_kwargs",
+        "_forward_pre_hooks",
+        "_forward_pre_hooks_with_kwargs",
+        "buffers",
+        "modules",
+        "named_buffers",
+        "named_modules",
+        "named_parameters",
+        "parameters",
+    )
+)
+
+
 class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
     _nonvar_fields = {
         "value_type",
@@ -1645,6 +1666,8 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
     def tp_getattro_impl(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker:
+        if tx.ir_builder.enabled and name in _NO_GRAPH_NAMES:
+            tx.ir_builder.unsupported(f"nn.Module.{name}")
         if (
             tx.output.side_effects.is_attribute_mutation(self)
             and name

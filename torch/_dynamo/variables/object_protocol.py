@@ -2977,6 +2977,41 @@ def object_generic_getattr(
     )
 
 
+def has_generic_getattro(obj: VariableTracker) -> bool:
+    """obj is a user object, of a VT class whose tp_getattro_impl records IR
+    nodes, or says what it cannot record."""
+    return type(obj).tp_getattro_impl in (
+        variables.UserDefinedObjectVariable.tp_getattro_impl,
+        variables.UnspecializedNNModuleVariable.tp_getattro_impl,
+    )
+
+
+def _getattr_dispatch(
+    tx: "InstructionTranslatorBase", obj: VariableTracker, name: str
+) -> VariableTracker:
+    # tp_getset/tp_members are data descriptors: resolve ahead of the VT's
+    # tp_getattro so a tp_getattro_impl override need not repeat the consult.
+    getset = obj.lookup_tp_getset_member(name)
+    if getset is not None and getset.getter is not None:
+        if has_generic_getattro(obj):
+            tx.ir_builder.unsupported("a getset of the VT")
+        result = getset.getter(obj, tx)
+        if result is not None:
+            return result
+
+    # Core dispatch: call the VT's tp_getattro_impl (tp_getattro).
+    try:
+        return obj.tp_getattro_impl(tx, name)
+    except AsPythonConstantNotImplementedError:
+        raise
+    except NotImplementedError:
+        source = obj.source and AttrSource(obj.source, name)
+        return variables.GetAttrVariable(obj, name, source=source)
+
+
+_user_object_getattr = cache.m_cached(_getattr_dispatch)
+
+
 def generic_getattr(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
@@ -3017,22 +3052,9 @@ def generic_getattr(
         if not generic_hasattr_str(tx, obj, name):
             return default  # type: ignore[return-value]
 
-    # tp_getset/tp_members are data descriptors: resolve ahead of the VT's
-    # tp_getattro so a tp_getattro_impl override need not repeat the consult.
-    getset = obj.lookup_tp_getset_member(name)
-    if getset is not None and getset.getter is not None:
-        result = getset.getter(obj, tx)
-        if result is not None:
-            return result
-
-    # Core dispatch: call the VT's tp_getattro_impl (tp_getattro).
-    source = obj.source and AttrSource(obj.source, name)
-    try:
-        return obj.tp_getattro_impl(tx, name)
-    except AsPythonConstantNotImplementedError:
-        raise
-    except NotImplementedError:
-        return variables.GetAttrVariable(obj, name, source=source)
+    if has_generic_getattro(obj):
+        return _user_object_getattr(tx, obj, name)
+    return _getattr_dispatch(tx, obj, name)
 
 
 def generic_hasattr(
@@ -3049,7 +3071,9 @@ def generic_hasattr(
             tx, f"attribute name must be string, not '{name.python_type_name()}'"
         )
     attr_name = name.as_python_constant()
-    return ConstantVariable.create(generic_hasattr_str(tx, obj, attr_name))
+    result = ConstantVariable.create(generic_hasattr_str(tx, obj, attr_name))
+    # The nodes of _user_object_hasattr fix the result.
+    return tx.ir_builder.literal(result) if has_generic_getattro(obj) else result
 
 
 def generic_hasattr_str(
@@ -3068,7 +3092,28 @@ def generic_hasattr_str(
             return obj.call_obj_hasattr(tx, name).as_python_constant()
         except NotImplementedError:
             pass
+    elif has_generic_getattro(obj):
+        return _user_object_hasattr(tx, obj, name).as_python_constant()
+    return _hasattr_dispatch(tx, obj, name)
 
+
+@cache.m_cached
+def _user_object_hasattr(
+    tx: "InstructionTranslatorBase", obj: VariableTracker, name: str
+) -> VariableTracker:
+    # The nodes of the read fail when the attribute is missing, and the nodes of
+    # the miss fail when it is found.
+    b = tx.ir_builder
+    found = _hasattr_dispatch(tx, obj, name)
+    if not found and not b.missing:
+        b.unsupported("an AttributeError")
+    b.missing = False
+    return b.literal(ConstantVariable.create(found))
+
+
+def _hasattr_dispatch(
+    tx: "InstructionTranslatorBase", obj: VariableTracker, name: str
+) -> bool:
     try:
         # generic_getattr, not tp_getattro_impl, so pending in-frame stores
         # and tp_getset/tp_members resolve the same way getattr() sees them.
