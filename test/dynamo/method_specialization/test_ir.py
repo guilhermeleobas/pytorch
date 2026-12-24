@@ -316,10 +316,15 @@ class CppOpsTests(torch._dynamo.test_case.TestCase):
             c_ops - set(_REFERENCE),
             {
                 "attr_source",
+                "check_side_effect",
+                "const_hash",
+                "entry_key",
+                "entry_value",
                 "guard_dict_unmodified",
                 "guard_no_pending_attr",
                 "guard_not_in_instance_dict",
                 "guard_not_in_pydict",
+                "guard_vt_type",
                 "instance_dict",
                 "lazy_constant",
                 "member_get",
@@ -333,6 +338,9 @@ class CppOpsTests(torch._dynamo.test_case.TestCase):
                 "pydict_getitem",
                 "pynumber_as_ssize_t",
                 "pytype_lookup",
+                "reconstruct_all",
+                "const_equal",
+                "view_dict",
                 "wrap_index",
                 *(
                     n
