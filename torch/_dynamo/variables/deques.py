@@ -8,6 +8,7 @@ import operator
 import sys
 from typing import Any, TYPE_CHECKING
 
+from torch._C._dynamo import ir as cir
 from torch._guards import ReconstructionStatus
 
 from ..bytecode_transformation import (
@@ -62,8 +63,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         *VariableTracker._nonvar_fields,
     }
 
-    def unbox(self) -> list[VariableTracker]:
-        return self.items
+    unbox = cir.UnboxField("items")
 
     def _rotate(
         self,
