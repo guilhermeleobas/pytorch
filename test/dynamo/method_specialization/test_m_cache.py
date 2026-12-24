@@ -7,6 +7,7 @@ from torch._dynamo import config
 from torch._dynamo.ir import builder, cache, ir
 from torch._dynamo.utils import counters
 from torch._dynamo.variables.constant import ConstantVariable
+from torch._dynamo.variables.lazy import LazyVariableTracker
 from torch.testing._internal.common_utils import HardwareClassification
 
 
@@ -107,6 +108,29 @@ v7 = const(1)
 v8 = int_add(v6, v7)
      output(v8)""",
             )
+
+    def test_result_goes_to_next_graph_unrealized(self):
+        first_plus_one(self.tx, self.t)
+        getitem(self.tx, self.t, const(1))
+        t = const((1, 20, 30))
+        i = first_plus_one(self.tx, t)
+        self.assertIs(type(i), LazyVariableTracker)
+        self.assertIs(getitem(self.tx, t, i), t.items[2])
+        self.assertEqual(counters["lazy_result"], {"created": 1})
+        self.assertIsInstance(i, ConstantVariable)
+        self.assertIs(i.realize(), i.realize())
+        self.assertEqual(i.as_python_constant(), 2)
+        self.assertEqual(counters["lazy_result"], {"created": 1, "realized": 1})
+        self.assertIs(getitem(self.tx, t, i), t.items[2])
+        self.assertEqual(counters["m_cache"]["m_cache_miss"], 2)
+
+    def test_record_on_unrealized_result(self):
+        first_plus_one(self.tx, self.t)
+        i = first_plus_one(self.tx, const((1, 20, 30)))
+        getitem.cache.clear()
+        self.assertIs(getitem(self.tx, self.t, i), self.t.items[2])
+        self.assertIs(getitem(self.tx, self.t, const(1)), self.t.items[1])
+        self.assertEqual(counters["m_cache"], {"m_cache_miss": 3, "m_cache_hit": 2})
 
     def test_clear_all(self):
         getitem(self.tx, self.t, const(1))

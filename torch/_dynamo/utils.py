@@ -3201,7 +3201,9 @@ def specialize_symnode(arg: Any) -> Any:
             value = arg.original_value()
 
             is_symnode_vt = is_torch_sym(value) or (
-                not config.specialize_int
+                # A graph result has no source: its value is fixed.
+                source is not None
+                and not config.specialize_int
                 and type(value) is int
                 and not is_int_specialization_case(value, source)
             )

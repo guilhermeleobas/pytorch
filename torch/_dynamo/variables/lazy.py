@@ -11,7 +11,7 @@ from torch._guards import ReconstructionStatus
 
 from .. import config
 from ..source import is_constant_source
-from ..utils import is_function_or_wrapper
+from ..utils import counters, is_function_or_wrapper
 from .base import SourceLocation, VariableTracker, VariableTrackerMeta
 
 
@@ -137,6 +137,30 @@ class ComputedLazyCache:
             self.vt = self.vt.with_source_location(self.source_location)
 
 
+class GraphResultCache:
+    """Like LazyCache, but for a value that a replayed Dynamo IR graph computed:
+    no source and no guards. counters["lazy_result"] counts the ones made
+    (cache.cpp) and realized."""
+
+    source = None
+    name_hint: str | None = None
+    source_location: SourceLocation | None = None
+    vt: VariableTracker | None = None
+
+    def __init__(self, value: object, vt_cls: type[VariableTracker]) -> None:
+        # The storage of the VT: what vt_cls.unbox() gives.
+        self.value = value
+        self.vt_cls = vt_cls
+
+    def realize(self) -> None:
+        counters["lazy_result"]["realized"] += 1
+        self.vt = self.vt_cls(self.value)
+        if self.name_hint is not None:
+            self.vt.set_name_hint(self.name_hint)
+        if self.source_location is not None:
+            self.vt = self.vt.with_source_location(self.source_location)
+
+
 class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
     """
     A structure that defers the creation of the actual VariableTracker
@@ -154,6 +178,13 @@ class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
     # Flag to prevent implicit realization in isinstance checks (inherited by subclasses)
     _no_implicit_realize = True
     _nonvar_fields = {"_cache", *VariableTracker._nonvar_fields}
+
+    # An instance sets only the fields that differ, which makes it cheap to
+    # create.
+    source = None
+    source_location = None
+    mutation_type = None
+    dict_vt = None
 
     @staticmethod
     def create(
@@ -178,13 +209,27 @@ class LazyVariableTracker(VariableTracker, metaclass=VariableTrackerMeta):
 
         return LazyVariableTracker(LazyCache(value, source), source=source, **options)
 
-    def __init__(self, _cache: LazyCache | ComputedLazyCache, **kwargs: Any) -> None:
-        if not isinstance(_cache, (LazyCache, ComputedLazyCache)):
-            raise AssertionError(
-                f"_cache must be a LazyCache or ComputedLazyCache instance, got {type(_cache).__name__}"
-            )
-        super().__init__(**kwargs)
+    def __init__(
+        self,
+        _cache: LazyCache | ComputedLazyCache | GraphResultCache,
+        source: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        if kwargs:
+            super().__init__(source=source, **kwargs)
+        elif source is not None:
+            self.source = source
         self._cache = _cache
+
+    def is_graph_result(self) -> bool:
+        """A value a replayed graph computed, with no real VT yet."""
+        cache = self._cache
+        return type(cache) is GraphResultCache and cache.vt is None
+
+    def unbox(self) -> Any:
+        if self.is_graph_result():
+            return self._cache.value
+        return self.realize().unbox()
 
     def realize(self) -> VariableTracker:
         """Force construction of the real VariableTracker"""
@@ -441,11 +486,9 @@ class LazyConstantVariable(LazyVariableTracker):
 
         return LazyConstantVariable(LazyCache(value, source), source=source, **options)
 
-    def __init__(self, _cache: LazyCache, **kwargs: Any) -> None:
-        super().__init__(_cache, **kwargs)
-        self._type_guard_installed = False
-        self._type_guard_ref: Any = None
-        self._handler_type: type | None = None
+    _type_guard_installed = False
+    _type_guard_ref: Any = None
+    _handler_type: type | None = None
 
     def _ensure_type_guard(self) -> None:
         """Install TYPE_MATCH guard if not already installed and not realized."""
