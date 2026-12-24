@@ -48,6 +48,31 @@ def sample(fn) -> tuple[float, int | None]:
     return dt, COUNTER.end(fd) if COUNTER else None
 
 
+class TracingClock:
+    """Time in InstructionTranslator.run without compile_subgraph: symbolic
+    execution only, no graph compile, codegen or guard build."""
+
+    def __init__(self) -> None:
+        from torch._dynamo.output_graph import OutputGraph
+        from torch._dynamo.symbolic_convert import InstructionTranslator
+
+        self.seconds = 0.0
+        self._wrap(InstructionTranslator, "run", 1)
+        self._wrap(OutputGraph, "compile_subgraph", -1)
+
+    def _wrap(self, cls: type, name: str, sign: int) -> None:
+        orig = getattr(cls, name)
+
+        def timed(*args, **kwargs):
+            t = time.perf_counter()
+            try:
+                return orig(*args, **kwargs)
+            finally:
+                self.seconds += sign * (time.perf_counter() - t)
+
+        setattr(cls, name, timed)
+
+
 def summary(samples: list[tuple[float, int | None]], scale: int = 1) -> dict:
     """The minimum is the main number: other programs on the machine can only
     make a run slower. The median shows how noisy the run was."""
