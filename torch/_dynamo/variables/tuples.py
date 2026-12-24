@@ -9,6 +9,7 @@ from typing import Any, TYPE_CHECKING
 
 import torch
 import torch.fx
+from torch._C._dynamo import ir as cir
 from torch._guards import ReconstructionStatus
 from torch._subclasses.fake_tensor import maybe_get_fake_constant
 
@@ -77,8 +78,7 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         # that holds the tuple.
         self._checking_python_constant = False
 
-    def unbox(self) -> tuple[VariableTracker, ...]:
-        return self.items
+    unbox = cir.UnboxField("items")
 
     def _new_tuple(
         self,

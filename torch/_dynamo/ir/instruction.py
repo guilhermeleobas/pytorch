@@ -43,9 +43,7 @@ class Unbox(Node):
         return Unbox(mapping[self.x])
 
     def lower(self, slots: dict[Node, int], out: int) -> Any:
-        from .builder import run_unbox
-
-        return cir.PyOp(out, [slots[self.x]], [None], run_unbox)
+        return cir.Unbox(out, slots[self.x], variables.VariableTracker)
 
 
 class Box(Node):

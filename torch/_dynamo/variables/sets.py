@@ -21,6 +21,7 @@ import types
 from collections.abc import Iterable, Iterator
 from typing import Any, TYPE_CHECKING
 
+from torch._C._dynamo import ir as cir
 from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
@@ -149,8 +150,7 @@ class BaseSetVariable(VariableTracker):
             hashable_items, BaseSetVariable._default_value()
         )
 
-    def unbox(self) -> dict["HashableTracker", VariableTracker]:
-        return self.items
+    unbox = cir.UnboxField("items")
 
     @property
     def set_items(self) -> set["HashableTracker"]:

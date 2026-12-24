@@ -523,11 +523,6 @@ def plain(a: object) -> Any:
     return a
 
 
-def run_unbox(tx: InstructionTranslatorBase, a: object) -> Any:
-    """What an unbox node runs."""
-    return plain(a)
-
-
 @contextlib.contextmanager
 def paused(tx: InstructionTranslatorBase) -> Iterator[None]:
     """No nodes while Dynamo itself makes and raises an exception for a slot."""
