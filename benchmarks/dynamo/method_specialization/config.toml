@@ -1,0 +1,34 @@
+# The branch whose commits must carry numbers.
+branch = "dynamo-ir-inline-cache"
+# Commits written before this time pass the check without numbers.
+enforce_after = "2026-12-24T00:00:00+00:00"
+# The worker builds and measures here. Nothing else may use this worktree.
+worktree = "~/git/pytorch313-worktrees/m-cache-bench"
+build = "pixi run -e pytorch313 pip install -e . -v --no-build-isolation"
+# Remotes that hold PyTorch's own commits.
+upstream_remotes = ["origin", "upstream"]
+
+# A label for this machine, saved in each result. The page never mixes machines.
+# Do not use the real host name if the results will be public.
+machine = "bench-1"
+# The CPU core that runs the timed code.
+cpu = 8
+# A measurement waits until the load average is below this value.
+max_load = 4
+# The version in the PyTorch environment must be this one: another version changes
+# the traced code, and so the model numbers.
+transformers = "5.27.1"
+
+# Paths are relative to the PyTorch checkout. own_tests set the flag themselves;
+# flag_on_tests run with TORCH_DYNAMO_ENABLE_METHOD_SPECIALIZATION=1.
+own_tests = ["test/dynamo/method_specialization"]
+flag_on_tests = [
+    "test/dynamo/test_list.py",
+    "test/dynamo/test_dicts.py",
+    "test/dynamo/test_sets.py",
+    "test/dynamo/test_user_defined_object.py",
+    "test/dynamo/test_tp_getattro.py",
+    "test/dynamo/test_tp_setattro.py",
+    "test/dynamo/test_misc.py",
+]
+test_workers = 16
