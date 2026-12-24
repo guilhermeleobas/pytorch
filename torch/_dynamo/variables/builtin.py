@@ -54,6 +54,7 @@ from ..exc import (
     UserErrorType,
 )
 from ..guards import GuardBuilder, install_guard, strip_local_scope
+from ..ir import cache
 from ..source import (
     AttrSource,
     GetItemSource,
@@ -119,6 +120,7 @@ from .object_protocol import (
     generic_setitem,
     generic_size,
     generic_str,
+    has_generic_getattro,
     maybe_get_python_type,
     mro_lookup,
     object_generic_setattr,
@@ -3575,6 +3577,24 @@ class GetAttrBuiltinVariable(BuiltinVariable):
             args = [
                 a.realize() if isinstance(a, LazyVariableTracker) else a for a in args
             ]
+        if (
+            tx.ir_builder.cache_enabled
+            and len(args) in (2, 3)
+            and not kwargs
+            and has_generic_getattro(args[0])
+        ):
+            name = args[1]
+            if isinstance(name, ConstantVariable) and type(name.value) is str:
+                tx.ir_builder.pin(name)
+                return _user_object_getattr_builtin(tx, args[0], name.value, *args[2:])
+        return self._call_function(tx, args, kwargs)
+
+    def _call_function(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
         no_keywords(tx, "getattr", kwargs)
         check_positional(tx, "getattr", len(args), 2, 3)
         obj = args[0]
@@ -3662,6 +3682,18 @@ class GetAttrBuiltinVariable(BuiltinVariable):
         return generic_getattr(tx, obj, name, default)
 
 
+@cache.m_cached
+def _user_object_getattr_builtin(
+    tx: "InstructionTranslatorBase",
+    obj: VariableTracker,
+    name: str,
+    *default: VariableTracker,
+) -> VariableTracker:
+    """getattr(obj, name[, default]) on a user object."""
+    args = [obj, ConstantVariable.create(name), *default]
+    return GetAttrBuiltinVariable()._call_function(tx, args, {})
+
+
 class HasAttrBuiltinVariable(BuiltinVariable):
     """Variable tracker for the `hasattr` builtin."""
 
@@ -3692,6 +3724,7 @@ class HasAttrBuiltinVariable(BuiltinVariable):
         from .object_protocol import generic_hasattr
 
         obj, attr = args
+        tx.ir_builder.pin(attr)
         return generic_hasattr(tx, obj, attr)
 
 

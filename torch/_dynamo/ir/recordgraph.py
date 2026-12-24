@@ -39,7 +39,8 @@ from typing import TYPE_CHECKING
 
 from torch._C._dynamo import ir as cir
 
-from .instruction import Input, Output
+from .instruction import Input, Mutated, Output
+from .node import operands, OpNode
 
 
 if TYPE_CHECKING:
@@ -60,6 +61,28 @@ class RecordGraph:
     @property
     def inputs(self) -> list[Input]:
         return [n for n in self.nodes if isinstance(n, Input)]
+
+    def sink_builds(self) -> None:
+        """Make the sources and VTs in the return: move each build op to just
+        before its first use by another node, and drop the ones with no use
+        (the VT of a.x in hasattr(a, "x")). A build does not move past a write."""
+        if any(isinstance(n, Mutated) for n in self.nodes):
+            return
+        nodes, self.nodes = self.nodes, []
+        builds: set[Node] = set()
+
+        def place(node: Node) -> None:
+            for a in operands(node):
+                if a in builds:
+                    builds.remove(a)
+                    place(a)
+            self.nodes.append(node)
+
+        for node in nodes:
+            if isinstance(node, OpNode) and node.build:
+                builds.add(node)
+            else:
+                place(node)
 
     def compile(self) -> cir.Program | None:
         """The graph as a Program: program(tx, *values) runs the nodes on values,

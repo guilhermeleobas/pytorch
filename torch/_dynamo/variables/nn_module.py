@@ -50,6 +50,8 @@ from ..guards import (
     install_not_in_instance_dict_guard,
     make_dupe_guard,
 )
+from ..ir import ir
+from ..ir.instruction import GuardType
 from ..mutation_guard import GenerationTracker
 from ..source import (
     AttrSource,
@@ -1337,6 +1339,25 @@ class NNModuleVariable(VariableTracker):
         return VariableTracker.build(tx, len(module))  # type: ignore[arg-type]
 
 
+# The names that UnspecializedNNModuleVariable.tp_getattro_impl models itself.
+_NO_GRAPH_NAMES = frozenset(
+    (
+        "_backward_hooks",
+        "_backward_pre_hooks",
+        "_forward_hooks",
+        "_forward_hooks_with_kwargs",
+        "_forward_pre_hooks",
+        "_forward_pre_hooks_with_kwargs",
+        "buffers",
+        "modules",
+        "named_buffers",
+        "named_modules",
+        "named_parameters",
+        "parameters",
+    )
+)
+
+
 class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
     _nonvar_fields = {
         "value_type",
@@ -1646,6 +1667,8 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
     ) -> VariableTracker:
         from .builder import _dict_input_snapshot
 
+        if tx.ir_builder.enabled and name in _NO_GRAPH_NAMES:
+            tx.ir_builder.unsupported(f"nn.Module.{name}")
         if (
             tx.output.side_effects.is_attribute_mutation(self)
             and name
@@ -1740,6 +1763,56 @@ class UnspecializedNNModuleVariable(UserDefinedObjectVariable):
             # noqa: RVT001
             return variables.NNModuleHooksDictVariable(result, source=hooks_dict_source)
         return super().tp_getattro_impl(tx, name)
+
+    def record_nn_module_getattr(
+        self, tx: "InstructionTranslatorBase", name: str
+    ) -> VariableTracker:
+        """manually_trace_nn_module_getattr as IR nodes. It reads the live
+        _parameters, _modules and _buffers, and makes no VT for them."""
+        b, side_effects = tx.ir_builder, tx.output.side_effects
+        live = self._live_instance_dict()
+        if self.source is None or live is None:
+            b.unsupported("an nn.Module with no source")
+        b.emit(ir.vt_realize, (self,), {}, out=self, boxed=True)
+        live_node = b.step(ir.instance_dict, self)
+        for field in ("_parameters", "_modules", "_buffers"):
+            tracked = side_effects.id_to_variable.get(id(live[field]))
+            if side_effects.has_pending_mutation_of_attr(self, field) or (
+                tracked is not None and side_effects.is_modified(tracked)
+            ):
+                b.unsupported(f"a write to {field}")
+            field_node = b.source(field)
+            b.emit(ir.guard_no_pending_attr, (self, field_node), {})
+            items = b.step(ir.pydict_getitem, live_node, field_node)
+            b.emit(ir.guard_dict_unmodified, (items,), {})
+            if name in live[field]:
+                break
+            b.emit(ir.guard_not_in_pydict, (items, name), {})
+        else:
+            b.missing = True
+            return self.manually_trace_nn_module_getattr(tx, name)
+
+        value, value_node = live[field][name], b.step(ir.pydict_getitem, items, name)
+        source = self.maybe_wrap_nn_module_source_for_instance(
+            tx, field, AttrSource(self.source, field)
+        )
+        out = VariableTracker.build(tx, value, DictGetItemSource(source, name))
+        node = b.step(ir.attr_source, self, field_node)
+        node = b.step(ir.nn_module_source, self, field_node, node)
+        node = b.step(ir.dict_item_source, node, name)
+        if value is None:
+            b.graph.append(GuardType(value_node, type(None)))
+        out = ir.emit_build(b, value_node, node, out)
+        if field != "_modules" or value is None:
+            return out
+        vt = out.realize()
+        if not isinstance(vt, (UnspecializedNNModuleVariable, NNModuleVariable)):
+            b.unsupported(f"a {type(vt).__name__} submodule")
+        vt.set_nn_module_stack_source(
+            AttrSource(self.get_nn_module_stack_source(), name)
+        )
+        args = (out, self, name)
+        return b.emit(ir.module_stack_source, args, {}, out=vt, boxed=True)
 
     def manually_trace_nn_module_getattr(
         self, tx: "InstructionTranslatorBase", name: str

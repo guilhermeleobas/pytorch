@@ -88,6 +88,7 @@ PyObject* torch_c_dynamo_ir_init() {
   init_list_ops(py_m);
   init_dict_ops(py_m);
   init_set_ops(py_m);
+  init_getattr_ops(py_m);
   init_cache(py_m);
   return m;
 }

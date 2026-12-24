@@ -14,8 +14,9 @@ from typing import Any, TYPE_CHECKING
 
 from torch._C._dynamo import ir as cir
 
+from .. import variables
 from .builder import plain
-from .instruction import GuardEq, GuardType
+from .instruction import GuardEq, GuardFailure, GuardType
 from .node import op, Unboxed, unsupported
 
 
@@ -103,6 +104,56 @@ dict_len = op(cir.dict_len)
 # set: the storage is the dict of HashableTracker elements
 # (torch/csrc/dynamo/ir/set_ops.cpp).
 set_len = op(cir.set_len)
+
+
+# User objects: the steps of PyObject_GenericGetAttr on a UserDefinedObjectVariable
+# (torch/csrc/dynamo/ir/getattr_ops.cpp). What the class has for the name is not a
+# node, because the @m_cached key has the class and its version tag.
+vt_realize = op(cir.vt_realize)
+
+
+@op
+def guard_type_version(
+    tx: InstructionTranslatorBase, o: Any, cls: type, tag: int
+) -> None:
+    """o is a cls, and cls has not changed since the recording."""
+    from .cache import type_version
+
+    if o.python_type() is not cls or type_version(cls) != tag:
+        raise GuardFailure(f"not an unchanged {cls.__name__}")
+
+
+# The value: a pending write, the instance __dict__, the class or a __slots__ member.
+guard_no_pending_attr = op(cir.guard_no_pending_attr)
+pending_attr = op(cir.pending_attr)
+guard_not_in_instance_dict = op(cir.guard_not_in_instance_dict)
+instance_dict = op(cir.instance_dict)
+pydict_getitem = op(cir.pydict_getitem)
+pydict_contains = op(cir.pydict_contains)
+guard_not_in_pydict = op(cir.guard_not_in_pydict)
+guard_dict_unmodified = op(cir.guard_dict_unmodified)
+pytype_lookup = op(cir.pytype_lookup)
+member_get = op(cir.member_get)
+# Its source.
+attr_source = op(cir.attr_source, build=True)
+nn_module_source = op(cir.nn_module_source, build=True)
+dict_item_source = op(cir.dict_item_source, build=True)
+module_stack_source = op(cir.module_stack_source, build=True)
+mro_source = op(cir.mro_source, build=True)
+# Its VT. lazy_constant is the path of VariableTracker.build for a constant.
+vt_build = op(cir.vt_build, build=True)
+lazy_constant = op(cir.lazy_constant, build=True)
+method_function = op(cir.method_function, build=True)
+method_new = op(cir.method_new, build=True)
+
+
+def emit_build(builder: IRBuilder, value: Any, source: Any, result: Any) -> Any:
+    """Record result = VariableTracker.build(tx, value, source). value is a node,
+    and source is a node or None."""
+    if type(result) is not variables.LazyConstantVariable:
+        return builder.emit(vt_build, (value, source), {}, out=result, boxed=True)
+    args = (value, source, type(result.original_value()))
+    return builder.emit(lazy_constant, args, {}, out=result, boxed=True)
 
 
 # int, float, complex and str: the slots of ConstantVariable (constant.py)

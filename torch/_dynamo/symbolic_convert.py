@@ -833,6 +833,7 @@ def generic_jump(
 
     def inner(self: InstructionTranslatorBase, inst: Instruction) -> None:
         value: VariableTracker = self.pop()
+        self.ir_builder.branch(value)
         if (
             config.rewrite_assert_with_torch_assert
             and sys.flags.optimize == 0
@@ -1581,6 +1582,9 @@ class InstructionTranslatorBase(
             forbidden = callable(inner_fn) and is_forbidden(inner_fn)
         if forbidden:
             raise AssertionError(f"Attempt to trace forbidden callable {fn_vt}")
+        if self.ir_builder.lookup(fn_vt) is not None:
+            # Another call of the slot can read another function.
+            self.ir_builder.effect("a call of a value")
         self.push(fn.call_function(self, args, kwargs))  # type: ignore[arg-type]
 
     def inline_generator_function(
@@ -2335,14 +2339,15 @@ class InstructionTranslatorBase(
     def _load_const(self, inst: Instruction) -> VariableTracker:
         i = inst.arg
         if i is None:
-            return ConstantVariable.create(value=inst.argval)  # type: ignore[return-value]
+            vt = ConstantVariable.create(value=inst.argval)
+            return self.ir_builder.literal(vt)  # type: ignore[return-value]
         val = self._constants_cache[i]
         if not val:
             self._constants_cache[i] = ConstantVariable.create(value=inst.argval)  # type: ignore[call-overload]
             val = self._constants_cache[i]
         if val is None:
             raise AssertionError("expected val is not None to be true")
-        return val
+        return self.ir_builder.literal(val)
 
     def LOAD_CONST(self, inst: Instruction) -> None:
         self.push(self._load_const(inst))
@@ -3062,6 +3067,7 @@ class InstructionTranslatorBase(
         #   + current_exception = None
         #   + exception_stack = [ValueError, TypeError]
 
+        self.ir_builder.effect("a caught exception")
         val = self.pop()
         if len(self.exn_vt_stack) == 0:
             prev_exc: VariableTracker = ConstantVariable.create(None)
@@ -3165,7 +3171,9 @@ class InstructionTranslatorBase(
         if inst.argval == "exception match":
             self.CHECK_EXC_MATCH(inst)
         else:
-            self.push(compare_op_handlers[inst.argval](self, self.popn(2), {}))
+            args = self.popn(2)
+            result = compare_op_handlers[inst.argval](self, args, {})
+            self.push(self.ir_builder.fold(args, result))
 
     def GET_ITER(self, inst: Instruction) -> None:
         # This is intentionally different from cpython 3.15+.  Cpython creates virtual iterators for certain types
@@ -4342,7 +4350,9 @@ class InstructionTranslatorBase(
                 "expected inst.argval == 0 or inst.argval == 1 to be true"
             )
         argval = "is" if inst.argval == 0 else "is not"
-        self.push(compare_op_handlers[argval](self, self.popn(2), {}))
+        args = self.popn(2)
+        result = compare_op_handlers[argval](self, args, {})
+        self.push(self.ir_builder.fold_is(args, result))
 
     def CONTAINS_OP(self, inst: Instruction) -> None:
         if not (inst.argval == 0 or inst.argval == 1):
@@ -6324,6 +6334,8 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         self.funcvar = funcvar
         self.is_inlining_dynamo_polyfill = funcvar.is_dynamo_polyfill()
         self.parent = parent
+        if parent.ir_builder.inlines:
+            self.ir_builder = parent.ir_builder
         self.num_calls = parent.num_calls
         self.symbolic_result = None
         self.nn_module_stack = parent.nn_module_stack.copy()

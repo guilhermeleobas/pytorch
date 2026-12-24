@@ -136,6 +136,8 @@ class OpNode(Node, metaclass=_OpMeta):
 
     fn: ClassVar[Callable[..., Any]]
     name: ClassVar[str]
+    # Only makes a source or a VT: RecordGraph.sink_builds moves it to the end.
+    build: ClassVar[bool]
 
     def __init__(self, *args: object, **kwargs: object) -> None:
         self.args = args
@@ -166,6 +168,7 @@ def op(
     fn: Callable[..., Any] | None = None,
     *,
     name: str | None = None,
+    build: bool = False,
 ) -> Any:
     """@op or @op(name=...): make fn an OpNode subclass. fn takes the tx first,
     and gives a value, or None for a write. ir.tuple_len(tx, ir.unbox(t))
@@ -180,6 +183,7 @@ def op(
         ns = {
             "fn": staticmethod(f),
             "name": n,
+            "build": build,
             "__doc__": f.__doc__,
         }
         return _OpMeta(cls_name, (OpNode,), ns)

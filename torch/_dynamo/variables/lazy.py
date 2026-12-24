@@ -10,6 +10,7 @@ from typing import Any, TYPE_CHECKING
 from torch._guards import ReconstructionStatus
 
 from .. import config
+from ..source import is_constant_source
 from ..utils import is_function_or_wrapper
 from .base import SourceLocation, VariableTracker, VariableTrackerMeta
 
@@ -424,9 +425,6 @@ class LazyConstantVariable(LazyVariableTracker):
         source: Any,
         **options: Any,
     ) -> VariableTracker:
-        from ..source import is_constant_source
-        from .constant import ConstantVariable
-
         if type(value) not in LazyConstantVariable.supported_types:
             raise AssertionError(
                 f"unsupported type {type(value).__name__} for LazyConstantVariable"
@@ -437,6 +435,8 @@ class LazyConstantVariable(LazyVariableTracker):
         # If the source doesn't support guards (e.g., ConstantSource), fall back
         # to creating a regular ConstantVariable directly
         if is_constant_source(source):
+            from .constant import ConstantVariable
+
             return ConstantVariable.create(value, source=source, **options)
 
         return LazyConstantVariable(LazyCache(value, source), source=source, **options)

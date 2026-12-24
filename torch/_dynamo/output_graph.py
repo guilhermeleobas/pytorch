@@ -4871,6 +4871,8 @@ class SubgraphTracer(fx.Tracer):
         type_expr: Any | None = None,
     ) -> fx.Node:
         check_pt2_compliant_op(self.output_graph, kind, target, args, kwargs)
+        if kind.startswith("call_"):
+            self.output_graph.current_tx.ir_builder.effect("an FX node")
         if self.parent is not None:
             flat_args = pytree.arg_tree_leaves(*args, **kwargs)
             for arg in flat_args:
