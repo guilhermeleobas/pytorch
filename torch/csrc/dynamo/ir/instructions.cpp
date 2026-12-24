@@ -36,7 +36,7 @@ PyObject* unbox_field_call(
     PyErr_SetString(PyExc_TypeError, "unbox() takes no arguments");
     return nullptr;
   }
-  return PyObject_GetAttr(args[0], ((UnboxField*)self)->name);
+  return PyObject_GenericGetAttr(args[0], ((UnboxField*)self)->name);
 }
 
 PyObject* unbox_field_new(
@@ -69,16 +69,39 @@ PyTypeObject unbox_field_type = {PyVarObject_HEAD_INIT(nullptr, 0)
 };
 
 // x.unbox(): the storage of the VT in slot x. A plain value is its own storage.
+// If the VT class has an UnboxField, the node reads the field with no call.
 struct Unbox : Node {
   int x;
   py::object vt_class;
+  // The type of the last value, whether it is a VT, and its UnboxField or null.
+  py::object type;
+  bool is_vt = false;
+  py::object field;
   Unbox(int out_, int x_, const py::object& vt_class_)
       : x(x_), vt_class(vt_class_) {
     out = out_;
   }
+  void set_type(PyTypeObject* t) {
+    is_vt = PyType_IsSubtype(t, (PyTypeObject*)vt_class.ptr());
+    field = py::object();
+    if (is_vt) {
+      py::object unbox = py::handle((PyObject*)t).attr(py::handle(str_unbox));
+      if (Py_TYPE(unbox.ptr()) == &unbox_field_type) {
+        field = std::move(unbox);
+      }
+    }
+    type = py::reinterpret_borrow<py::object>((PyObject*)t);
+  }
   bool run(PyObject** slots, PyObject* /*tx*/) override {
     PyObject* v = slots[x];
-    if (!PyObject_TypeCheck(v, (PyTypeObject*)vt_class.ptr())) {
+    if ((PyObject*)Py_TYPE(v) != type.ptr()) {
+      set_type(Py_TYPE(v));
+    }
+    if (field) {
+      PyObject* name = ((UnboxField*)field.ptr())->name;
+      return set_out(slots, out, PyObject_GenericGetAttr(v, name));
+    }
+    if (!is_vt) {
       return set_out(slots, out, Py_NewRef(v));
     }
     return set_out(slots, out, PyObject_CallMethodNoArgs(v, str_unbox));
