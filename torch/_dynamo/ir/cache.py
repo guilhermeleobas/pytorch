@@ -28,6 +28,8 @@ from torch._C._dynamo import ir as cir
 
 from .. import variables
 from ..utils import counters
+from ..variables import constant
+from ..variables.lazy import GraphResultCache
 from . import builder
 from .instruction import Mutated, Output
 from .node import MissingNodes, Node
@@ -51,6 +53,13 @@ def clear_all() -> None:
         cache.clear()
 
 
+# The constants whose VT is made only when code other than a graph needs it. The
+# others (None, True, False) have shared VTs.
+_LAZY_RESULTS = {
+    t: constant._CONSTANT_VT_FOR_TYPE[t] for t in (int, float, complex, str, bytes)
+}
+
+
 def _wrap(tx: Any, value: Any) -> Any:
     if type(value) is list:
         return variables.ListVariable(
@@ -66,8 +75,13 @@ def _wrap(tx: Any, value: Any) -> Any:
             items, mutation_type=variables.base.ValueMutationNew()
         )
     if type(value) in builder._PRIMITIVES:
-        # What VariableTracker.build gives for a primitive, without its lookups.
-        return variables.ConstantVariable.create(value)
+        vt_cls = _LAZY_RESULTS.get(type(value))
+        # A recording finds the node of a VT by identity: give it the real VT.
+        if vt_cls is None or tx.ir_builder.enabled:
+            # What VariableTracker.build gives for a primitive, without its lookups.
+            return variables.ConstantVariable.create(value)
+        lazy = GraphResultCache(value, vt_cls)
+        return variables.LazyVariableTracker(lazy)  # noqa: RVT001
     return value  # a VT, e.g. the item tuple_get gives
 
 
@@ -143,6 +157,13 @@ def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> An
             counters["m_cache"]["m_cache_replay_error"] += 1
             if len(graphs) >= (_MAX_CLASS_GRAPHS if _has_class(key) else 1):
                 return fn(tx, *args)
+        # The key has the class of the real VT, so record on the real VT.
+        args = tuple(
+            a.realize()
+            if type(a) is variables.LazyVariableTracker and a.is_graph_result()
+            else a
+            for a in args
+        )
         graph = RecordGraph()
         fx_nodes = _num_fx_nodes(tx)
         try:
