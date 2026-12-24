@@ -40,3 +40,77 @@ temporary file that is deleted on exit.
 - `coverage_view.py`: the textual viewer (`q` quit, `e` expand all, `c`
   collapse, `w` open only the path to cached calls and red work, `m` hide
   step machinery).
+
+## Numbers for each commit, compared with CPython
+
+How slow is Dynamo's symbolic execution compared with CPython, with method
+specialization (`enable_method_specialization`) off and on? Each new commit on
+the branch in `config.toml` carries its own numbers.
+
+1. Commit. The post-commit hook starts `worker.py` in the background. It builds
+   and measures every new commit that has no numbers, oldest first, in the
+   worktree of `config.toml`, and updates the page, `dashboard/index.html`. Each
+   commit takes about 8 minutes, plus the build.
+2. Before a push, write the numbers in the commit messages:
+
+   ```bash
+   python3 benchmarks/dynamo/method_specialization/stamp.py
+   ```
+
+   It changes only the messages, but the commits get new hashes: do not run it
+   while another session commits to the branch.
+3. Push. The pre-push hook (`check.py`) refuses a commit with no numbers, and a
+   newest commit whose code changed after the measurement. `--no-verify` skips it.
+
+The full results are in `m-cache-bench/` in the main `.git` folder, with the log
+of the worker: all worktrees share them, and no commit has them. They stay valid
+if you change the message of a commit or a file in `benchmarks/`. After any other
+change, such as a rebase, the worker measures the commit again at the next commit.
+A commit whose build or measurement fails is not tried again: to retry, delete
+its file in `m-cache-bench/failed/`.
+
+`measure.py` measures HEAD of a checkout that is already built.
+
+### The hooks
+
+Save these as executable files in `hooks/` in the main `.git` folder.
+
+`post-commit`:
+
+```sh
+#!/bin/sh
+# Measure each new commit on dynamo-ir-inline-cache in the background, for the
+# numbers that pre-push requires. Log: .git/m-cache-bench/worker.log
+branch=$(git symbolic-ref --quiet HEAD) || exit 0
+case $(git rev-parse --abbrev-ref '@{upstream}' 2>/dev/null) in */dynamo-ir-inline-cache) ;; *) exit 0 ;; esac
+worker="$(git rev-parse --show-toplevel)/benchmarks/dynamo/method_specialization/worker.py"
+log="$(git rev-parse --git-common-dir)/m-cache-bench/worker.log"
+[ -f "$worker" ] || exit 0
+unset $(git rev-parse --local-env-vars)
+mkdir -p "$(dirname "$log")"
+setsid nohup python3 "$worker" "$branch" >>"$log" 2>&1 </dev/null &
+```
+
+`pre-push`:
+
+```sh
+#!/bin/sh
+check="$(git rev-parse --show-toplevel)/benchmarks/dynamo/method_specialization/check.py"
+[ ! -f "$check" ] || exec python3 "$check"
+```
+
+### What is measured
+
+| | |
+|---|---|
+| Bytecodes | The cases of `cases.py`: Dynamo with the flag off and on, and CPython. Time for one repeated line, without the fixed cost of a compile. It includes the step of the simple bytecodes in the line, which `run.py` subtracts. |
+| Models | GPT-2, BERT, Llama, Qwen2 and T5 with small configs. Symbolic execution only. CPython runs `forward` with fake tensors. |
+| Tests | The method specialization tests, and some Dynamo tests with the flag on. |
+
+- Each time is the minimum of at least 7 runs, on one core, with no garbage
+  collection. A measurement waits until the machine is quiet.
+- If the cases change, the main numbers of old and new commits are not comparable:
+  see `case_set` in the results.
+- If `kernel.perf_event_paranoid` is 2 or less, the results also hold instruction
+  counts. The page does not show them yet.
+- Results from different machines stay apart. Set `machine` in `config.toml`.
