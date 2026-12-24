@@ -1181,7 +1181,7 @@ class MemberDescriptorVariable(DescriptorVariable):
         self,
         tx: "InstructionTranslatorBase",
         obj: VariableTracker | None,
-        owner: VariableTracker,
+        owner: VariableTracker | None,
     ) -> VariableTracker:
         # Mirrors member_get which calls PyMember_GetOne to read the
         # C struct field.
