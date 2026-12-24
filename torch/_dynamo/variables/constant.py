@@ -16,6 +16,7 @@ from typing import Any, cast, Literal, overload, TYPE_CHECKING
 from typing_extensions import TypeIs
 
 import torch
+from torch._C._dynamo import ir as cir
 from torch._dynamo.source import GetItemSource
 from torch._guards import ReconstructionStatus
 
@@ -385,8 +386,7 @@ class ConstantVariable(VariableTracker):
         else:
             self.value = value
 
-    def unbox(self) -> Any:
-        return self.value
+    unbox = cir.UnboxField("value")
 
     def as_proxy(self) -> Any:
         return self.value

@@ -1,4 +1,4 @@
-// The instruction nodes: const, mutated, raise and the guards.
+// The instruction nodes: const, unbox, mutated, raise and the guards.
 
 #include <torch/csrc/dynamo/ir/common.h>
 
@@ -13,6 +13,75 @@ struct Const : Node {
   bool run(PyObject** slots, PyObject* /*tx*/) override {
     slots[out] = Py_NewRef(value.ptr());
     return true;
+  }
+};
+
+PyObject* str_unbox = nullptr;
+
+// UnboxField(name): the method `def unbox(self): return self.<name>`, with no
+// Python call. A method descriptor, so a subclass can override it.
+struct UnboxField {
+  PyObject_HEAD
+  vectorcallfunc vectorcall;
+  PyObject* name;
+};
+
+PyObject* unbox_field_call(
+    PyObject* self,
+    PyObject* const* args,
+    size_t nargsf,
+    PyObject* kwnames) {
+  if (PyVectorcall_NARGS(nargsf) != 1 ||
+      (kwnames != nullptr && PyTuple_GET_SIZE(kwnames) > 0)) {
+    PyErr_SetString(PyExc_TypeError, "unbox() takes no arguments");
+    return nullptr;
+  }
+  return PyObject_GetAttr(args[0], ((UnboxField*)self)->name);
+}
+
+PyObject* unbox_field_new(
+    PyTypeObject* type,
+    PyObject* args,
+    PyObject* /*kwargs*/) {
+  PyObject* name = nullptr;
+  if (!PyArg_ParseTuple(args, "U", &name)) {
+    return nullptr;
+  }
+  auto* self = (UnboxField*)type->tp_alloc(type, 0);
+  if (self != nullptr) {
+    self->vectorcall = unbox_field_call;
+    self->name = Py_NewRef(name);
+    PyUnicode_InternInPlace(&self->name);
+  }
+  return (PyObject*)self;
+}
+
+void unbox_field_dealloc(PyObject* self) {
+  Py_CLEAR(((UnboxField*)self)->name);
+  Py_TYPE(self)->tp_free(self);
+}
+
+PyObject* unbox_field_get(PyObject* self, PyObject* obj, PyObject* /*type*/) {
+  return obj == nullptr ? Py_NewRef(self) : PyMethod_New(self, obj);
+}
+
+PyTypeObject unbox_field_type = {PyVarObject_HEAD_INIT(nullptr, 0)
+};
+
+// x.unbox(): the storage of the VT in slot x. A plain value is its own storage.
+struct Unbox : Node {
+  int x;
+  py::object vt_class;
+  Unbox(int out_, int x_, const py::object& vt_class_)
+      : x(x_), vt_class(vt_class_) {
+    out = out_;
+  }
+  bool run(PyObject** slots, PyObject* /*tx*/) override {
+    PyObject* v = slots[x];
+    if (!PyObject_TypeCheck(v, (PyTypeObject*)vt_class.ptr())) {
+      return set_out(slots, out, Py_NewRef(v));
+    }
+    return set_out(slots, out, PyObject_CallMethodNoArgs(v, str_unbox));
   }
 };
 
@@ -163,6 +232,22 @@ void def_guard(py::module& m, const char* name) {
 } // namespace
 
 void init_instructions(py::module& m) {
+  str_unbox = PyUnicode_InternFromString("unbox");
+  unbox_field_type.tp_name = "torch._C._dynamo.ir.UnboxField";
+  unbox_field_type.tp_basicsize = sizeof(UnboxField);
+  unbox_field_type.tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL |
+      Py_TPFLAGS_METHOD_DESCRIPTOR;
+  unbox_field_type.tp_new = unbox_field_new;
+  unbox_field_type.tp_dealloc = unbox_field_dealloc;
+  unbox_field_type.tp_call = PyVectorcall_Call;
+  unbox_field_type.tp_vectorcall_offset = offsetof(UnboxField, vectorcall);
+  unbox_field_type.tp_descr_get = unbox_field_get;
+  if (PyType_Ready(&unbox_field_type) < 0) {
+    throw py::error_already_set();
+  }
+  m.attr("UnboxField") = py::handle((PyObject*)&unbox_field_type);
+  py::class_<Unbox, Node, std::shared_ptr<Unbox>>(m, "Unbox")
+      .def(py::init<int, int, const py::object&>());
   py::class_<Const, Node, std::shared_ptr<Const>>(m, "Const")
       .def(py::init<int, py::object>());
   py::class_<Mutated, Node, std::shared_ptr<Mutated>>(m, "Mutated")

@@ -22,6 +22,7 @@ from typing import Any, NoReturn, Optional, TYPE_CHECKING
 
 import torch
 import torch.fx
+from torch._C._dynamo import ir as cir
 from torch._guards import ReconstructionStatus
 from torch._subclasses.fake_tensor import maybe_get_fake_constant
 from torch.utils._pytree import SequenceKey
@@ -1195,8 +1196,7 @@ class ListVariable(BaseListVariable):  # noqa: RVT001
     # PyList_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3776
     _cpython_type = list
 
-    def unbox(self) -> list[VariableTracker]:
-        return self.items
+    unbox = cir.UnboxField("items")
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         if config.enable_method_specialization:
@@ -1571,8 +1571,7 @@ class DequeVariable(BaseListVariable):  # noqa: RVT001
         *BaseListVariable._nonvar_fields,
     }
 
-    def unbox(self) -> list[VariableTracker]:
-        return self.items
+    unbox = cir.UnboxField("items")
 
     def _rotate(
         self,
@@ -2118,8 +2117,7 @@ class TupleVariable(BaseListVariable):  # noqa: RVT001
         # tuple() of a tuple is the same object: an op result stays the items.
         self.items: tuple[VariableTracker, ...] = tuple(items)  # type: ignore[assignment]
 
-    def unbox(self) -> tuple[VariableTracker, ...]:
-        return self.items
+    unbox = cir.UnboxField("items")
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         if config.enable_method_specialization:
