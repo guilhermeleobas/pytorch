@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Method specialization vs CPython</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f7f7f6; --surface: #ffffff; --text: #191919; --muted: #666666; --line: #e4e4e2;
+  --on: #257de0; --off: #f47230; --warm: #00b894; --good: #006c10; --bad: #b92a2b;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #101010; --surface: #191919; --text: #efefef; --muted: #9c9c9c; --line: #303030;
+    --on: #338ced; --off: #e76624; --warm: #00a888; --good: #0aac23; --bad: #eb6263;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
+main { max-width: 1280px; margin: 0 auto; padding: 32px 20px 64px; }
+h1 { font-size: 24px; margin: 0 0 4px; }
+h2 { font-size: 16px; margin: 0; }
+p { margin: 0; color: var(--muted); max-width: 75ch; }
+.bar { display: flex; flex-wrap: wrap; gap: 12px; margin: 20px 0; align-items: center; }
+select, input { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 5px 8px; max-width: 100%; }
+label { color: var(--muted); display: flex; gap: 6px; align-items: center; min-width: 0; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 16px; min-width: 0; }
+.card + .card, .tiles + .card, .two + .card { margin-top: 12px; }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 12px; margin-top: 12px; }
+.two .card + .card, .tiles .card + .card { margin-top: 0; }
+.tile b { display: block; font-size: 32px; line-height: 1.2; font-weight: 600; margin: 4px 0; }
+.tile span { color: var(--muted); }
+.good { color: var(--good) !important; } .bad { color: var(--bad) !important; }
+.scroll { overflow-x: auto; margin-top: 12px; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 5px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; }
+th:first-child, td:first-child, td.text, th.text { text-align: left; }
+td.wrap { white-space: normal; min-width: 260px; }
+th button { all: unset; cursor: pointer; } th button:hover, th button:focus-visible { color: var(--text); text-decoration: underline; }
+code { font: 12px/1.5 ui-monospace, monospace; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; color: var(--muted); margin-top: 8px; }
+.legend i { display: inline-block; width: 16px; height: 2px; vertical-align: middle; margin-right: 6px; }
+svg { display: block; width: 100%; overflow: visible; }
+svg text { fill: var(--muted); font-size: 11px; } svg text.end { fill: var(--text); font-size: 12px; }
+.plot { position: relative; margin-top: 8px; }
+#tip { position: fixed; pointer-events: none; z-index: 2; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; box-shadow: 0 4px 16px #0003; max-width: 320px; }
+#tip[hidden] { display: none; }
+#tip div { color: var(--muted); } #tip strong { color: var(--text); }
+#tip i { display: inline-block; width: 12px; height: 2px; vertical-align: middle; margin-right: 6px; }
+details { margin-top: 12px; } summary { cursor: pointer; color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Method specialization vs CPython</h1>
+  <p>How slow Dynamo's symbolic execution is, compared with CPython running the same Python code.</p>
+  <div class="bar" id="controls"></div>
+  <div id="status"></div>
+  <div id="app"></div>
+</main>
+<div id="tip" hidden></div>
+<script src="data.js"></script>
+<script>
+"use strict";
+const RUNS = window.RUNS || [];
+const $ = (s) => document.querySelector(s);
+const state = { machine: RUNS.length ? RUNS[RUNS.length - 1].machine : null, key: null, filter: "", sort: "slow", dir: -1 };
+
+function el(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) k in e ? (e[k] = v) : e.setAttribute(k, v);
+  e.append(...kids.filter((k) => k != null));
+  return e;
+}
+function svg(tag, attrs = {}, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  if (text != null) e.textContent = text;
+  return e;
+}
+const times = (v) => v == null ? "–" : (v >= 100 ? Math.round(v).toLocaleString("en") : v.toFixed(v >= 10 ? 1 : 2)) + "×";
+const dur = (s) => s == null ? "–" : s >= 0.1 ? (s * 1e3).toFixed(0) + " ms" : s >= 1e-3 ? (s * 1e3).toFixed(1) + " ms" : s >= 1e-6 ? (s * 1e6).toFixed(1) + " µs" : (s * 1e9).toFixed(1) + " ns";
+const short = (r) => r.commit.slice(0, 8);
+const geo = (xs) => xs.length ? Math.exp(xs.reduce((a, x) => a + Math.log(x), 0) / xs.length) : null;
+const valid = (l) => l && l.on > 0 && l.off > 0 && l.cpython > 0;
+
+/* Change of a per-case number between two runs, over the cases both have:
+   a case that starts or stops working must not look like a speed change. */
+function change(a, b, f) {
+  if (!a) return null;
+  const names = Object.keys(b.summary.lines).filter((n) => valid(b.summary.lines[n]) && valid(a.summary.lines[n]));
+  return names.length ? geo(names.map((n) => f(b.summary.lines[n]) / f(a.summary.lines[n]))) : null;
+}
+function delta(ratio, lowerIsBetter) {
+  if (ratio == null) return el("span", {}, "no earlier commit to compare");
+  const pct = (ratio - 1) * 100;
+  if (Math.abs(pct) < 1) return el("span", {}, "no change (less than 1%)");
+  const good = (pct < 0) === lowerIsBetter;
+  return el("span", { className: good ? "good" : "bad" }, `${pct > 0 ? "▲" : "▼"} ${Math.abs(pct).toFixed(1)}% ${good ? "better" : "worse"} than the previous commit`);
+}
+function tile(title, value, note, d) {
+  return el("div", { className: "card tile" }, el("span", {}, title), el("b", {}, value), el("span", {}, note), d ? el("div", {}, d) : null);
+}
+
+function tipAt(ev, title, rows) {
+  const tip = $("#tip");
+  tip.replaceChildren(el("div", {}, title), ...rows.map(([color, value, name]) => {
+    const key = el("i"); key.style.background = color || "transparent";
+    return el("div", {}, key, el("strong", {}, value), " " + name);
+  }));
+  tip.hidden = false;
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  tip.style.left = Math.max(4, Math.min(ev.clientX + 14, innerWidth - w - 8)) + "px";
+  tip.style.top = Math.max(4, Math.min(ev.clientY + 14, innerHeight - h - 8)) + "px";
+}
+const hideTip = () => { $("#tip").hidden = true; };
+
+function lineChart(runs, series, { log = false, fmt, width }) {
+  const W = width, H = 220, m = { l: 52, r: 84, t: 12, b: 26 };
+  const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": series.map((s) => s.name).join(", ") + " for each commit" });
+  const vals = series.flatMap((s) => runs.map(s.get)).filter((v) => v != null && (!log || v > 0));
+  if (!vals.length) return el("p", {}, "No values for these commits.");
+  let lo = log ? 10 ** Math.floor(Math.log10(Math.min(...vals))) : 0, hi = log ? 10 ** Math.ceil(Math.log10(Math.max(...vals))) : Math.max(...vals) * 1.1 || 1;
+  if (lo === hi) hi = lo * 10;
+  const f = log ? Math.log10 : (x) => x;
+  const y = (v) => H - m.b - ((f(v) - f(lo)) / (f(hi) - f(lo))) * (H - m.t - m.b);
+  const x = (i) => runs.length === 1 ? m.l + (W - m.l - m.r) / 2 : m.l + (i / (runs.length - 1)) * (W - m.l - m.r);
+  const ticks = [];
+  if (log) for (let t = lo; t <= hi * 1.001; t *= 10) ticks.push(t);
+  else { const raw = hi / 4, p = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 5, 10].map((k) => k * p).find((s) => s >= raw); for (let t = 0; t <= hi; t += step) ticks.push(t); }
+  for (const t of ticks) {
+    root.append(svg("line", { x1: m.l, x2: W - m.r, y1: y(t), y2: y(t), stroke: "var(--line)" }), svg("text", { x: m.l - 8, y: y(t) + 4, "text-anchor": "end" }, fmt(t)));
+  }
+  const every = Math.ceil(runs.length / Math.max(1, Math.floor((W - m.l - m.r) / 80)));
+  runs.forEach((r, i) => { if ((runs.length - 1 - i) % every === 0) root.append(svg("text", { x: x(i), y: H - 6, "text-anchor": "middle" }, short(r))); });
+  const ends = [];
+  for (const s of series) {
+    let d = "", pen = false;
+    runs.forEach((r, i) => {
+      const v = s.get(r);
+      if (v == null || (log && v <= 0)) { pen = false; return; }
+      d += `${pen ? "L" : "M"}${x(i)} ${y(v)}`; pen = true;
+    });
+    root.append(svg("path", { d, fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round" }));
+    let last = null;
+    runs.forEach((r, i) => {
+      const v = s.get(r);
+      if (v == null || (log && v <= 0)) return;
+      root.append(svg("circle", { cx: x(i), cy: y(v), r: 4, fill: s.color, stroke: "var(--surface)", "stroke-width": 2 }));
+      last = { x: x(i), y: y(v), v };
+    });
+    if (last) ends.push(last);
+  }
+  ends.sort((a, b) => a.y - b.y);
+  ends.forEach((e, i) => { e.ty = i ? Math.max(e.y, ends[i - 1].ty + 15) : e.y; root.append(svg("text", { class: "end", x: e.x + 10, y: e.ty + 4 }, fmt(e.v))); });
+  const hair = svg("line", { y1: m.t, y2: H - m.b, stroke: "var(--muted)", visibility: "hidden" });
+  root.append(hair);
+  root.addEventListener("pointermove", (ev) => {
+    const box = root.getBoundingClientRect(), px = ((ev.clientX - box.left) / box.width) * W;
+    let i = 0; runs.forEach((_, k) => { if (Math.abs(x(k) - px) < Math.abs(x(i) - px)) i = k; });
+    hair.setAttribute("x1", x(i)); hair.setAttribute("x2", x(i)); hair.setAttribute("visibility", "visible");
+    tipAt(ev, `${short(runs[i])} ${runs[i].subject}`, series.map((s) => [s.color, s.get(runs[i]) == null ? "no value" : fmt(s.get(runs[i])), s.name]));
+  });
+  root.addEventListener("pointerleave", () => { hair.setAttribute("visibility", "hidden"); hideTip(); });
+  return root;
+}
+function chartCard(title, note, runs, series, opts) {
+  const plot = el("div", { className: "plot" });
+  const card = el("div", { className: "card" }, el("h2", {}, title), el("p", {}, note),
+    el("div", { className: "legend" }, ...series.map((s) => { const k = el("i"); k.style.background = s.color; return el("span", {}, k, s.name); })), plot);
+  card.draw = () => plot.replaceChildren(lineChart(runs, series, { ...opts, width: Math.max(300, plot.clientWidth) }));
+  return card;
+}
+
+function table(heads, rows) {
+  return el("div", { className: "scroll" }, el("table", {},
+    el("thead", {}, el("tr", {}, ...heads.map((h) => el("th", { className: h.text ? "text" : "" }, h.sort ? el("button", { onclick: () => { state.dir = state.sort === h.sort ? -state.dir : -1; state.sort = h.sort; render(); } }, h.name + (state.sort === h.sort ? (state.dir < 0 ? " ↓" : " ↑") : "")) : h.name)))),
+    el("tbody", {}, ...rows)));
+}
+function spark(runs, name) {
+  const vs = runs.map((r) => r.summary.lines[name]).map((l) => valid(l) ? Math.log(l.on / l.cpython) : null);
+  const good = vs.filter((v) => v != null);
+  const s = svg("svg", { viewBox: "0 0 80 18", style: "width:80px;height:18px", "aria-hidden": "true" });
+  if (good.length < 2) return s;
+  const lo = Math.min(...good), span = Math.max(Math.max(...good) - lo, 0.05);
+  let d = "", pen = false;
+  vs.forEach((v, i) => { if (v == null) { pen = false; return; } d += `${pen ? "L" : "M"}${2 + (i / (vs.length - 1)) * 76} ${16 - ((v - lo) / span) * 14}`; pen = true; });
+  s.append(svg("path", { d, fill: "none", stroke: "var(--on)", "stroke-width": 1.5 }));
+  return s;
+}
+const counts = (m) => m && Object.keys(m).length ? Object.entries(m).map(([k, v]) => `${v} ${k}`).join(", ") : "not used";
+
+function caseRows(run, prev, runs) {
+  let re = null;
+  try { re = new RegExp(state.filter, "i"); } catch { /* an incomplete regex shows every case */ }
+  const rows = Object.entries(run.cases).filter(([n]) => !n.startsWith("floor") && (!re || re.test(n))).map(([name, c]) => {
+    const l = run.summary.lines[name], p = prev && prev.summary.lines[name], ok = valid(l);
+    return { name, c, l: l || {}, ok, slow: ok ? l.on / l.cpython : null, speed: ok ? l.off / l.on : null, diff: ok && valid(p) ? l.on / p.on - 1 : null };
+  });
+  const key = { name: (r) => r.name, off: (r) => r.l.off, on: (r) => r.l.on, cpython: (r) => r.l.cpython, slow: (r) => r.slow, speed: (r) => r.speed, diff: (r) => r.diff }[state.sort];
+  rows.sort((a, b) => {
+    const x = key(a), y = key(b);
+    if (x == null || y == null) return (x == null) - (y == null);
+    return (x < y ? -1 : x > y ? 1 : 0) * state.dir;
+  });
+  return rows.map((r) => el("tr", {},
+    el("td", {}, el("code", {}, r.name)),
+    ...(r.c.error ? [el("td", { className: "text wrap bad", colSpan: 7 }, "✕ " + r.c.error)] : [
+      el("td", {}, dur(r.l.off)), el("td", {}, dur(r.l.on)), el("td", {}, dur(r.l.cpython)), el("td", {}, times(r.slow)), el("td", {}, times(r.speed)),
+      el("td", { className: r.diff == null || Math.abs(r.diff) < 0.05 ? "" : r.diff < 0 ? "good" : "bad" }, r.diff == null ? "–" : (r.diff > 0 ? "+" : "") + (r.diff * 100).toFixed(1) + "%"),
+      el("td", { className: "text" }, counts(r.c.m_cache))]),
+    el("td", {}, spark(runs, r.name))));
+}
+
+function render() {
+  const focus = document.activeElement && document.activeElement.id;
+  const app = $("#app");
+  if (!RUNS.length) { app.replaceChildren(el("p", {}, "No results yet. Run stamp.py on a commit.")); return; }
+  const all = RUNS.filter((r) => r.machine === state.machine);
+  let at = all.findIndex((r) => r.key === state.key);
+  if (at < 0) at = all.length - 1;
+  const run = all[at], prev = at ? all[at - 1] : null, runs = all.slice(0, at + 1), s = run.summary;
+
+  const machines = [...new Set(RUNS.map((r) => r.machine))];
+  const pick = (id, value, opts, set) => { const e = el("select", { id, onchange: () => { set(e.value); render(); } }, ...opts.map(([v, t]) => el("option", { value: v }, t))); e.value = value; return e; };
+  $("#controls").replaceChildren(
+    el("label", {}, "Commit", pick("commit", run.key, all.map((r) => [r.key, `${short(r)} ${r.subject}`]).reverse(), (v) => { state.key = v; })),
+    machines.length > 1 ? el("label", {}, "Machine", pick("machine", state.machine, machines.map((x) => [x, x]), (v) => { state.machine = v; state.key = null; })) : "");
+
+  const t = run.tests || {}, pt = (prev && prev.tests) || {};
+  const failed = t.own ? t.own.failed + t.flag_on.failed : null, before = pt.own ? pt.own.failed + pt.flag_on.failed : null;
+  const newFails = t.own && pt.own ? ["own", "flag_on"].flatMap((k) => t[k].failures.filter((f) => !pt[k].failures.includes(f))) : [];
+  const models = run.models;
+
+  const chart1 = chartCard("Bytecodes: how many times slower than CPython", "Geometric mean of all cases. 1× is CPython speed; lower is better. The scale is logarithmic.", runs,
+    [{ name: "Flag on (replay)", color: "var(--on)", get: (r) => r.summary.on_vs_cpython }, { name: "Flag off", color: "var(--off)", get: (r) => r.summary.off_vs_cpython }], { log: true, fmt: times });
+  const chart2 = chartCard("Real models: tracing speedup", "Flag off / flag on, geometric mean of the models that work. Higher is better.", runs,
+    [{ name: "First compile", color: "var(--on)", get: (r) => r.summary.models_first }, { name: "Graphs already recorded", color: "var(--warm)", get: (r) => r.summary.models_warm }], { fmt: times });
+  const chart3 = chartCard("Failed tests", "Lower is better.", runs,
+    [{ name: "Dynamo tests, flag on", color: "var(--on)", get: (r) => r.tests && r.tests.flag_on ? r.tests.flag_on.failed : null }, { name: "Method specialization tests", color: "var(--warm)", get: (r) => r.tests && r.tests.own ? r.tests.own.failed : null }], { fmt: (v) => String(Math.round(v)) });
+
+  const search = el("input", { id: "filter", type: "search", placeholder: "for example getattr|dict", value: state.filter, oninput: () => { state.filter = search.value; body(); } });
+  const caseBox = el("div");
+  const body = () => caseBox.replaceChildren(table([
+    { name: "Case", sort: "name" }, { name: "Flag off", sort: "off" }, { name: "Flag on", sort: "on" }, { name: "CPython", sort: "cpython" }, { name: "vs CPython", sort: "slow" }, { name: "Speedup", sort: "speed" }, { name: "Change", sort: "diff" }, { name: "Cache", text: true }, { name: "Trend" }], caseRows(run, prev, runs)));
+  body();
+
+  const time = (m) => m == null ? el("td", {}, "–") : m.error ? el("td", { className: "bad", title: m.error }, "✕ failed") : el("td", {}, dur(m.min));
+  const errs = [...new Set(models.flatMap((m) => [m.error, m.on_first && m.on_first.error, m.on_warm && m.on_warm.error, m.off && m.off.error, m.cpython && m.cpython.error]).filter(Boolean))];
+  const vs = (a, b) => a && b && a.min && b.min ? times(a.min / b.min) : "–";
+
+  app.replaceChildren(
+    el("div", { className: "tiles" },
+      tile("Slower than CPython, flag on", times(s.on_vs_cpython), `${s.cases_ok} of ${s.cases_total} bytecode cases; flag off: ${times(s.off_vs_cpython)}`, delta(change(prev, run, (l) => l.on / l.cpython), true)),
+      tile("Bytecode speedup", times(s.speedup), "flag off / flag on", delta(change(prev, run, (l) => l.off / l.on), false)),
+      tile("Model tracing speedup", times(s.models_first), `first compile; ${s.models_ok} of ${s.models_total} models work with the flag on`, null),
+      tile("Failed tests", failed == null ? "–" : String(failed), t.own ? `${t.flag_on.failed} Dynamo tests with the flag on, ${t.own.failed} of our own` : "not run", before == null ? null : el("span", { className: newFails.length ? "bad" : failed < before ? "good" : "" }, failed === before && !newFails.length ? "no change" : `${newFails.length} new, ${before + newFails.length - failed} fixed since the previous commit`))),
+    el("div", { className: "two" }, chart1, chart2),
+    el("div", { className: "card" }, el("h2", {}, "Models"), el("p", {}, "Symbolic execution time of one compile. CPython runs the same forward with fake tensors, so no kernels run."),
+      table([{ name: "Model" }, { name: "Flag off" }, { name: "On, first compile" }, { name: "On, graphs recorded" }, { name: "CPython" }, { name: "Speedup" }, { name: "Off vs CPython" }, { name: "On vs CPython" }],
+        models.map((m) => el("tr", {}, el("td", {}, m.name), time(m.error ? m : m.off), time(m.on_first), time(m.on_warm), time(m.cpython), el("td", {}, vs(m.off, m.on_first)), el("td", {}, vs(m.off, m.cpython)), el("td", {}, vs(m.on_first, m.cpython))))),
+      ...errs.map((e) => el("p", { className: "bad" }, "✕ " + e))),
+    el("div", { className: "card" }, el("h2", {}, "Bytecode cases"), el("p", {}, "Time for one repeated line, without the fixed cost of a compile. vs CPython is flag on / CPython. Cache shows what the graph cache did in one compile. Change compares the flag-on time with the previous commit; changes below 5% have no color because they can be noise."),
+      el("div", { className: "bar", style: "margin:12px 0 0" }, el("label", {}, "Filter", search)), caseBox),
+    chart3.draw ? el("div", { className: "two" }, chart3, el("div", { className: "card" }, el("h2", {}, "New failures"), el("p", {}, prev && pt.own ? `Compared with ${short(prev)}.` : "No earlier commit to compare."),
+      newFails.length ? el("div", { className: "scroll" }, ...newFails.slice(0, 50).map((f) => el("div", {}, el("code", {}, f)))) : null)) : null,
+    el("div", { className: "card" }, el("h2", {}, "Commits"),
+      table([{ name: "Commit" }, { name: "Subject", text: true }, { name: "Slower than CPython" }, { name: "Bytecode speedup" }, { name: "Model speedup" }, { name: "Models" }, { name: "Failed tests" }],
+        all.slice().reverse().map((r) => el("tr", {}, el("td", {}, el("code", {}, short(r))), el("td", { className: "text wrap" }, r.subject), el("td", {}, times(r.summary.on_vs_cpython)), el("td", {}, times(r.summary.speedup)), el("td", {}, times(r.summary.models_first)), el("td", {}, `${r.summary.models_ok}/${r.summary.models_total}`), el("td", {}, r.tests && r.tests.own ? String(r.tests.own.failed + r.tests.flag_on.failed) : "–")))),
+      el("details", {}, el("summary", {}, "How the selected commit was measured"), el("p", {}, `Machine ${run.machine}, load ${run.load}, Python ${run.python || "?"}, transformers ${run.transformers || "?"}, case set ${run.case_set}, ${run.measured}. Each time is the minimum of at least 7 runs.`))));
+  [chart1, chart2, chart3].forEach((c) => c.draw());
+  if (focus && document.getElementById(focus)) document.getElementById(focus).focus();
+}
+const STATUS = window.STATUS || { waiting: [], failed: [] };
+for (const [title, items] of [["Being measured or waiting", STATUS.waiting], ["Build or measurement failed", STATUS.failed]])
+  if (items.length) $("#status").append(el("details", { style: "margin:0 0 12px" }, el("summary", {}, `${title}: ${items.length}`), ...items.map((t) => el("p", {}, t))));
+render();
+let timer; addEventListener("resize", () => { clearTimeout(timer); timer = setTimeout(render, 150); });
+</script>
+</body>
+</html>
