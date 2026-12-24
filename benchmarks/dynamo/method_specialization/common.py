@@ -129,6 +129,23 @@ def summarize(cases: dict[str, dict], models: list[dict]) -> dict:
     }
 
 
+def summarize_cpython_tests(files: dict[str, dict]) -> dict:
+    """The geometric mean gives each file the same weight. The total does not: the
+    few slowest tests decide it."""
+    ok = [f for f in files.values() if f["on"] > 0 and f["off"] > 0]
+    off, on = sum(f["off"] for f in ok), sum(f["on"] for f in ok)
+    return {
+        "speedup": geomean([f["off"] / f["on"] for f in ok]),
+        "total_speedup": off / on if ok else None,
+        "off": off,
+        "on": on,
+        "files_ok": len(ok),
+        "files_total": len(files),
+        "passed_off": sum(f["passed_off"] for f in files.values()),
+        "passed_both": sum(f["passed_both"] for f in files.values()),
+    }
+
+
 def trailer(r: dict) -> str:
     s = r["summary"]
 

@@ -107,10 +107,20 @@ check="$(git rev-parse --show-toplevel)/benchmarks/dynamo/method_specialization/
 |---|---|
 | Bytecodes | The cases of `cases.py`: Dynamo with the flag off and on, and CPython. Time for one repeated line, without the fixed cost of a compile. It includes the step of the simple bytecodes in the line, which `run.py` subtracts. |
 | Models | GPT-2, BERT, Llama, Qwen2 and T5 with small configs. Symbolic execution only. CPython runs `forward` with fake tensors. |
+| CPython tests | The files of `test/cpython/v3_13`: symbolic execution only, flag off and on. Each time is a first compile, so with the flag on it includes the time to record the graphs. |
 | Tests | The method specialization tests, and some Dynamo tests with the flag on. |
 
-- Each time is the minimum of at least 7 runs, on one core, with no garbage
+- Each other time is the minimum of at least 7 runs, on one core, with no garbage
   collection. A measurement waits until the machine is quiet.
+- The CPython number is the geometric mean, over the files, of flag off / flag on.
+  A file counts only the tests that pass in both modes, so a fix that makes more
+  tests pass can also move the number. The page shows how many pass, and the ratio
+  of the total times, which a few slow tests decide.
+- The CPython tests run with pytest-xdist, each worker on its own core. All runs of
+  a test, off and on in turn, are on the same worker. Each time is the minimum of
+  `cpython_reps` runs, or of 2 for a test that takes more than 2 seconds.
+- A result from before the CPython tests were added has no number for them. To add
+  it, run `measure.py` on a build of that commit: it measures only what is missing.
 - If the cases change, the main numbers of old and new commits are not comparable:
   see `case_set` in the results.
 - If `kernel.perf_event_paranoid` is 2 or less, the results also hold instruction

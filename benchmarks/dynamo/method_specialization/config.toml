@@ -32,3 +32,9 @@ flag_on_tests = [
     "test/dynamo/test_misc.py",
 ]
 test_workers = 16
+
+# Timed with the flag off and on. Each pytest-xdist worker has its own core, from
+# cpu upwards. Use at most the number of physical cores, so that no two share one.
+cpython_tests = "test/cpython/v3_13"
+cpython_workers = 16
+cpython_reps = 3

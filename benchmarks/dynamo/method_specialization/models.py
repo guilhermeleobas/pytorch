@@ -7,7 +7,6 @@ number of layers and not on their width.
 
 import json
 import sys
-import time
 import warnings
 
 import clock
@@ -49,31 +48,6 @@ def make(name: str):
     return model, kwargs
 
 
-class TracingClock:
-    """Time in InstructionTranslator.run without compile_subgraph: symbolic
-    execution only, no graph compile, codegen or guard build."""
-
-    def __init__(self) -> None:
-        from torch._dynamo.output_graph import OutputGraph
-        from torch._dynamo.symbolic_convert import InstructionTranslator
-
-        self.seconds = 0.0
-        self._wrap(InstructionTranslator, "run", 1)
-        self._wrap(OutputGraph, "compile_subgraph", -1)
-
-    def _wrap(self, cls: type, name: str, sign: int) -> None:
-        orig = getattr(cls, name)
-
-        def timed(*args, **kwargs):
-            t = time.perf_counter()
-            try:
-                return orig(*args, **kwargs)
-            finally:
-                self.seconds += sign * (time.perf_counter() - t)
-
-        setattr(cls, name, timed)
-
-
 def fake_forward(name: str) -> dict:
     """CPython runs the same Python code. Fake tensors skip the kernels, as
     Dynamo does when it traces."""
@@ -103,7 +77,7 @@ def main() -> None:
     from torch._dynamo.utils import counters
 
     model, kwargs = make(name)
-    tracing = TracingClock()
+    tracing = clock.TracingClock()
     clear_graphs = cache.clear_all
 
     def once(on: bool, warm: bool) -> tuple[float, None]:
