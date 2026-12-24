@@ -217,6 +217,15 @@ function caseRows(run, prev, runs) {
     el("td", {}, spark(runs, r.name))));
 }
 
+function cpythonCard(run) {
+  const files = Object.entries(run.cpython_tests).map(([name, f]) => ({ name, f, ratio: f.on > 0 ? f.off / f.on : null }));
+  files.sort((a, b) => (a.ratio == null) - (b.ratio == null) || a.ratio - b.ratio);
+  return el("div", { className: "card" }, el("h2", {}, "CPython test files"), el("p", {}, "Tracing time of the tests that pass in both modes. A test that fails with the flag on is left out, so a file with few tests left says little."),
+    el("div", { style: "max-height:300px;overflow-y:auto" }, table([{ name: "File" }, { name: "Flag off" }, { name: "Flag on" }, { name: "Speedup" }, { name: "Tests, both / off" }],
+      files.map(({ name, f, ratio }) => el("tr", {}, el("td", {}, el("code", {}, name)),
+        el("td", {}, ratio ? dur(f.off) : "–"), el("td", {}, ratio ? dur(f.on) : "–"), el("td", {}, times(ratio)), el("td", {}, `${f.passed_both}/${f.passed_off}`))))));
+}
+
 function render() {
   const focus = document.activeElement && document.activeElement.id;
   const app = $("#app");
@@ -236,11 +245,14 @@ function render() {
   const failed = t.own ? t.own.failed + t.flag_on.failed : null, before = pt.own ? pt.own.failed + pt.flag_on.failed : null;
   const newFails = t.own && pt.own ? [...t.own.new, ...t.flag_on.new] : [];
   const models = run.models;
+  const cp = s.cpython_tests, cpGet = (k) => (r) => r.summary.cpython_tests ? r.summary.cpython_tests[k] : null;
 
   const chart1 = chartCard("Bytecodes: how many times slower than CPython", "Geometric mean of all cases. The names are the start of code= in the M-Cache-Bench line of each commit message. 1× is CPython speed; lower is better. The scale is logarithmic.", runs,
     [{ name: "Flag on (replay)", color: "var(--on)", get: (r) => r.summary.on_vs_cpython }, { name: "Flag off", color: "var(--off)", get: (r) => r.summary.off_vs_cpython }], { log: true, fmt: times });
   const chart2 = chartCard("Real models: tracing speedup", "Flag off / flag on, geometric mean of the models that work. Higher is better.", runs,
     [{ name: "First compile", color: "var(--on)", get: (r) => r.summary.models_first }, { name: "Graphs already recorded", color: "var(--warm)", get: (r) => r.summary.models_warm }], { fmt: times });
+  const chart4 = chartCard("CPython tests: tracing speedup", "Flag off / flag on, over the tests that pass in both. 1× is no change; higher is better.", runs,
+    [{ name: "Geometric mean of the files", color: "var(--on)", get: cpGet("speedup") }, { name: "Total time", color: "var(--warm)", get: cpGet("total_speedup") }], { fmt: times });
   const chart3 = chartCard("Failed tests", "Lower is better.", runs,
     [{ name: "Dynamo tests, flag on", color: "var(--on)", get: (r) => r.tests && r.tests.flag_on ? r.tests.flag_on.failed : null }, { name: "Method specialization tests", color: "var(--warm)", get: (r) => r.tests && r.tests.own ? r.tests.own.failed : null }], { fmt: (v) => String(Math.round(v)) });
 
@@ -259,21 +271,23 @@ function render() {
       tile("Slower than CPython, flag on", times(s.on_vs_cpython), `${s.cases_ok} of ${s.cases_total} bytecode cases; flag off: ${times(s.off_vs_cpython)}`, delta(change(prev, run, (l) => l.on / l.cpython), true)),
       tile("Bytecode speedup", times(s.speedup), "flag off / flag on", delta(change(prev, run, (l) => l.off / l.on), false)),
       tile("Model tracing speedup", times(s.models_first), `first compile; ${s.models_ok} of ${s.models_total} models work with the flag on`, null),
+      tile("CPython tests speedup", times(cp && cp.speedup), cp ? `geomean of ${cp.files_ok} of ${cp.files_total} files, first compile; total time: ${times(cp.total_speedup)}. ${cp.passed_both.toLocaleString("en")} of the ${cp.passed_off.toLocaleString("en")} tests that pass with the flag off also pass with it on` : "not measured", null),
       tile("Failed tests", failed == null ? "–" : String(failed), t.own ? `${t.flag_on.failed} Dynamo tests with the flag on, ${t.own.failed} of our own` : "not run", before == null ? null : el("span", { className: newFails.length ? "bad" : failed < before ? "good" : "" }, failed === before && !newFails.length ? "no change" : `${newFails.length} new, ${before + newFails.length - failed} fixed since the previous commit`))),
     el("div", { className: "two" }, chart1, chart2),
     el("div", { className: "card" }, el("h2", {}, "Models"), el("p", {}, "Symbolic execution time of one compile. CPython runs the same forward with fake tensors, so no kernels run."),
       table([{ name: "Model" }, { name: "Flag off" }, { name: "On, first compile" }, { name: "On, graphs recorded" }, { name: "CPython" }, { name: "Speedup" }, { name: "Off vs CPython" }, { name: "On vs CPython" }],
         models.map((m) => el("tr", {}, el("td", {}, m.name), time(m.error ? m : m.off), time(m.on_first), time(m.on_warm), time(m.cpython), el("td", {}, vs(m.off, m.on_first)), el("td", {}, vs(m.off, m.cpython)), el("td", {}, vs(m.on_first, m.cpython))))),
       ...errs.map((e) => el("p", { className: "bad" }, "✕ " + e))),
+    cp ? el("div", { className: "two" }, chart4, cpythonCard(run)) : null,
     el("div", { className: "card" }, el("h2", {}, "Bytecode cases"), el("p", {}, "Time for one repeated line, without the fixed cost of a compile. vs CPython is flag on / CPython. Cache shows what the graph cache did in one compile. Change compares the flag-on time with the previous commit; changes below 5% have no color because they can be noise."),
       el("div", { className: "bar", style: "margin:12px 0 0" }, el("label", {}, "Filter", search)), caseBox),
     chart3.draw ? el("div", { className: "two" }, chart3, el("div", { className: "card" }, el("h2", {}, "New failures"), el("p", {}, prev && pt.own ? `Compared with ${short(prev)}.` : "No earlier commit to compare."),
       newFails.length ? el("div", { className: "scroll" }, ...newFails.slice(0, 50).map((f) => el("div", {}, el("code", {}, f)))) : null)) : null,
     el("div", { className: "card" }, el("h2", {}, "Commits"),
-      table([{ name: "Commit" }, { name: "Subject", text: true }, { name: "Slower than CPython" }, { name: "Bytecode speedup" }, { name: "Model speedup" }, { name: "Models" }, { name: "Failed tests" }],
-        all.slice().reverse().map((r) => el("tr", {}, el("td", {}, el("code", {}, short(r))), el("td", { className: "text wrap" }, r.subject), el("td", {}, times(r.summary.on_vs_cpython)), el("td", {}, times(r.summary.speedup)), el("td", {}, times(r.summary.models_first)), el("td", {}, `${r.summary.models_ok}/${r.summary.models_total}`), el("td", {}, r.tests && r.tests.own ? String(r.tests.own.failed + r.tests.flag_on.failed) : "–")))),
-      el("details", {}, el("summary", {}, "How the selected commit was measured"), el("p", {}, `Machine ${run.machine}, load ${run.load}, Python ${run.python || "?"}, transformers ${run.transformers || "?"}, case set ${run.case_set}, ${run.measured}. Each time is the minimum of at least 7 runs.`))));
-  [chart1, chart2, chart3].forEach((c) => c.draw());
+      table([{ name: "Commit" }, { name: "Subject", text: true }, { name: "Slower than CPython" }, { name: "Bytecode speedup" }, { name: "Model speedup" }, { name: "Models" }, { name: "CPython tests speedup" }, { name: "Failed tests" }],
+        all.slice().reverse().map((r) => el("tr", {}, el("td", {}, el("code", {}, short(r))), el("td", { className: "text wrap" }, r.subject), el("td", {}, times(r.summary.on_vs_cpython)), el("td", {}, times(r.summary.speedup)), el("td", {}, times(r.summary.models_first)), el("td", {}, `${r.summary.models_ok}/${r.summary.models_total}`), el("td", {}, times(cpGet("speedup")(r))), el("td", {}, r.tests && r.tests.own ? String(r.tests.own.failed + r.tests.flag_on.failed) : "–")))),
+      el("details", {}, el("summary", {}, "How the selected commit was measured"), el("p", {}, `Machine ${run.machine}, load ${run.load}, Python ${run.python || "?"}, transformers ${run.transformers || "?"}, case set ${run.case_set}, ${run.measured}. Each time is the minimum of at least 7 runs, or 3 for the CPython tests.`))));
+  [chart1, chart2, chart3, ...(cp ? [chart4] : [])].forEach((c) => c.draw());
   if (focus && document.getElementById(focus)) document.getElementById(focus).focus();
 }
 const STATUS = window.STATUS || { waiting: [], failed: [] };
