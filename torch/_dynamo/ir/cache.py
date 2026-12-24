@@ -31,7 +31,7 @@ from ..utils import counters
 from ..variables import constant
 from ..variables.lazy import GraphResultCache
 from . import builder
-from .instruction import Mutated, Output
+from .instruction import Output
 from .node import MissingNodes, Node
 from .recordgraph import RecordGraph
 
@@ -97,8 +97,9 @@ class ClassKey(NamedTuple):
     tag: int
 
 
-def _has_class(key: tuple[Any, ...]) -> bool:
-    return any(type(k) is ClassKey for k in key)
+def _has_many_graphs(key: tuple[Any, ...]) -> bool:
+    dicts = (variables.ConstDictVariable, variables.DictKeysVariable)
+    return any(type(k) is ClassKey or k in dicts for k in key)
 
 
 def _num_fx_nodes(tx: Any) -> int:
@@ -114,14 +115,12 @@ def _num_fx_nodes(tx: Any) -> int:
 _BYPASS_LIMIT = 3
 _BYPASS: Any = None
 # A name is not in the instance __dict__ of a user object, or it is: as a
-# constant (a graph for each type), another value or a pending write.
+# constant (a graph for each type), another value or a pending write. A key is
+# not in a dict, or it is: with a stored key of each type.
 _MAX_CLASS_GRAPHS = 4
 
 
-def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> Any:
-    """store: fn is a store (x[k] = v), whose result is None for every value."""
-    if fn is None:
-        return functools.partial(m_cached, store=store)
+def m_cached(fn: Callable[..., Any]) -> Any:
     # key -> its graphs, tried in order. A last _BYPASS stops more recordings.
     cache: dict[tuple[Any, ...], list[Any]] = {}
     # key -> recordings in a row that were not stored.
@@ -155,7 +154,7 @@ def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> An
             return fn(tx, *args)
         if graphs:
             counters["m_cache"]["m_cache_replay_error"] += 1
-            if len(graphs) >= (_MAX_CLASS_GRAPHS if _has_class(key) else 1):
+            if len(graphs) >= (_MAX_CLASS_GRAPHS if _has_many_graphs(key) else 1):
                 return fn(tx, *args)
         # The key has the class of the real VT, so record on the real VT.
         args = tuple(
@@ -167,7 +166,7 @@ def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> An
         graph = RecordGraph()
         fx_nodes = _num_fx_nodes(tx)
         try:
-            out = builder.record(tx, list(args), lambda: fn(tx, *args), graph, store)
+            out = builder.record(tx, list(args), lambda: fn(tx, *args), graph)
         except MissingNodes:
             bypass(tx, key)
             return fn(tx, *args)
@@ -181,9 +180,6 @@ def m_cached(fn: Callable[..., Any] | None = None, *, store: bool = False) -> An
             isinstance(last, Output)
             and isinstance(last.x, Node)
             and _num_fx_nodes(tx) == fx_nodes
-            # A store with no effect node wrote in code that is not recorded (a
-            # user __setitem__): a replay would drop the write.
-            and not (store and not any(isinstance(n, Mutated) for n in graph.nodes))
         )
         # A graph with a node that has no C++ lowering is not stored.
         if stored:

@@ -874,7 +874,7 @@ def pysequence_getitem(
     raise_type_error(tx, f"'{obj.python_type_name()}' object does not support indexing")
 
 
-@cache.m_cached(store=True)
+@cache.m_cached
 def pysequence_setitem(
     tx: "InstructionTranslatorBase",
     s: VariableTracker,
@@ -908,7 +908,7 @@ def pysequence_setitem(
     )
 
 
-@cache.m_cached(store=True)
+@cache.m_cached
 def generic_setitem(
     tx: "InstructionTranslatorBase",
     o: VariableTracker,
@@ -933,7 +933,7 @@ def generic_setitem(
     )
 
 
-@cache.m_cached(store=True)
+@cache.m_cached
 def pysequence_delitem(
     tx: "InstructionTranslatorBase",
     s: VariableTracker,
@@ -964,7 +964,7 @@ def pysequence_delitem(
     )
 
 
-@cache.m_cached(store=True)
+@cache.m_cached
 def generic_delitem(
     tx: "InstructionTranslatorBase",
     o: VariableTracker,
@@ -2399,6 +2399,36 @@ def generic_hash(
     if is_fake:
         return SourcelessBuilder.create_internal_fake_id(h, kind=FakeValueKind.HASH)
     return ConstantVariable.create(h)
+
+
+@cache.m_cached
+def call_dict_method(
+    tx: "InstructionTranslatorBase",
+    d: VariableTracker,
+    name: str,
+    *args: VariableTracker,
+) -> VariableTracker:
+    """d.<name>(*args) for a plain dict d."""
+    return d.call_method(tx, name, list(args), {})
+
+
+@cache.m_cached
+def build_map(
+    tx: "InstructionTranslatorBase", *items: VariableTracker
+) -> VariableTracker:
+    """{k: v, ...} for items = k, v, ..."""
+    if not tx.ir_builder.enabled:
+        return VariableTracker.build(tx, dict(zip(items[::2], items[1::2])))
+    from .dicts import record_insert, record_lookup
+
+    new = ir.dict_empty(tx)
+    for key, value in zip(items[::2], items[1::2]):
+        h, entry = record_lookup(tx, new, new, key)
+        if entry is None:
+            record_insert(tx, new, new, key, h, value)
+        else:
+            ir.dict_replace(tx, new, entry, value)
+    return ir.dict_vt_new(tx, new)
 
 
 @cache.m_cached
