@@ -8,6 +8,8 @@ import weakref
 from types import NoneType
 from typing import Any, TYPE_CHECKING
 
+from torch._C._dynamo import ir as cir
+
 from .. import config, variables
 from ..exc import raise_observed_exception
 from .instruction import (
@@ -36,7 +38,7 @@ if TYPE_CHECKING:
     from ..variables.base import VariableTracker
 
 
-class IRBuilder:
+class IRBuilder(cir.BuilderFlags):
     """Appends the IR nodes of one bytecode instruction to `graph`. It maps
     each value it has seen to its node. A disabled builder (no `graph`)
     records nothing: call() only computes."""
@@ -51,8 +53,9 @@ class IRBuilder:
         self.tx_ref = weakref.ref(tx)
         self.enabled = graph is not None
         # config reads are slow, and @m_cached checks this on every call. A
-        # config.patch inside a trace applies from the next frame.
-        self.cache_enabled: bool = config.enable_method_specialization
+        # config.patch inside a trace applies from the next frame. This and
+        # enabled are C fields of BuilderFlags, which the lookup reads.
+        self.cache_enabled = config.enable_method_specialization
         self.graph = graph if graph is not None else RecordGraph()
         # id(value) -> its node. keep holds the objects, so an id is not
         # reused while recording.
