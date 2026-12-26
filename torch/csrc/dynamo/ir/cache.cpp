@@ -11,8 +11,6 @@
 
 namespace torch::dynamo::ir {
 
-thread_local bool user_error = false;
-
 namespace {
 
 // The Python objects the lookup uses. Loaded on the first call, because
@@ -192,7 +190,6 @@ py::object replay(
   const auto& objects = PyObjects::get();
   // Owned: the replay can run code that clears the cache.
   auto program = steal(PyObject_GetAttr(graph.ptr(), str_program));
-  user_error = false;
   PyObject* r = program.cast<Program&>().run(tx, args, nargs);
   if (r != nullptr && !PyObject_TypeCheck(r, objects.vt)) {
     std::array<PyObject*, 2> argv{tx, r};
@@ -204,7 +201,7 @@ py::object replay(
     }
   }
   if (r == nullptr) {
-    if (user_error || !PyErr_ExceptionMatches(PyExc_Exception)) {
+    if (!PyErr_ExceptionMatches(PyExc_Exception)) {
       throw py::error_already_set();
     }
     PyErr_Clear();

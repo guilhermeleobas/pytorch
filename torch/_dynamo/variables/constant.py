@@ -21,12 +21,7 @@ from torch._dynamo.source import GetItemSource
 from torch._guards import ReconstructionStatus
 
 from .. import config, graph_break_hints, variables
-from ..exc import (
-    ObservedException,
-    raise_observed_exception,
-    raise_type_error,
-    unimplemented,
-)
+from ..exc import raise_observed_exception, raise_type_error, unimplemented
 from ..ir import ir
 from ..utils import common_constant_types, is_safe_constant, np, unpack_iterable
 from .base import (
@@ -132,6 +127,11 @@ class ConstantVariable(VariableTracker):
     def _fold(
         tx: InstructionTranslatorBase, slot: Any, *args: VariableTracker
     ) -> VariableTracker:
+        if config.enable_method_specialization and all(
+            ConstantVariable.is_constant_vt(a.realize()) for a in args
+        ):
+            return ir.call(tx, slot, *map(ir.unbox, args))
+        # A user subclass (an IntEnum member) has no node for its value.
         try:
             res = slot(*(a.as_python_constant() for a in args))
         except Exception as e:
@@ -140,20 +140,7 @@ class ConstantVariable(VariableTracker):
 
     @staticmethod
     def _unary_slot(slot: Any) -> SlotImpl:
-        def impl(self, tx):  # type: ignore[no-untyped-def]
-            if config.enable_method_specialization:
-                ret = ConstantVariable._fold(tx, slot, self)
-                if ret.is_constant_match(NotImplemented):
-                    return ret
-                op = getattr(
-                    ir, f"{slot.__objclass__.__name__}_{slot.__name__.strip('_')}"
-                )
-                return tx.ir_builder.emit(op, (ir.unbox(self),), {}, out=ret)
-            else:
-                return ConstantVariable._fold(tx, slot, self)
-
-        return impl
-        # return lambda self, tx: ConstantVariable._fold(tx, slot, self)
+        return lambda self, tx: ConstantVariable._fold(tx, slot, self)
 
     @staticmethod
     def _binary_slot(ty: type, name: str) -> SlotImpl:
@@ -181,23 +168,7 @@ class ConstantVariable(VariableTracker):
                 seq_types.append(type(None))  # never empty again
             if type(other) in seq_types or not other.is_python_constant():
                 return ConstantVariable.create(NotImplemented)
-            if config.enable_method_specialization:
-                op = getattr(ir, f"{ty.__name__}_{name}")
-                a, b = (other, self) if reverse else (self, other)
-                operands = (ir.unbox(a), ir.unbox(b))
-                try:
-                    ret = ConstantVariable._fold(
-                        tx, rev if reverse else fwd, self, other
-                    )
-                except ObservedException:
-                    # Replay raises at the same op.
-                    tx.ir_builder.emit(op, operands, {})
-                    raise
-                if ret.is_constant_match(NotImplemented):
-                    return ret
-                return tx.ir_builder.emit(op, operands, {}, out=ret)
-            else:
-                return ConstantVariable._fold(tx, rev if reverse else fwd, self, other)
+            return ConstantVariable._fold(tx, rev if reverse else fwd, self, other)
 
         return impl
 
@@ -217,15 +188,7 @@ class ConstantVariable(VariableTracker):
         def impl(self, tx, other, op):  # type: ignore[no-untyped-def]
             if not other.is_python_constant():
                 return ConstantVariable.create(NotImplemented)
-            if config.enable_method_specialization:
-                ret = ConstantVariable._fold(tx, getattr(ty, op), self, other)
-                if ret.is_constant_match(NotImplemented):
-                    return ret
-                ir_op = getattr(ir, f"{ty.__name__}_{op.strip('_')}")
-                operands = (ir.unbox(self), ir.unbox(other))
-                return tx.ir_builder.emit(ir_op, operands, {}, out=ret)
-            else:
-                return ConstantVariable._fold(tx, getattr(ty, op), self, other)
+            return ConstantVariable._fold(tx, getattr(ty, op), self, other)
 
         return impl
 
@@ -244,30 +207,11 @@ class ConstantVariable(VariableTracker):
         return impl
 
     @staticmethod
-    def _fold_op(
-        tx: InstructionTranslatorBase, slot: Any, *args: VariableTracker
-    ) -> VariableTracker:
-        """_fold, recorded as the IR op of slot (str.__getitem__ is str_getitem)."""
-        if not config.enable_method_specialization:
-            return ConstantVariable._fold(tx, slot, *args)
-        op = getattr(ir, f"{slot.__objclass__.__name__}_{slot.__name__.strip('_')}")
-        operands = tuple(map(ir.unbox, args))
-        try:
-            ret = ConstantVariable._fold(tx, slot, *args)
-        except ObservedException:
-            # Replay raises at the same op.
-            tx.ir_builder.emit(op, operands, {})
-            raise
-        if ret.is_constant_match(NotImplemented):
-            return ret
-        return tx.ir_builder.emit(op, operands, {}, out=ret)
-
-    @staticmethod
     def _sequence_slot(slot: Any, fallback: SlotImpl) -> SlotImpl:
         def impl(self, tx, arg):  # type: ignore[no-untyped-def]
             if not arg.is_python_constant():
                 return fallback(self, tx, arg)
-            return ConstantVariable._fold_op(tx, slot, self, arg)
+            return ConstantVariable._fold(tx, slot, self, arg)
 
         return impl
 
@@ -284,7 +228,7 @@ class ConstantVariable(VariableTracker):
             )
 
             if key.is_python_constant():
-                return ConstantVariable._fold_op(tx, ty.__getitem__, self, key)
+                return ConstantVariable._fold(tx, ty.__getitem__, self, key)
             if pyindex_check(maybe_get_python_type(key)):
                 index = pynumber_as_ssize_t(tx, key, IndexError).as_python_constant()
             elif pyslice_check(key):

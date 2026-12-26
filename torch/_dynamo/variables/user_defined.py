@@ -69,7 +69,7 @@ from ..guards import (
     is_portable_function_guard,
     strip_local_scope,
 )
-from ..ir import ir
+from ..ir import ir, leaves
 from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
@@ -252,9 +252,27 @@ def _safe_c_tp_hash_funcs() -> OrderedSet[object]:
 
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
-    from torch._dynamo.ir.node import Node
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
+
+# The names that UnspecializedNNModuleVariable.tp_getattro_impl models itself,
+# which a graph of the generic lookup would skip.
+_NN_MODULE_NAMES = frozenset(
+    (
+        "_backward_hooks",
+        "_backward_pre_hooks",
+        "_forward_hooks",
+        "_forward_hooks_with_kwargs",
+        "_forward_pre_hooks",
+        "_forward_pre_hooks_with_kwargs",
+        "buffers",
+        "modules",
+        "named_buffers",
+        "named_modules",
+        "named_parameters",
+        "parameters",
+    )
+)
 
 _STANDARD_SETATTRS: tuple[Any, ...] = (object.__setattr__, BaseException.__setattr__)
 _STANDARD_DELATTRS: tuple[Any, ...] = (object.__delattr__, BaseException.__delattr__)
@@ -3143,6 +3161,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Mirrors CPython variant of vectorcall_method.
         # NOTE: Dynamo does not IMPLEMENT the vectorcall protocol, but we keep
         # the name for consistency with CPython's typeobject.c
+        if not tx.ir_builder.inlines:
+            # Before user code: with no nodes, the caller of the slot runs again.
+            tx.ir_builder.unsupported(f"a user {name}")
         m = self._lookup_method(tx, name)
         return m.call_function(tx, args, kwargs)
 
@@ -4094,8 +4115,15 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if self.cls_source is None:
             raise AssertionError("cls_source must not be None for MRO walk")
 
+        key = (self.source, self.cls_source, name)
+        known = tx.output.object_mro_sources.get(key)
+        if known is not None:
+            return known
+
         source = type_attr_source(tx, self, name)
         if source is not None:
+            if not tx.output.tracing_context.guards_context.skip_install:
+                tx.output.object_mro_sources[key] = source
             return source
 
         py_value = self.get_python_backed_value().unsafe_raw()

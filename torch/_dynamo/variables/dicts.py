@@ -43,12 +43,11 @@ from ..exc import (
     raise_observed_exception,
     raise_type_error,
     unimplemented,
-    Unsupported,
     UserError,
 )
 from ..guards import GuardBuilder, install_guard, strip_local_scope
-from ..ir import ir
-from ..ir.instruction import GuardFalse, GuardIs, GuardIsNot, GuardTrue, GuardType
+from ..ir import ir, leaves
+from ..ir.builder import paused
 from ..source import (
     AttrSource,
     DictGetItemSource,
@@ -107,7 +106,6 @@ from .object_protocol import (
 
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
-    from torch._dynamo.ir.node import Node
     from torch._dynamo.side_effects import SideEffects
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
@@ -189,40 +187,56 @@ def _is_set_or_dictview(obj: VariableTracker) -> bool:
     return issubclass(t, (set, frozenset, dict_keys, dict_items))
 
 
-def record_lookup(
-    tx: "InstructionTranslatorBase",
-    items: dict[HashableTracker, VariableTracker],
-    storage: object,
-    key: VariableTracker,
-) -> tuple[VariableTracker, "tuple[HashableTracker, VariableTracker] | None"]:
-    """Record _Py_dict_lookup of key in items, whose operand is storage. Gives
-    the hash and the entry, or None if the key is absent."""
-    b = tx.ir_builder
-    h = ir.const_hash(tx, key)
-    find = b.step(ir.dict_find, storage, ir.unbox(h))
-    entry = ir.dict_find.fn(tx, items, h.as_python_constant())
-    if entry is None:
-        b.graph.append(GuardIs(find, None))
-        return h, None
-    b.graph.append(GuardIsNot(find, None))
-    b._bind(entry, find)
-    stored = b.step(ir.entry_key, entry, boxed=True)
-    if not ir.const_equal.fn(tx, entry[0].vt, key):
-        b.unsupported("two keys with one hash")
-    b.graph.append(GuardTrue(b.step(ir.const_equal, stored, key)))
-    return h, entry
+def _guard_updated(tx: "InstructionTranslatorBase", d: Any) -> None:
+    """The guards on the destination of d.update()."""
+    d = d.realize()
+    if d.source is None:
+        return
+    name = strip_local_scope(d.source.name) if d.source else "dict"
+    if d.should_reconstruct_all:
+        d.install_dict_order_guard(
+            tx,
+            recompile_hint=(
+                f"`{name}.update()` replays a destination already marked for "
+                "full reconstruction. Dynamo clears and rebuilds it from traced "
+                "entries, so both the key set and order must match; otherwise "
+                "unrelated keys can be dropped or the rebuilt order can be "
+                "stale. Keeping the same keys in the same order avoids this "
+                "failure."
+            ),
+        )
+    else:
+        d.install_dict_keys_match_guard(
+            recompile_hint=(
+                f"`{name}.update()` recorded its starting key set because a "
+                "dictionary replay can rebuild the destination. Without it, an "
+                "unrelated key added after tracing could be dropped. The "
+                "complete-key-set check is conservative when this update only "
+                "needs to replay changed entries. Keeping the same key set "
+                "avoids this failure."
+            )
+        )
 
 
-def record_insert(
-    tx: "InstructionTranslatorBase",
-    items: dict[HashableTracker, VariableTracker],
-    storage: object,
-    key: VariableTracker,
-    h: VariableTracker,
-    value: VariableTracker,
-) -> None:
-    items[HashableTracker(key)] = value
-    tx.ir_builder.emit(ir.dict_insert, (storage, key, ir.unbox(h), value), {})
+def _guard_incoming(tx: "InstructionTranslatorBase", other: Any, d: Any) -> None:
+    # NB - Guard on all the keys of the other dict to ensure
+    # correctness.
+    other, d = other.realize(), d.realize()
+    if other.source is None:
+        return
+    name = strip_local_scope(d.source.name) if d.source else "dict"
+    other_name = strip_local_scope(other.source.name) if other.source else "dict"
+    other.install_dict_order_guard(
+        tx,
+        recompile_hint=(
+            f"`{other_name}` was the incoming mapping for "
+            f"`{name}.update()`; Dynamo enumerated its keys while "
+            "tracing to generate the concrete merge writes. A newly "
+            "added incoming key would otherwise be omitted. Keeping "
+            "the same incoming keys in the same order avoids this "
+            "failure."
+        ),
+    )
 
 
 class ConstDictVariable(VariableTracker):  # noqa: RVT001
@@ -744,6 +758,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if _get_literal_key(arg) is not NO_SUCH_SUBOBJ or (
             arg.source is None and arg.is_python_constant()
         ):
+            value = arg.as_python_constant()
+            guarded = (self.source, type(value), value, key_present)
+            if guarded in tx.output.guarded_dict_keys:
+                return
+            if not tx.output.tracing_context.guards_context.skip_install:
+                tx.output.guarded_dict_keys.add(guarded)
             guard_fn = (
                 type(self).CONTAINS_GUARD
                 if key_present
@@ -753,7 +773,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 self.make_guard(
                     functools.partial(
                         guard_fn,
-                        key=arg.as_python_constant(),
+                        key=value,
                     )
                 ),
                 recompile_hint=recompile_hint,
@@ -794,79 +814,33 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 f"cannot use '{key.python_qualified_name()}' as a dict key ({message})",
             )
 
-    def _records(self, tx: "InstructionTranslatorBase") -> bool:
-        """Whether the slot records nodes on the storage. The C ops need a plain
-        dict. A live dict (_live_dict_node) is read with other nodes."""
-        b = tx.ir_builder
-        plain = type(self) is ConstDictVariable
-        return b.enabled and plain and b.built_from(self) is None
-
-    def _record_value(
-        self,
-        tx: "InstructionTranslatorBase",
-        entry: tuple[HashableTracker, VariableTracker],
-    ) -> VariableTracker:
-        return tx.ir_builder.emit(
-            ir.entry_value, (entry,), {}, out=entry[1], boxed=True
-        )
-
-    def _record_lookup(
-        self, tx: "InstructionTranslatorBase", key: VariableTracker
-    ) -> tuple[VariableTracker, "tuple[HashableTracker, VariableTracker] | None"]:
-        return record_lookup(tx, self.items, ir.unbox(self), key)
-
-    def _record_insert(
+    def _hash_key(
         self,
         tx: "InstructionTranslatorBase",
         key: VariableTracker,
-        h: VariableTracker,
-        value: VariableTracker,
-    ) -> None:
-        self._record_write(tx)
-        record_insert(tx, self.items, ir.unbox(self), key, h, value)
-
-    def _record_delete(
-        self,
-        tx: "InstructionTranslatorBase",
-        entry: tuple[HashableTracker, VariableTracker],
-    ) -> None:
-        self._record_write(tx)
-        ir.reconstruct_all(tx, self)
-        ir.dict_delete(tx, ir.unbox(self), entry)
-
-    def _record_check(self, tx: "InstructionTranslatorBase") -> None:
-        """Record that self may be written, for a path that possibly does not."""
-        try:
-            ir.check_side_effect.fn(tx, self)
-        except Unsupported:
-            tx.ir_builder.unsupported("a dict that must not be written")
-        tx.ir_builder.emit(ir.check_side_effect, (self,), {})
+        site: str,
+        reword: bool = True,
+    ) -> Any:
+        """key as a HashableTracker. site: the code, with {d} and {key}."""
+        ir.expect_builtin(tx, self, key)
+        return ir.call(tx, leaves.dict_key, self, key, site, reword)
 
     def mp_subscript_impl(
         self,
         tx: "InstructionTranslatorBase",
         key: VariableTracker,
     ) -> VariableTracker:
-        if self._records(tx):
-            entry = self._record_lookup(tx, key)[1]
-            if entry is None:
-                raise_observed_exception(KeyError, tx, args=[key])
-            return self._record_value(tx, entry)
         # dict_subscript: https://github.com/python/cpython/blob/62a6e898e01/Objects/dictobject.c#L3673-L3706
-        # Unhashable key check happens inside HashableTracker (tp_hash_impl → TypeError).
-        if not hasattr(self.python_type(), "__missing__"):
-            value = self.getitem_const_raise_exception_if_absent(tx, key)
-            live = self._live_dict_node(tx, key)
-            if live is not None and value.is_python_constant():
-                args = (live, ir.unbox(key))
-                return tx.ir_builder.emit(ir.pydict_getitem, args, {}, out=value)
+        # Unhashable key check happens inside HashableTracker (tp_hash_impl -> TypeError).
+        hashed = self._hash_key(tx, key, "{d}[{key}]")
+        value = ir.call(tx, leaves.dict_lookup, ir.unbox(self), hashed)
+        if value is not None:
             return value
-        hashed = self._lookup_key(tx, key)
-        value = self.items.get(hashed)
-        if value is None or istype(value, variables.DeletedVariable):
-            self.install_dict_contains_guard(tx, hashed, key_present=False)
+        if hasattr(self.python_type(), "__missing__"):
+            ir.call(tx, leaves.guard_key, self, hashed, False)
             return self.call_method(tx, "__missing__", [key], {})
-        return value
+        ir.call(tx, leaves.guard_key, self, hashed, False)
+        raise_observed_exception(KeyError, tx, args=[key])
 
     def sq_contains_impl(
         self,
@@ -874,47 +848,10 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         item: VariableTracker,
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L4657-L4668
-        if self._records(tx):
-            found = self._record_lookup(tx, item)[1] is not None
-            return tx.ir_builder.literal(ConstantVariable.create(found))
-        key = self._lookup_key(
-            tx,
-            item,
-            site_orig=(
-                f"{item.source.name if item.source else 'key'} in "
-                f"{self.source.name if self.source else 'dict'}"
-            ),
-        )
-        value = self.items.get(key)
-        contains = value is not None and type(value) is not variables.DeletedVariable
-        self.install_dict_contains_guard(tx, key, key_present=contains)
-        out = VariableTracker.build(tx, contains)
-        live = self._live_dict_node(tx, item)
-        if live is not None:
-            args = (live, ir.unbox(item))
-            return tx.ir_builder.emit(ir.pydict_contains, args, {}, out=out)
-        return out
-
-    def _live_dict_node(
-        self, tx: "InstructionTranslatorBase", key: VariableTracker
-    ) -> "Node | None":
-        """The node of the live dict of self, to read the string key in an
-        inlined frame that is recorded."""
-        b = tx.ir_builder
-        node = b.built_from(self) if b.inlines else None
-        if (
-            node is None
-            or type(self) is not ConstDictVariable
-            or not isinstance(key, ConstantVariable)
-            or type(key.value) is not str
-        ):
-            return None
-        if tx.output.side_effects.is_modified(self):
-            b.unsupported("a write to the dict")
-        if not isinstance(node, ir.pytype_lookup):
-            b.graph.append(GuardType(node, dict))
-        b.emit(ir.guard_dict_unmodified, (node,), {})
-        return node
+        key = self._hash_key(tx, item, "{key} in {d}")
+        found = ir.call(tx, leaves.dict_has, ir.unbox(self), key)
+        ir.call(tx, leaves.guard_key, self, key, ir.unbox(found))
+        return found
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         name = strip_local_scope(self.source.name) if self.source else "dict"
@@ -956,22 +893,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        name = strip_local_scope(self.source.name) if self.source else "dict"
-        ConstDictVariable.install_dict_order_guard(
-            self,
-            tx,
-            recompile_hint=(
-                f"`{name}.items()` created a view during tracing, and a consumer "
-                "can be unrolled in insertion order. Reordering the same entries "
-                "can change order-dependent results even though every named value "
-                "still matches. This check is installed when the view is created, "
-                "even for an unused or order-independent consumer; if possible, "
-                "write the operations for those keys explicitly, such as "
-                '`fn(d["a"])` instead of iterating the dictionary. dynamic=True '
-                "does not make dictionary order dynamic."
-            ),
-        )
-        return self._new_view(tx, DictItemsVariable)
+        ir.call(tx, leaves.guard_order, self)
+        return ir.call(tx, leaves.dict_view, self, DictItemsVariable)
 
     def dict_keys(
         self,
@@ -979,22 +902,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        name = strip_local_scope(self.source.name) if self.source else "dict"
-        ConstDictVariable.install_dict_order_guard(
-            self,
-            tx,
-            recompile_hint=(
-                f"`{name}.keys()` created a view during tracing, and a consumer "
-                "can become a fixed sequence of per-key operations. Reordering "
-                "the same keys can change that sequence while named-value checks "
-                "still pass. The check is installed when the view is created, even "
-                "for an unused or order-independent consumer; if possible, write "
-                'the operations for those keys explicitly, such as `fn(d["a"])` '
-                "instead of iterating the dictionary. dynamic=True does not make "
-                "dictionary order dynamic."
-            ),
-        )
-        return self._new_view(tx, DictKeysVariable)
+        ir.call(tx, leaves.guard_order, self)
+        return ir.call(tx, leaves.dict_view, self, DictKeysVariable)
 
     def dict_values(
         self,
@@ -1002,27 +911,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        name = strip_local_scope(self.source.name) if self.source else "dict"
-        ConstDictVariable.install_dict_order_guard(
-            self,
-            tx,
-            recompile_hint=(
-                f"`{name}.values()` created a view during tracing, and a consumer "
-                "can be unrolled in insertion order. Reordering the same entries "
-                "can change order-dependent results even though each value still "
-                "matches under its original key. The check is installed when the "
-                "view is created, even for an unused or order-independent "
-                "consumer; if possible, write the operations for those keys "
-                'explicitly, such as `fn(d["a"])` instead of iterating the '
-                "dictionary. dynamic=True does not make dictionary order dynamic."
-            ),
-        )
-        return self._new_view(tx, DictValuesVariable)
-
-    def _new_view(
-        self, tx: "InstructionTranslatorBase", cls: "type[BaseDictViewVariable]"
-    ) -> VariableTracker:
-        return ir.view_new(tx, cls, self) if self._records(tx) else cls.create(self)
+        ir.call(tx, leaves.guard_order, self)
+        return ir.call(tx, leaves.dict_view, self, DictValuesVariable)
 
     def _new_dict(
         self, items: dict[HashableTracker, VariableTracker]
@@ -1037,22 +927,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        self.install_dict_keys_match_guard(
-            recompile_hint=(
-                f"`{self.source.name if self.source else 'dict'}.copy()` requires "
-                "the key-set check to exactly match as the dict is captured at "
-                "trace time."
-            )
-        )
-        if self._records(tx):
-            return ir.dict_vt_new(tx, self._record_copy(tx))
-        return self._new_dict(self.items.copy())
-
-    def _record_copy(
-        self, tx: "InstructionTranslatorBase"
-    ) -> dict[HashableTracker, VariableTracker]:
-        new = self.items.copy()
-        return tx.ir_builder.emit(ir.dict_copy, (ir.unbox(self),), {}, out=new)
+        ir.call(tx, leaves.guard_keys, self)
+        return ir.call(tx, leaves.dict_copy, self)
 
     def dict_get(
         self,
@@ -1061,43 +937,15 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         check_positional(tx, "get", len(args), 1, 2)
-        if self._records(tx):
-            entry = self._record_lookup(tx, args[0])[1]
-            if entry is not None:
-                return self._record_value(tx, entry)
-            return (
-                args[1]
-                if len(args) == 2
-                else tx.ir_builder.literal(ConstantVariable.create(None))
-            )
-        key = self._lookup_key(
-            tx,
-            args[0],
-            site_orig=(
-                f"{self.source.name if self.source else 'dict'}.get("
-                f"{args[0].source.name if args[0].source else 'key'}"
-                f"{', default' if len(args) == 2 else ''})"
-            ),
-        )
-        value = self.items.get(key)
-        if value is None or type(value) is variables.DeletedVariable:
-            self.install_dict_contains_guard(
-                tx,
-                key,
-                key_present=False,
-                recompile_hint=(
-                    f"`{self.source.name if self.source else 'dict'}.get("
-                    f"key{', default' if len(args) == 2 else ''})` traced "
-                    f"{'the default' if len(args) == 2 else 'None'} for an absent key; "
-                    "a newly present key must return its value instead."
-                ),
-            )
-            if len(args) == 1:
-                # if default is not given, return None
-                return ConstantVariable.create(None)
-            return args[1]
-        # Key guarding - Nothing to do.
-        return value
+        default = len(args) == 2
+        site = "{d}.get({key}, default)" if default else "{d}.get({key})"
+        key = self._hash_key(tx, args[0], site)
+        value = ir.call(tx, leaves.dict_lookup, ir.unbox(self), key)
+        if value is not None:
+            # Key guarding - Nothing to do.
+            return value
+        ir.call(tx, leaves.guard_key, self, key, False)
+        return args[1] if default else ir.const(tx, None)
 
     def dict_pop(
         self,
@@ -1108,94 +956,17 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if not self.is_mutable():
             return None
         check_positional(tx, "pop", len(args), 1, 2)
-        if self._records(tx):
-            b = tx.ir_builder
-            if self.items:
-                entry = self._record_lookup(tx, args[0])[1]
-                if entry is not None:
-                    value = self._record_value(tx, entry)
-                    self._record_delete(tx, entry)
-                    return value
-                self._record_check(tx)
-            else:
-                # No hash of the key.
-                b.graph.append(GuardFalse(b.step(ir.dict_len, ir.unbox(self))))
-            if len(args) == 1:
-                raise_observed_exception(KeyError, tx, args=[args[0]])
-            return args[1]
-        if not self.items and not isinstance(self, OrderedDictVariable):
-            self.install_dict_keys_match_guard(
-                recompile_hint=(
-                    f"`{self.source.name if self.source else 'dict'}.pop("
-                    f"key{', default' if len(args) == 2 else ''})` traced "
-                    f"{'the default' if len(args) == 2 else 'KeyError'} for an "
-                    "empty plain dictionary without hashing the key. This "
-                    "overguarding may be addressable in Dynamo."
-                )
-            )
-            if len(args) == 1:
-                raise_observed_exception(KeyError, tx, args=[args[0]])
-            return args[1]
+        default = args[1] if len(args) == 2 else None
+        ordered = isinstance(self, OrderedDictVariable)
         # OrderedDict.pop uses PyObject_Hash, including for an empty mapping.
-        site_orig = (
-            f"{self.source.name if self.source else 'dict'}.pop("
-            f"{args[0].source.name if args[0].source else 'key'}"
-            f"{', default' if len(args) == 2 else ''})"
-        )
-        if isinstance(self, OrderedDictVariable):
-            _guard_nan_key(args[0], site_orig=site_orig)
-            key = HashableTracker(args[0])
-        else:
-            key = self._lookup_key(tx, args[0], site_orig=site_orig)
-        # A __dict__ deletion marker is already absent; do not record another
-        # attribute mutation (which may be forbidden inside a HOP).
-        is_proxy = isinstance(self.items, SideEffectsProxyDict)
-        if is_proxy:
-            value = self.items.get(key)
-        else:
-            try:
-                # Authorize before the single lookup removes a tracked entry.
-                if (
-                    self
-                    not in tx.output.side_effects.ignore_mutation_on_these_variables
-                ):
-                    tx.output.side_effects.check_allowed_side_effect(self)
-            except Unsupported:
-                # A missing key is a read, even when mutation is forbidden.
-                value = self.items.get(key)
-                if value is not None:
-                    raise
-            else:
-                value = self.items.pop(key, None)
-        if value is None or type(value) is variables.DeletedVariable:
-            # missing item, return the default value. Install no DICT_CONTAINS guard.
-            self.install_dict_contains_guard(
-                tx,
-                key,
-                key_present=False,
-                recompile_hint=(
-                    f"`{self.source.name if self.source else 'dict'}.pop("
-                    f"key{', default' if len(args) == 2 else ''})` traced "
-                    f"{'the default' if len(args) == 2 else 'KeyError'} "
-                    "without removing an entry; encountering this key in the dict "
-                    "requires a recompile to remove the entry and return its value."
-                ),
-            )
-            if len(args) == 1:
-                # if default is not given, raise KeyError
+        if not ordered and not ir.is_true(tx, ir.unbox(self)):
+            ir.call(tx, leaves.guard_keys, self)
+            if default is None:
                 raise_observed_exception(KeyError, tx, args=[args[0]])
-            return args[1]
-        tx.output.side_effects.mutation(self)
-        self.should_reconstruct_all = True
-        if is_proxy:
-            del self.items[key]
-        return value
-
-    def _record_write(self, tx: "InstructionTranslatorBase") -> None:
-        """Check that this VT may be written and record the write. An op then
-        writes; code that is not an op uses _items_for_write."""
-        tx.output.side_effects.mutation(self)
-        tx.ir_builder.mutated(self)
+            return default
+        site = "{d}.pop({key})" if default is None else "{d}.pop({key}, default)"
+        key = self._hash_key(tx, args[0], site, reword=not ordered)
+        return ir.call(tx, leaves.dict_pop_item, self, key, args[0], default)
 
     def _items_for_write(
         self, tx: "InstructionTranslatorBase", *, removes: bool = False
@@ -1206,8 +977,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         should_reconstruct_all, because replay cannot express removals as
         key updates."""
         # Before the write, so the slot can run again with no recording.
-        tx.ir_builder.unsupported("a dict write that is not an op")
-        self._record_write(tx)
+        tx.ir_builder.unsupported("a write that is not in a leaf")
+        tx.output.side_effects.mutation(self)
         if removes:
             self.should_reconstruct_all = True
         return self.items
@@ -1222,25 +993,12 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             return None
         # dict.popitem() takes no args (arity enforced by MethodFlags NOARGS).
         # OrderedDict.popitem(last=) is handled by OrderedDictVariable.call_method.
-        if not self.items:
+        if not ir.is_true(tx, ir.unbox(self)):
             raise_observed_exception(
-                KeyError,
-                tx,
-                args=[
-                    "popitem(): dictionary is empty",
-                ],
+                KeyError, tx, args=["popitem(): dictionary is empty"]
             )
-        if self._records(tx):
-            b = tx.ir_builder
-            b.graph.append(GuardTrue(b.step(ir.dict_len, ir.unbox(self))))
-            self._record_write(tx)
-            ir.reconstruct_all(tx, self)
-            entry = ir.dict_popitem(tx, ir.unbox(self))
-            key = b.emit(ir.entry_key, (entry,), {}, out=entry[0].vt, boxed=True)
-            value = self._record_value(tx, entry)
-            return variables.TupleVariable(ir.tuple_new(tx, key, value))
-        k, v = self._items_for_write(tx, removes=True).popitem()
-        return variables.TupleVariable([k.vt, v])
+        ir.call(tx, leaves.record_write, self, True)
+        return ir.call(tx, leaves.dict_popitem, ir.unbox(self))
 
     def dict_clear(
         self,
@@ -1248,13 +1006,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if self._records(tx):
-            self._record_write(tx)
-            ir.reconstruct_all(tx, self)
-            ir.dict_clear(tx, ir.unbox(self))
+        if not self.is_mutable():
+            self._items_for_write(tx, removes=True).clear()
             return ConstantVariable.create(None)
-        self._items_for_write(tx, removes=True).clear()
-        return ConstantVariable.create(None)
+        ir.call(tx, leaves.record_write, self, True)
+        return ir.call(tx, leaves.dict_clear, ir.unbox(self))
 
     def dict_update(
         self,
@@ -1268,59 +1024,20 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # __getitem__; else treat arg as iterable of (key, value) pairs.
         # kwargs are always merged on top.
         # ref: https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Objects/dictobject.c#L3571
-        name = strip_local_scope(self.source.name) if self.source else "dict"
-        if self.should_reconstruct_all:
-            self.install_dict_order_guard(
-                tx,
-                recompile_hint=(
-                    f"`{name}.update()` replays a destination already marked for "
-                    "full reconstruction. Dynamo clears and rebuilds it from traced "
-                    "entries, so both the key set and order must match; otherwise "
-                    "unrelated keys can be dropped or the rebuilt order can be "
-                    "stale. Keeping the same keys in the same order avoids this "
-                    "failure."
-                ),
-            )
-        else:
-            self.install_dict_keys_match_guard(
-                recompile_hint=(
-                    f"`{name}.update()` recorded its starting key set because a "
-                    "dictionary replay can rebuild the destination. Without it, an "
-                    "unrelated key added after tracing could be dropped. The "
-                    "complete-key-set check is conservative when this update only "
-                    "needs to replay changed entries. Keeping the same key set "
-                    "avoids this failure."
-                )
-            )
+        ir.call(tx, _guard_updated, self)
         check_positional(tx, "update", len(args), 0, 1)
         if not args and not kwargs:
             return ConstantVariable.create(None)
-        if self._records(tx) and not kwargs:
-            other = args[0].realize()
-            if type(other) is ConstDictVariable:
-                self._record_write(tx)
-                self._record_merge(tx, self.items, ir.unbox(self), other)
-                return ConstantVariable.create(None)
+        if args and not kwargs and istype(args[0].realize(), ConstDictVariable):
+            other = args[0]
+            ir.call(tx, _guard_incoming, other, self)
+            ir.call(tx, leaves.record_write, self)
+            return ir.call(tx, leaves.dict_merge, ir.unbox(self), ir.unbox(other))
         items = self._items_for_write(tx)
         if args:
             other = args[0]
             if isinstance(other, ConstDictVariable):
-                # NB - Guard on all the keys of the other dict to ensure
-                # correctness.
-                other_name = (
-                    strip_local_scope(other.source.name) if other.source else "dict"
-                )
-                other.install_dict_order_guard(
-                    tx,
-                    recompile_hint=(
-                        f"`{other_name}` was the incoming mapping for "
-                        f"`{name}.update()`; Dynamo enumerated its keys while "
-                        "tracing to generate the concrete merge writes. A newly "
-                        "added incoming key would otherwise be omitted. Keeping "
-                        "the same incoming keys in the same order avoids this "
-                        "failure."
-                    ),
-                )
+                _guard_incoming(tx, other, self)
                 items.update(other.items)
             elif isinstance(
                 other,
@@ -1346,17 +1063,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             items[HashableTracker(VariableTracker.build(tx, k))] = v
         return ConstantVariable.create(None)
 
-    @staticmethod
-    def _record_merge(
-        tx: "InstructionTranslatorBase",
-        items: dict[HashableTracker, VariableTracker],
-        operand: object,
-        other: "ConstDictVariable",
-    ) -> None:
-        """Record items.update(other), with operand for items."""
-        items.update(other.items)
-        tx.ir_builder.emit(ir.dict_merge, (operand, ir.unbox(other)), {})
-
     def dict_setdefault(
         self,
         tx: "InstructionTranslatorBase",
@@ -1366,22 +1072,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if not self.is_mutable():
             return None
         check_positional(tx, "setdefault", len(args), 1, 2)
-        if self._records(tx):
-            self._record_check(tx)
-            h, entry = self._record_lookup(tx, args[0])
-            if entry is not None:
-                return self._record_value(tx, entry)
-            x = (
-                args[1]
-                if len(args) == 2
-                else tx.ir_builder.literal(ConstantVariable.create(None))
-            )
-            self._record_insert(tx, args[0], h, x)
-            return x
         if (
             isinstance(self, OrderedDictVariable)
             and self.python_type() is not collections.OrderedDict
         ):
+            tx.ir_builder.unsupported("an OrderedDict subclass")
             # `OrderedDict_setdefault_impl` dispatches every operation for subclasses.
             contains = pysequence_contains(tx, self, args[0])
             if generic_is_true(tx, contains).as_python_constant():
@@ -1389,44 +1084,18 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             value = args[1] if len(args) == 2 else ConstantVariable.create(None)
             generic_setitem(tx, self, args[0], value)
             return value
-        name = strip_local_scope(self.source.name) if self.source else "dict"
-        self.install_dict_keys_match_guard(
-            recompile_hint=(
-                f"`{name}.setdefault()` specialized on whether the requested key "
-                "was present, then recorded the corresponding return value and "
-                "dictionary writeback. The complete-key-set check also protects "
-                "unrelated entries, so an unrelated key change can recompile even "
-                "when the requested key did not change. Keeping the same key set "
-                "avoids this failure."
-            )
-        )
-        key = self._lookup_key(
-            tx,
-            args[0],
-            site_orig=(
-                f"{self.source.name if self.source else 'dict'}.setdefault("
-                f"{args[0].source.name if args[0].source else 'key'}"
-                f"{', default' if len(args) == 2 else ''})"
-            ),
-        )
-        x = args[1] if len(args) == 2 else ConstantVariable.create(None)
-        if isinstance(self, OrderedDictVariable):
-            value = self.items.get(key)
-        else:
-            # dict_setdefault looks the key up and inserts into the slot it found
-            # with a single probe, so the key's __eq__ runs once per collision.
-            # Checked first, as in dict_pop, so a present key stays a read.
-            tx.output.side_effects.check_allowed_side_effect(self)
-            size = len(self.items)
-            value = self.items.setdefault(key, x)
-            if len(self.items) != size:
-                tx.output.side_effects.mutation(self)
-                return x
+        ir.call(tx, leaves.guard_keys, self)
+        default = len(args) == 2
+        site = "{d}.setdefault({key}, default)" if default else "{d}.setdefault({key})"
+        key = self._hash_key(tx, args[0], site)
+        x = args[1] if default else ir.const(tx, None)
+        if not isinstance(self, OrderedDictVariable):
+            return ir.call(tx, leaves.dict_setdefault_item, self, key, x)
+        value = self.items.get(key)
         if value is not None and type(value) is not variables.DeletedVariable:
             return value
-        if isinstance(self, OrderedDictVariable):
-            # OrderedDict.setdefault looks up, then hashes again to insert.
-            key = HashableTracker(args[0])
+        # OrderedDict.setdefault looks up, then hashes again to insert.
+        key = HashableTracker(args[0])
         self._items_for_write(tx)[key] = x
         return x
 
@@ -1502,11 +1171,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if pydict_check(self_) and pydict_check(other_):
             # dict.__or__ copies and merges via internal helpers, bypassing a
             # subclass's overridden copy/update.
-            left, right = self_.realize(), other_.realize()
-            if self._records(tx) and type(left) is type(right) is ConstDictVariable:
-                items = left._record_copy(tx)
-                self._record_merge(tx, items, items, right)
-                return ir.dict_vt_new(tx, items)
             new = cast(
                 ConstDictVariable, ConstDictVariable.dict_copy(self_, tx, [], {})
             )
@@ -1536,78 +1200,18 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             return super().mp_ass_subscript_impl(tx, key, value)
 
         # value=None signals delete (CPython NULL sentinel).
-        if self._records(tx):
-            h, entry = self._record_lookup(tx, key)
-            if value is None:
-                if entry is None:
-                    raise_observed_exception(KeyError, tx, args=[key])
-                self._record_delete(tx, entry)
-            elif entry is None:
-                self._record_insert(tx, key, h, value)
-            else:
-                self._record_write(tx)
-                ir.dict_replace(tx, ir.unbox(self), entry, value)
-            return ConstantVariable.create(None)
-        name = strip_local_scope(self.source.name) if self.source else "dict"
-        if value is None:
-            self.install_dict_keys_match_guard(
-                recompile_hint=(
-                    f"`del {name}[key]` requires the complete starting key set "
-                    "because Dynamo replays deletion by clearing and rebuilding "
-                    "the dictionary from traced survivors. Without it, an "
-                    "unrelated key added after tracing could be dropped or a "
-                    "traced survivor removed at runtime could reappear. Keeping "
-                    "the same key set avoids this failure."
-                )
-            )
-        else:
-            self.install_dict_keys_match_guard(
-                recompile_hint=(
-                    f"`{name}[key] = value` uses a complete key-set guard due to "
-                    "dynamo side effect replay tracking. This guard ensures the "
-                    "resulting dict has the correct key order. The write itself "
-                    "may be replayable with narrower key-presence checks, so Dynamo may be able to support "
-                    "assignment-specific guards in the future. Keeping the same "
-                    "key set avoids this failure."
-                )
-            )
-        site_orig = (
-            f"{self.source.name if self.source else 'dict'}["
-            f"{key.source.name if key.source else 'key'}]"
-        )
-        site_orig = f"del {site_orig}" if value is None else f"{site_orig} = value"
-        if isinstance(self, OrderedDictVariable):
-            _guard_nan_key(key, site_orig=site_orig)
-            hkey = HashableTracker(key)
-        else:
-            hkey = self._lookup_key(tx, key, site_orig=site_orig)
-        items = self._items_for_write(tx, removes=value is None)
-        if value is None:
-            if isinstance(items, SideEffectsProxyDict) and hkey not in items:
-                raise_observed_exception(KeyError, tx, args=[key])
-            try:
-                del items[hkey]
-            except KeyError:
-                raise_observed_exception(KeyError, tx, args=[key])
-        else:
-            items[hkey] = value
-        return ConstantVariable.create(None)
+        deletes = value is None
+        ir.call(tx, leaves.guard_keys, self)
+        site = "del {d}[{key}]" if deletes else "{d}[{key}] = value"
+        ordered = isinstance(self, OrderedDictVariable)
+        hkey = self._hash_key(tx, key, site, reword=not ordered)
+        ir.call(tx, leaves.record_write, self, deletes)
+        return ir.call(tx, leaves.dict_ass_item, ir.unbox(self), hkey, key, value)
 
     def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Mapping length for dict objects."""
-        if tx.ir_builder.enabled:
-            return ir.dict_len(tx, ir.unbox(self))
-        name = strip_local_scope(self.source.name) if self.source else "dict"
-        self.install_dict_keys_match_guard(
-            recompile_hint=(
-                f"`len({name})` was replaced with the entry count seen while "
-                "tracing. Dynamo checks the complete key set to keep that count "
-                "valid, so replacing one key with another can recompile even when "
-                "the length is unchanged. Keeping the same key set avoids this "
-                "failure."
-            )
-        )
-        return VariableTracker.build(tx, len(self.items))
+        ir.call(tx, leaves.guard_keys, self)
+        return ir.call(tx, len, ir.unbox(self))
 
     def clone(self, **kwargs: Any) -> VariableTracker:
         self.install_dict_keys_match_guard(
@@ -2159,13 +1763,6 @@ class BaseDictViewVariable(VariableTracker):
                 )
         return VariableTracker.build(tx, f"{self.python_type_name()}([{items}])")
 
-    def _record_dict(self, tx: "InstructionTranslatorBase") -> ConstDictVariable:
-        """self.dv_dict, a plain dict, with its node."""
-        b = tx.ir_builder
-        d = b.emit(ir.view_dict, (self,), {}, out=self.dv_dict, boxed=True)
-        b.emit(ir.guard_vt_type, (d, ConstDictVariable), {})
-        return d
-
     def view_iterator_cls(self) -> type[DictViewIterator]:
         raise NotImplementedError
 
@@ -2208,9 +1805,7 @@ class BaseDictViewVariable(VariableTracker):
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Sequence length for dict view objects."""
-        if self.dv_dict._records(tx):
-            return ir.dict_len(tx, ir.unbox(self._record_dict(tx)))
-        return VariableTracker.build(tx, len(self.view_items))
+        return ir.call(tx, leaves.view_len, self)
 
 
 class DictViewSetSlots(VariableTracker):
@@ -2338,7 +1933,7 @@ class DictKeysVariable(DictViewSetSlots, BaseDictViewVariable):
         # so a dict subclass's __contains__ never runs -- call the base slot
         # rather than dispatching on dv_dict's type.
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5998-L6005
-        d = self._record_dict(tx) if self.dv_dict._records(tx) else self.dv_dict
+        d = ir.call(tx, leaves.view_dict, self)
         return ConstDictVariable.sq_contains_impl(d, tx, item)
 
     tp_methods = {
@@ -2682,26 +2277,20 @@ class DunderDictVariable(ConstDictVariable):
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         """obj.__dict__.get(name). As IR nodes, it is a read of obj's attribute."""
-        from .object_protocol import _emit_instance_attr
-
-        result = self.dict_get(tx, args, kwargs)
         b = tx.ir_builder
         if not b.inlines:
-            return result
+            return self.dict_get(tx, args, kwargs)
+        with paused(tx):
+            result = self.dict_get(tx, args, kwargs)
         b.pin(args[0])
         name = args[0].as_python_constant()
-        value = self.owner.lookup_instance_dict(tx, name)  # type: ignore[attr-defined]
+        value = self.owner.lookup_instance_dict(tx, name)
         if value is not None and not value.is_constant_none():
             b.unsupported("__dict__.get of a name that is present")
-        value = _emit_instance_attr(tx, self.owner, name, value)
         if value is None:
             return args[1] if len(args) == 2 else b.literal(result)
-        b.guard(GuardType, value, type(None))
+        b.guard_result(value)
         return b.literal(ConstantVariable.create(None))
-
-    def unbox(self) -> Any:
-        # The storage is not a dict, which the C ops read.
-        raise NotImplementedError(f"{type(self).__name__} has no unbox")
 
     def can_reconstruct(
         self, codegen: "PyCodegen", *, visiting: set[int]
