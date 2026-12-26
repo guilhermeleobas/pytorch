@@ -4,7 +4,7 @@ object also has its class and the class's tp_version_tag, and can have more
 than one graph (_MAX_CLASS_GRAPHS). The lookup and the replay are in C++
 (cir.CachedFn, cache.cpp); this file records.
 
-On a replay that does not apply (a guard fails, an op raises) fn runs, so it
+On a replay that does not apply (a guard fails, a call raises) fn runs, so it
 gives Dynamo's own result or exception. Inside the recording of another
 function, the graph is copied into the outer graph (IRBuilder.splice).
 
@@ -31,7 +31,7 @@ from ..utils import counters
 from ..variables import constant
 from ..variables.lazy import GraphResultCache
 from . import builder
-from .instruction import Output
+from .instruction import GuardFalse, GuardTrue, Output
 from .node import MissingNodes, Node
 from .recordgraph import RecordGraph
 
@@ -66,7 +66,7 @@ def _wrap(tx: Any, value: Any) -> Any:
             value, mutation_type=variables.base.ValueMutationNew()
         )
     if type(value) is tuple:
-        # An op that makes new values (divmod) gives plain items.
+        # A call that makes new values (divmod) gives plain items.
         items = [
             v if isinstance(v, variables.VariableTracker) else _wrap(tx, v)
             for v in value
@@ -100,6 +100,13 @@ class ClassKey(NamedTuple):
 def _has_many_graphs(key: tuple[Any, ...]) -> bool:
     dicts = (variables.ConstDictVariable, variables.DictKeysVariable)
     return any(type(k) is ClassKey or k in dicts for k in key)
+
+
+def _has_branch(graph: RecordGraph | None) -> bool:
+    """A slot has an if on a value (ir.is_true)."""
+    return graph is not None and any(
+        isinstance(n, (GuardFalse, GuardTrue)) for n in graph.nodes
+    )
 
 
 def _num_fx_nodes(tx: Any) -> int:
@@ -145,7 +152,15 @@ def m_cached(fn: Callable[..., Any]) -> Any:
         graph."""
         if tx.ir_builder.inlines:
             # An inlined frame records into the graph of its caller, where the
-            # nodes of the args are.
+            # nodes of the args are. fn uses the class of a user object.
+            users = [
+                a
+                for a in args
+                if issubclass(type(a), variables.UserDefinedObjectVariable)
+            ]
+            if tx.ir_builder.has_nodes(users):
+                for a in users:
+                    tx.ir_builder.guard_class(a)
             return fn(tx, *args)
         graphs = cache.get(key, ())
         if any(type(k) is ClassKey and k.tag == 0 for k in key):
@@ -154,7 +169,8 @@ def m_cached(fn: Callable[..., Any]) -> Any:
             return fn(tx, *args)
         if graphs:
             counters["m_cache"]["m_cache_replay_error"] += 1
-            if len(graphs) >= (_MAX_CLASS_GRAPHS if _has_many_graphs(key) else 1):
+            many = _has_many_graphs(key) or any(map(_has_branch, graphs))
+            if len(graphs) >= (_MAX_CLASS_GRAPHS if many else 1):
                 return fn(tx, *args)
         # The key has the class of the real VT, so record on the real VT.
         args = tuple(

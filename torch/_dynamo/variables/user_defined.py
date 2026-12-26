@@ -69,7 +69,7 @@ from ..guards import (
     is_portable_function_guard,
     strip_local_scope,
 )
-from ..ir import ir
+from ..ir import ir, leaves
 from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
@@ -253,9 +253,27 @@ def _safe_c_tp_hash_funcs() -> OrderedSet[object]:
 
 if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
-    from torch._dynamo.ir.node import Node
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
+
+# The names that UnspecializedNNModuleVariable.tp_getattro_impl models itself,
+# which a graph of the generic lookup would skip.
+_NN_MODULE_NAMES = frozenset(
+    (
+        "_backward_hooks",
+        "_backward_pre_hooks",
+        "_forward_hooks",
+        "_forward_hooks_with_kwargs",
+        "_forward_pre_hooks",
+        "_forward_pre_hooks_with_kwargs",
+        "buffers",
+        "modules",
+        "named_buffers",
+        "named_modules",
+        "named_parameters",
+        "parameters",
+    )
+)
 
 _STANDARD_SETATTRS: tuple[Any, ...] = (object.__setattr__, BaseException.__setattr__)
 _STANDARD_DELATTRS: tuple[Any, ...] = (object.__delattr__, BaseException.__delattr__)
@@ -3141,6 +3159,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Mirrors CPython variant of vectorcall_method.
         # NOTE: Dynamo does not IMPLEMENT the vectorcall protocol, but we keep
         # the name for consistency with CPython's typeobject.c
+        if not tx.ir_builder.inlines:
+            # Before user code: with no nodes, the caller of the slot runs again.
+            tx.ir_builder.unsupported(f"a user {name}")
         m = self._lookup_method(tx, name)
         return m.call_function(tx, args, kwargs)
 
@@ -4102,6 +4123,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if self.cls_source is None:
             raise AssertionError("cls_source must not be None for MRO walk")
 
+        key = (self.source, self.cls_source, name)
+        known = tx.output.object_mro_sources.get(key)
+        if known is not None:
+            return known
+
         descriptor = mro_lookup(self.value_type, name)
         py_value = self.get_python_backed_value().unsafe_raw()
         instance_dict = self._live_instance_dict()
@@ -4128,6 +4154,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
             out_source = mro_attr_source(tx, self.value_type, self.cls_source, name)
             if out_source is not None:
+                if not tx.output.tracing_context.guards_context.skip_install:
+                    tx.output.object_mro_sources[key] = out_source
                 return out_source
 
         unimplemented(
@@ -4224,6 +4252,12 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         https://github.com/python/cpython/blob/v3.13.0/Objects/typeobject.c#L9590-L9636
         """
+        if (
+            tx.ir_builder.enabled
+            and name in _NN_MODULE_NAMES
+            and isinstance(self, variables.UnspecializedNNModuleVariable)
+        ):
+            tx.ir_builder.unsupported(f"nn.Module.{name}")
         getattribute = self.lookup_class_mro_attr("__getattribute__")
         if self.lookup_class_mro_attr("__getattr__") is NO_SUCH_SUBOBJ:
             return self._call_getattribute(tx, getattribute, name)
@@ -4388,11 +4422,17 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             prop_vt = variables.PropertyVariable.create(type_attr, source)
             return prop_vt.tp_descr_get_impl(tx, self, self._class_vt(tx))
         if isinstance(type_attr, _C_DATA_DESCRIPTOR_TYPES):
-            # A pending write to a __slots__ member or a C getset.
-            result = pending = tx.output.side_effects.pending_attr(
-                self, name, AttrMutationKind.GENERIC_SETATTR
-            )
-            if isinstance(result, variables.DeletedVariable):
+            is_member = isinstance(type_attr, types.MemberDescriptorType)
+            if is_member and config.enable_method_specialization:
+                result = ir.call(tx, leaves.member, self, name, type_attr)
+                deleted = result is None
+            else:
+                # A pending write to a __slots__ member or a C getset.
+                result = tx.output.side_effects.pending_attr(
+                    self, name, AttrMutationKind.GENERIC_SETATTR
+                )
+                deleted = isinstance(result, variables.DeletedVariable)
+            if deleted:
                 raise_observed_exception(
                     AttributeError,
                     tx,
@@ -4401,7 +4441,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     ],
                     kwargs={"name": ConstantVariable.create(name), "obj": self},
                 )
-            if result is None and isinstance(type_attr, types.MemberDescriptorType):
+            if result is None and is_member:
                 # member_get does not use the owner, so do not build its VT.
                 descr_vt = variables.MemberDescriptorVariable.create(type_attr, source)
                 result = descr_vt.tp_descr_get_impl(tx, self, None)
@@ -4411,8 +4451,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     tx, type_attr, self, class_vt, source, name
                 )
             if result is not None:
-                if tx.ir_builder.enabled:
-                    return self._emit_member(tx, name, type_attr, pending, result)
                 return result
 
         get_fn = inspect.getattr_static(type(type_attr), "__get__", None)
@@ -4436,29 +4474,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             )
         return VariableTracker.build(tx, resolved, source)
 
-    def _emit_member(
-        self,
-        tx: "InstructionTranslatorBase",
-        name: str,
-        descr: Any,
-        pending: VariableTracker | None,
-        result: VariableTracker,
-    ) -> VariableTracker:
-        """Record the read of a __slots__ member, or of the pending write to it."""
-        b = tx.ir_builder
-        if pending is not None:
-            args = (self, name, AttrMutationKind.GENERIC_SETATTR)
-            return b.emit(ir.pending_attr, args, {}, out=result, boxed=True)
-        if self.lookup_tp_getset_member(descr.__name__) is not None:
-            b.unsupported("a member that the VT models")
-        b.emit(ir.guard_no_pending_attr, (self, name), {})
-        value = b.step(ir.member_get, self, descr)
-        if self.source is None:
-            b.emit(ir.vt_no_source, (self,), {})
-            return ir.emit_build(b, value, None, result)
-        attr_source = b.step(ir.attr_source, self, descr.__name__)
-        return ir.emit_build(b, value, attr_source, result)
-
     def resolve_type_attr(
         self,
         tx: "InstructionTranslatorBase",
@@ -4467,7 +4482,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         source: Source | None,
     ) -> VariableTracker:
         """Handle non-data descriptors and plain class attributes from the type MRO."""
-        from ..mutation_guard import unpatched_nn_module_init
         from .builder import VariableBuilder
 
         if not isinstance(type_attr, types.FunctionType) and hasattr(
@@ -4477,6 +4491,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             tx.ir_builder.unsupported(f"a {type(type_attr).__name__} attribute")
 
         if type_attr is torch.nn.Module.__init__:
+            from ..mutation_guard import unpatched_nn_module_init
+
             type_attr = unpatched_nn_module_init
 
         can_use_mro_source = self.cls_source is not None
@@ -4536,20 +4552,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 return variables.WrapperUserMethodVariable.create(
                     fn_vt, self, source=source
                 )
-            result = self._bind_method(tx, name, type_attr, source)
-            b = tx.ir_builder
-            if not b.enabled:
-                return result
-            fn_source = self._emit_mro_source(tx, name) if can_use_mro_source else None
-            args = (self, name, type_attr, fn_source)
-            fn_node = b.step(ir.method_function, *args, boxed=True)
-            method_source = None
-            if self.source is None:
-                b.emit(ir.vt_no_source, (self,), {})
-            else:
-                method_source = b.step(ir.attr_source, self, name)
-            args = (fn_node, self, method_source)
-            return b.emit(ir.method_new, args, {}, out=result, boxed=True)
+            if config.enable_method_specialization:
+                return ir.call(tx, leaves.bind_method, self, name, type_attr)
+            return self._bind_method(tx, name, type_attr, source)
         # Check for a Python-level __get__ (non-data descriptor with traceable __get__).
         get_fn = inspect.getattr_static(type(type_attr), "__get__", None)
         if isinstance(get_fn, types.FunctionType):
@@ -4568,22 +4573,11 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         # Plain class variable (or MethodType, C-level non-data descriptor
         # without __get__, etc.).
+        if config.enable_method_specialization:
+            return ir.call(tx, leaves.class_attr, self, name, type_attr)
         if can_use_mro_source:
             source = self.get_source_by_walking_mro(tx, name)
-        result = VariableTracker.build(tx, type_attr, source)
-        b = tx.ir_builder
-        if not b.enabled:
-            return result
-        if not can_use_mro_source:
-            b.unsupported("a class attribute with no source")
-        value = b.step(ir.pytype_lookup, self.python_type(), name)
-        return ir.emit_build(b, value, self._emit_mro_source(tx, name), result)
-
-    def _emit_mro_source(self, tx: "InstructionTranslatorBase", name: str) -> "Node":
-        """Record self.get_source_by_walking_mro(tx, name)."""
-        mro = iter_mro_static_dicts(self.python_type())
-        owner = next(base for base, namespace in mro if name in namespace)
-        return tx.ir_builder.step(ir.mro_source, self, owner, name)
+        return VariableTracker.build(tx, type_attr, source)
 
     def _bind_method(
         self,
@@ -4693,25 +4687,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     def lookup_instance_dict(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker | None:
-        result = tx.output.side_effects.pending_attr(self, name, _INSTANCE_ATTR_KINDS)
-        if result is not None:
-            return None if isinstance(result, variables.DeletedVariable) else result
-
-        if tx.output.side_effects.has_pending_mutation_of_attr(
-            self, "__dict__", AttrMutationKind.GENERIC_SETATTR
-        ):
-            dict_vt = self.get_dict_vt(tx)
-            if dict_vt.contains(name):
-                return dict_vt.getitem(name)
-            return None
-
-        instance_dict = self._live_instance_dict()
-        if instance_dict is not None and name in instance_dict:
-            source = AttrSource(self.source, name) if self.source else None
-            source = self.maybe_wrap_nn_module_source_for_instance(tx, name, source)
-            return VariableTracker.build(tx, instance_dict[name], source)
-
-        return None
+        return ir.call(tx, leaves.instance_attr, self, name)
 
     def call_getattr_fallback(
         self, tx: "InstructionTranslatorBase", name: str
@@ -4741,8 +4717,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 and istype(py_value._buffers, dict)  # type: ignore[attr-defined]
                 and istype(py_value._modules, dict)  # type: ignore[attr-defined]
             ):
-                if tx.ir_builder.enabled:
-                    return self.record_nn_module_getattr(tx, name)
+                tx.ir_builder.unsupported("nn.Module.__getattr__")
                 out = self.manually_trace_nn_module_getattr(tx, name)
             else:
                 tx.ir_builder.unsupported("a user __getattr__")

@@ -1,6 +1,4 @@
 # Owner(s): ["module: dynamo"]
-from unittest import mock
-
 import torch._dynamo
 import torch._dynamo.test_case
 from torch._dynamo import config
@@ -14,15 +12,6 @@ from torch.testing._internal.common_utils import HardwareClassification
 const = ConstantVariable.create
 
 
-def _raise_plain(exc_type, tx, *, args):
-    raise exc_type(*args)
-
-
-# A FakeTx has no output graph to make an observed exception: an op raises the
-# plain exception.
-plain_errors = mock.patch.object(builder, "raise_observed_exception", _raise_plain)
-
-
 class FakeTx:
     """The part of a tx that record() uses."""
 
@@ -30,16 +19,18 @@ class FakeTx:
         self.ir_builder = builder.IRBuilder(self)
 
 
+def _item(tx, t, i):
+    return t.items[i]
+
+
 def _getitem(tx, t, i):
-    n = ir.tuple_len(tx, ir.unbox(t))
-    i = ir.wrap_index(tx, ir.unbox(i), ir.unbox(n))
-    return ir.tuple_get(tx, ir.unbox(t), ir.unbox(i))
+    return ir.call(tx, _item, t, ir.unbox(i))
 
 
 def _first_plus_one(tx, t):
     item = getitem(tx, t, tx.ir_builder.literal(const(0)))
     one = tx.ir_builder.literal(const(1))
-    return ir.int_add(tx, ir.unbox(item), ir.unbox(one))
+    return ir.call(tx, int.__add__, ir.unbox(item), ir.unbox(one))
 
 
 getitem = cache.m_cached(_getitem)
@@ -64,7 +55,6 @@ class IRCacheTests(torch._dynamo.test_case.TestCase):
         self.assertIs(getitem(self.tx, t5, const(-1)), t5.items[-1])
         self.assertEqual(counters["m_cache"], {"m_cache_miss": 1, "m_cache_hit": 4})
 
-    @plain_errors
     def test_raise_runs_fn(self):
         getitem(self.tx, self.t, const(1))
         with self.assertRaisesRegex(IndexError, "tuple index out of range"):
@@ -99,14 +89,14 @@ class IRCacheTests(torch._dynamo.test_case.TestCase):
                 """\
 v0 = input(stack[0])
 v1 = const(0)
-v2 = unbox(v0)
-v3 = tuple_len(v2)
-v4 = wrap_index(v1, v3)
-v5 = tuple_get(v2, v4)
-v6 = unbox(v5)
-v7 = const(1)
-v8 = int_add(v6, v7)
-     output(v8)""",
+v2 = call(_item, v0, v1)
+     guard_is_not(v2, None)
+v3 = call(python_type, v2)
+     guard_is(v3, int)
+v4 = unbox(v2)
+v5 = const(1)
+v6 = call(int.__add__, v4, v5)
+     output(v6)""",
             )
 
     def test_result_goes_to_next_graph_unrealized(self):

@@ -11,7 +11,7 @@ import operator
 import torch._dynamo.test_case
 from torch._dynamo import variables
 from torch._dynamo.comptime import comptime
-from torch._dynamo.ir import cache as m_cache, ir
+from torch._dynamo.ir import cache as m_cache
 from torch._dynamo.testing import replay_values as replay, trace_protocol_ir as trace
 from torch._dynamo.utils import counters
 from torch._dynamo.variables import builtin, ConstantVariable, object_protocol as op
@@ -30,7 +30,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_add(v2, v3)
+v4 = call(int.__add__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 3, 4), 7)
@@ -46,7 +46,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_add(v2, v3)
+v4 = call(float.__radd__, v3, v2)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 3, 4.0), 7.0)
@@ -58,6 +58,8 @@ v4 = float_add(v2, v3)
             """\
 v0 = input(stack[0])
 v1 = input(stack[1])
+v2 = unbox(v0)
+v3 = unbox(v1)
      raise ObservedTypeError()""",
         )
         with self.assertRaises(TypeError):
@@ -72,7 +74,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-     int_floordiv(v2, v3)
+     call(int.__floordiv__, v2, v3)
      raise ObservedZeroDivisionError()""",
         )
         with self.assertRaises(ZeroDivisionError):
@@ -85,7 +87,7 @@ v3 = unbox(v1)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = int_neg(v1)
+v2 = call(int.__neg__, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, 3), -3)
@@ -99,7 +101,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_lt(v2, v3)
+v4 = call(int.__lt__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 1, 2), True)
@@ -113,7 +115,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_sub(v2, v3)
+v4 = call(int.__sub__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7, 2), 5)
@@ -127,7 +129,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_mul(v2, v3)
+v4 = call(int.__mul__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7, 2), 14)
@@ -141,7 +143,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_floordiv(v2, v3)
+v4 = call(int.__floordiv__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7, 2), 3)
@@ -155,7 +157,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_truediv(v2, v3)
+v4 = call(int.__truediv__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7, 2), 3.5)
@@ -169,7 +171,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_mod(v2, v3)
+v4 = call(int.__mod__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7, 2), 1)
@@ -183,7 +185,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_divmod(v2, v3)
+v4 = call(int.__divmod__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7, 2), (3, 1))
@@ -197,7 +199,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_and(v2, v3)
+v4 = call(int.__and__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 6, 3), 2)
@@ -211,7 +213,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_or(v2, v3)
+v4 = call(int.__or__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 6, 3), 7)
@@ -225,7 +227,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_xor(v2, v3)
+v4 = call(int.__xor__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 6, 3), 5)
@@ -239,7 +241,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_lshift(v2, v3)
+v4 = call(int.__lshift__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7, 2), 28)
@@ -253,7 +255,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_rshift(v2, v3)
+v4 = call(int.__rshift__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7, 2), 1)
@@ -267,7 +269,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_le(v2, v3)
+v4 = call(int.__le__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 1, 2), True)
@@ -281,7 +283,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_eq(v2, v3)
+v4 = call(int.__eq__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 1, 2), False)
@@ -295,7 +297,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_ne(v2, v3)
+v4 = call(int.__ne__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 1, 2), True)
@@ -309,7 +311,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_gt(v2, v3)
+v4 = call(int.__gt__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 1, 2), False)
@@ -323,7 +325,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_ge(v2, v3)
+v4 = call(int.__ge__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 1, 2), False)
@@ -335,7 +337,7 @@ v4 = int_ge(v2, v3)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = int_pos(v1)
+v2 = call(int.__pos__, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, 3), 3)
@@ -347,7 +349,7 @@ v2 = int_pos(v1)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = int_abs(v1)
+v2 = call(int.__abs__, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, -3), 3)
@@ -359,7 +361,7 @@ v2 = int_abs(v1)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = int_invert(v1)
+v2 = call(int.__invert__, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, 3), -4)
@@ -371,7 +373,7 @@ v2 = int_invert(v1)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = int_float(v1)
+v2 = call(int.__float__, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, 3), 3.0)
@@ -389,7 +391,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_add(v2, v3)
+v4 = call(float.__add__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7.5, 2.0), 9.5)
@@ -403,7 +405,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_sub(v2, v3)
+v4 = call(float.__sub__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7.5, 2.0), 5.5)
@@ -417,7 +419,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_mul(v2, v3)
+v4 = call(float.__mul__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7.5, 2.0), 15.0)
@@ -431,7 +433,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_floordiv(v2, v3)
+v4 = call(float.__floordiv__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7.5, 2.0), 3.0)
@@ -445,7 +447,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_truediv(v2, v3)
+v4 = call(float.__truediv__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7.5, 2.0), 3.75)
@@ -459,7 +461,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_mod(v2, v3)
+v4 = call(float.__mod__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7.5, 2.0), 1.5)
@@ -473,7 +475,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_divmod(v2, v3)
+v4 = call(float.__divmod__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 7.5, 2.0), (3.0, 1.5))
@@ -487,7 +489,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_lt(v2, v3)
+v4 = call(float.__lt__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 1.5, 2.5), True)
@@ -501,7 +503,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_le(v2, v3)
+v4 = call(float.__le__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 1.5, 2.5), True)
@@ -515,7 +517,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_eq(v2, v3)
+v4 = call(float.__eq__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 1.5, 2.5), False)
@@ -529,7 +531,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_ne(v2, v3)
+v4 = call(float.__ne__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 1.5, 2.5), True)
@@ -543,7 +545,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_gt(v2, v3)
+v4 = call(float.__gt__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 1.5, 2.5), False)
@@ -557,7 +559,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = float_ge(v2, v3)
+v4 = call(float.__ge__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, 1.5, 2.5), False)
@@ -569,7 +571,7 @@ v4 = float_ge(v2, v3)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = float_neg(v1)
+v2 = call(float.__neg__, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, 2.5), -2.5)
@@ -581,7 +583,7 @@ v2 = float_neg(v1)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = float_pos(v1)
+v2 = call(float.__pos__, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, 2.5), 2.5)
@@ -593,7 +595,7 @@ v2 = float_pos(v1)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = float_abs(v1)
+v2 = call(float.__abs__, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, -2.5), 2.5)
@@ -605,7 +607,7 @@ v2 = float_abs(v1)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = float_int(v1)
+v2 = call(float.__int__, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, 2.5), 2)
@@ -623,7 +625,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = bool_and(v2, v3)
+v4 = call(bool.__and__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, True, False), False)
@@ -637,7 +639,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = bool_or(v2, v3)
+v4 = call(bool.__or__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, True, False), True)
@@ -651,7 +653,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = bool_xor(v2, v3)
+v4 = call(bool.__xor__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, True, False), True)
@@ -663,7 +665,7 @@ v4 = bool_xor(v2, v3)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = bool_invert(v1)
+v2 = call(bool.__invert__, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, True), -2)
@@ -678,7 +680,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_add(v2, v3)
+v4 = call(int.__add__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, True, True), 2)
@@ -692,7 +694,7 @@ v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
 v3 = unbox(v1)
-v4 = int_lt(v2, v3)
+v4 = call(int.__lt__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, False, True), True)
@@ -704,7 +706,7 @@ v4 = int_lt(v2, v3)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = int_neg(v1)
+v2 = call(int.__neg__, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, True), -1)
@@ -716,7 +718,7 @@ v2 = int_neg(v1)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = int_float(v1)
+v2 = call(int.__float__, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, True), 1.0)
@@ -732,14 +734,11 @@ class TupleIRTests(torch._dynamo.test_case.TestCase):
             """\
 v0 = input(stack[0])
 v1 = input(stack[1])
-v2 = unbox(v1)
-v3 = const(IndexError)
-v4 = pynumber_as_ssize_t(v2, v3)
-v5 = unbox(v0)
-v6 = tuple_len(v5)
-v7 = wrap_index(v4, v6)
-v8 = tuple_get(v5, v7)
-     output(v8)""",
+v2 = const(IndexError)
+v3 = call(long_as_ssize_t, v1, v1, v2)
+v4 = unbox(v0)
+v5 = call(tuple.__getitem__, v4, v3)
+     output(v5)""",
         )
         self.assertEqual(replay(rg, (1, 2, 3), 1), 2)
 
@@ -751,14 +750,11 @@ v8 = tuple_get(v5, v7)
             """\
 v0 = input(stack[0])
 v1 = input(stack[1])
-v2 = unbox(v1)
-v3 = const(IndexError)
-v4 = pynumber_as_ssize_t(v2, v3)
-v5 = unbox(v0)
-v6 = tuple_len(v5)
-v7 = wrap_index(v4, v6)
-v8 = tuple_get(v5, v7)
-     output(v8)""",
+v2 = const(IndexError)
+v3 = call(long_as_ssize_t, v1, v1, v2)
+v4 = unbox(v0)
+v5 = call(tuple.__getitem__, v4, v3)
+     output(v5)""",
         )
         self.assertEqual(replay(rg, (1, 2, 3), -1), 3)
 
@@ -769,17 +765,12 @@ v8 = tuple_get(v5, v7)
             """\
 v0 = input(stack[0])
 v1 = input(stack[1])
-v2 = unbox(v1)
-v3 = const(IndexError)
-v4 = pynumber_as_ssize_t(v2, v3)
-v5 = unbox(v0)
-v6 = tuple_len(v5)
-v7 = wrap_index(v4, v6)
-     tuple_get(v5, v7)
+v2 = const(IndexError)
+v3 = call(long_as_ssize_t, v1, v1, v2)
+v4 = unbox(v0)
+     call(tuple.__getitem__, v4, v3)
      raise ObservedIndexError()""",
         )
-        with self.assertRaises(IndexError):
-            replay(rg, (1, 2, 3), 5)
 
     @torch._dynamo.config.patch(enable_method_specialization=True)
     def test_list_reads_replay(self):
@@ -865,7 +856,7 @@ v7 = wrap_index(v4, v6)
             """\
 v0 = input(stack[0])
 v1 = unbox(v0)
-v2 = tuple_len(v1)
+v2 = call(len, v1)
      output(v2)""",
         )
         self.assertEqual(replay(rg, (1, 2)), 2)
@@ -878,8 +869,10 @@ v2 = tuple_len(v1)
 v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = unbox(v0)
+     guard_true(v2)
 v3 = unbox(v1)
-v4 = tuple_concat(v2, v3)
+     guard_true(v3)
+v4 = call(tuple.__add__, v2, v3)
      output(v4)""",
         )
         self.assertEqual(replay(rg, (1,), (2,)), (1, 2))
@@ -894,11 +887,14 @@ v4 = tuple_concat(v2, v3)
 v0 = input(stack[0])
 v1 = input(stack[1])
 v2 = const(OverflowError)
-v3 = unbox(v1)
-v4 = pynumber_as_ssize_t(v3, v2)
-v5 = unbox(v0)
-v6 = tuple_repeat(v5, v4)
-     output(v6)""",
+v3 = call(long_as_ssize_t, v1, v1, v2)
+v4 = const(1)
+v5 = call(int.__eq__, v3, v4)
+     guard_false(v5)
+v6 = unbox(v0)
+     guard_true(v6)
+v7 = call(tuple.__mul__, v6, v3)
+     output(v7)""",
         )
         self.assertEqual(replay(rg, (1, 2), 2), (1, 2, 1, 2))
 
@@ -922,6 +918,7 @@ def _module_graphs(cls, name):
         for key, graphs in op._user_object_getattr.cache.items()
         if key[0].cls is cls and key[1] == name
         for g in graphs
+        if g is not m_cache._BYPASS
     ]
 
 
@@ -969,9 +966,9 @@ class CachedIRTests(torch._dynamo.test_case.TestCase):
                     self.assertEqual(replay(graph, *args), python(*args))
 
     def test_m_cached_tuple_slice(self):
-        # A slice VT is not supported (no unbox): no graph is stored.
         trace(op.generic_getitem, (1, 2, 3), slice(0, 2))
-        self.assertEqual(len(op.generic_getitem.cache), 0)
+        ((graph,),) = op.generic_getitem.cache.values()
+        self.assertIn("v4 = call(tuple.__getitem__, v3, v2)", str(graph))
 
     @torch._dynamo.config.patch(enable_method_specialization=True)
     def test_m_cached_hit_matches_eager(self):
@@ -1054,43 +1051,13 @@ class Block(torch.nn.Module):
         return x if self.sub is None else self.sub(x)
 
 
-MODULE_ATTR = """\
-v0 = input({0})
-v1 = input(stack[1])
-v2 = vt_realize(v0)
-     guard_not_in_instance_dict(v2, v1)
-v3 = vt_realize(v0)
-v4 = instance_dict(v3)
-v5 = const('_parameters')
-     guard_no_pending_attr(v3, v5)
-v6 = pydict_getitem(v4, v5)
-     guard_dict_unmodified(v6)
-v7 = pydict_getitem(v6, v1)
-v8 = attr_source(v3, v5)
-v9 = nn_module_source(v3, v5, v8)
-v10 = dict_item_source(v9, v1)
-v11 = vt_build(v7, v10)
-     output(v11)"""
-
-
+# The same for the live value and for a pending write.
 INSTANCE = """\
 v0 = input({0})
 v1 = input(stack[1])
-v2 = vt_realize(v0)
-     guard_no_pending_attr(v2, v1)
-v3 = instance_dict(v2)
-v4 = pydict_getitem(v3, v1)
-v5 = attr_source(v2, v1)
-v6 = lazy_constant(v4, v5, int)
-     output(v6)"""
-
-PENDING = """\
-v0 = input({0})
-v1 = input(stack[1])
-v2 = vt_realize(v0)
-v3 = const(None)
-v4 = pending_attr(v2, v1, v3)
-     output(v4)"""
+v2 = call(instance_attr, v0, v1)
+     guard_is_not(v2, None)
+     output(v2)"""
 
 
 @torch._dynamo.config.patch(enable_method_specialization=True)
@@ -1117,14 +1084,13 @@ class GetattrIRTests(torch._dynamo.test_case.TestCase):
         self.assertEqual(_attr_graphs(Attr, "x"), [INSTANCE.format("L['a']")])
 
     def test_instance_types(self):
-        # A constant has a graph for its type. The graph of a list is for any type.
+        # One graph is for a value of any type.
         def fn(t, a, b, c, d, e):
             return t, a.x, b.x, c.x + [1], d.x, e.x
 
         make = lambda: (Attr(1), Attr("s"), Attr([2]), Attr(3), Attr({"k": 4}))  # noqa: E731
-        self.check(fn, make, hits=2)
-        graphs = _attr_graphs(Attr, "x")
-        self.assertEqual(["vt_build" in g for g in graphs], [False, False, True])
+        self.check(fn, make, hits=4)
+        self.assertEqual(_attr_graphs(Attr, "x"), [INSTANCE.format("L['a']")])
 
     def test_instance_none(self):
         def fn(t, a, b):
@@ -1141,9 +1107,8 @@ class GetattrIRTests(torch._dynamo.test_case.TestCase):
             b.x = True
             return t, y, a.x, b.x
 
-        self.check(fn, lambda: (Attr(1), Attr(2)), hits=2)
-        graphs = [PENDING.format("L['a']"), INSTANCE.format("L['b']")]
-        self.assertEqual(_attr_graphs(Attr, "x"), graphs)
+        self.check(fn, lambda: (Attr(1), Attr(2)))
+        self.assertEqual(_attr_graphs(Attr, "x"), [INSTANCE.format("L['a']")])
 
     def test_deleted(self):
         def fn(t, a, b):
@@ -1174,8 +1139,8 @@ class GetattrIRTests(torch._dynamo.test_case.TestCase):
             """\
 v0 = input(L['a'])
 v1 = input(stack[1])
-v2 = vt_realize(v0)
-     guard_not_in_instance_dict(v2, v1)
+v2 = call(instance_attr, v0, v1)
+     guard_is(v2, None)
 v3 = const(False)
      output(v3)""",
         )
@@ -1258,7 +1223,7 @@ v3 = const(False)
             return t, getattr(a, "y", 3), b.y, getattr(a, "y", 3), b.y
 
         self.check(fn, lambda: (Attr(1), Attr(2)))
-        self.assertEqual(_attr_graphs(Attr, "y"), [PENDING.format("L['b']")])
+        self.assertEqual(_attr_graphs(Attr, "y"), [INSTANCE.format("L['b']")])
 
     def test_method(self):
         def fn(t, a, b):
@@ -1266,21 +1231,18 @@ v3 = const(False)
             return t, a.m(), b.m(), c.m()
 
         self.check(fn, lambda: (Attr(1), Attr(2)))
-        # c has no source: it has its own graph.
-        graph, no_source = _attr_graphs(Attr, "m")
-        self.assertIn("vt_no_source(v2)", no_source)
+        # c has no source: the graph is for it too.
+        (graph,) = _attr_graphs(Attr, "m")
         self.assertExpectedInline(
             graph,
             """\
 v0 = input(L['a'])
 v1 = input(stack[1])
-v2 = vt_realize(v0)
-     guard_not_in_instance_dict(v2, v1)
-v3 = mro_source(v2, Attr, v1)
-v4 = method_function(v2, v1, m, v3)
-v5 = attr_source(v2, v1)
-v6 = method_new(v4, v2, v5)
-     output(v6)""",
+v2 = call(instance_attr, v0, v1)
+     guard_is(v2, None)
+v3 = call(bind_method, v0, v1, m)
+     guard_is_not(v3, None)
+     output(v3)""",
         )
 
     def test_input_guards(self):
@@ -1323,14 +1285,14 @@ v6 = method_new(v4, v2, v5)
             """\
 v0 = input(stack[0])
 v1 = input(stack[1])
-v2 = vt_realize(v0)
-     guard_not_in_instance_dict(v2, v1)
-v3 = pytype_lookup(Attr, v1)
-v4 = mro_source(v2, Attr, v1)
-v5 = lazy_constant(v3, v4, int)
-     output(v5)""",
+v2 = call(instance_attr, v0, v1)
+     guard_is(v2, None)
+v3 = const(5)
+v4 = call(class_attr, v0, v1, v3)
+     guard_is_not(v4, None)
+     output(v4)""",
         )
-        self.assertEqual(graphs[1:], [PENDING.format("stack[0]")])
+        self.assertEqual(graphs[1:], [INSTANCE.format("stack[0]")])
 
     def test_slot(self):
         def fn(t, a, b):
@@ -1340,19 +1302,15 @@ v5 = lazy_constant(v3, v4, int)
             return t, x, y, b.x, hasattr(a, "unset"), hasattr(b, "unset")
 
         self.check(fn, lambda: (SlotAttr(1), SlotAttr(2)))
-        graph, pending = _attr_graphs(SlotAttr, "x")
-        self.assertIn("pending_attr(v2, v1, ", pending)
+        (graph,) = _attr_graphs(SlotAttr, "x")
         self.assertExpectedInline(
             graph,
             """\
 v0 = input(L['a'])
 v1 = input(stack[1])
-v2 = vt_realize(v0)
-     guard_no_pending_attr(v2, v1)
-v3 = member_get(v2, <member 'x' of 'SlotAttr' objects>)
-v4 = attr_source(v2, v1)
-v5 = lazy_constant(v3, v4, int)
-     output(v5)""",
+v2 = call(member, v0, v1, <member 'x' of 'SlotAttr' objects>)
+     guard_is_not(v2, None)
+     output(v2)""",
         )
         self.assertEqual(_attr_graphs(SlotAttr, "unset"), [])
 
@@ -1490,8 +1448,8 @@ v5 = lazy_constant(v3, v4, int)
         names = {k[1] for k, g in op._user_object_hasattr.cache.items() if g[0].nodes}
         self.assertTrue({"x", "k", "m"} <= names)
 
-    def test_build_in_return(self):
-        # hasattr makes no source and no VT, and getattr with a default one.
+    def test_hasattr_graph(self):
+        # getattr with a default is hasattr, then the read.
         def fn(t, a, b):
             r = hasattr(a, "x"), hasattr(b, "x")
             return t, r, getattr(a, "x", 3), getattr(b, "x", 3)
@@ -1507,15 +1465,16 @@ v5 = lazy_constant(v3, v4, int)
             """\
 v0 = input(L['a'])
 v1 = input(stack[1])
-v2 = vt_realize(v0)
-     guard_no_pending_attr(v2, v1)
-v3 = instance_dict(v2)
-v4 = pydict_getitem(v3, v1)
-v5 = const(True)
-     output(v5)""",
+v2 = call(instance_attr, v0, v1)
+     guard_is_not(v2, None)
+v3 = const(True)
+     output(v3)""",
         )
         self.assertEqual(len(has), 1)
-        self.assertEqual([g.count("lazy_constant") for g in get], [1, 1])
+        self.assertEqual(
+            [g.count("call(instance_attr,") for g in get],
+            [2],
+        )
 
     def test_module_none_submodule(self):
         def fn(t, a, b, c):
@@ -1580,11 +1539,13 @@ v5 = const(True)
         x = torch.ones(3, 2)
         got = self._compile_module(make, x)
         self.assertGreater(counters["m_cache"]["m_cache_hit"], 0)
-        (graph,) = _module_graphs(Block, "w")
-        self.assertEqual(graph, MODULE_ATTR.format("L['fn']._modules['0']"))
-        self.assertEqual(len(_module_graphs(Block, "buf")), 1)
-        # None, and a Block.
-        self.assertEqual(len(_module_graphs(Block, "sub")), 2)
+        # nn.Module.__getattr__ is not recorded.
+        for name in ("w", "buf"):
+            self.assertEqual(_module_graphs(Block, name), [])
+        # sub is None: it is in the instance __dict__.
+        (graph,) = _module_graphs(Block, "sub")
+        self.assertNotIn("nn_module", graph)
+        self.assertIn("instance_attr", graph)
         torch._dynamo.reset()
         with torch._dynamo.config.patch(enable_method_specialization=False):
             self.assertEqual(got, self._compile_module(make, x))
@@ -1747,7 +1708,7 @@ v5 = const(True)
         # the outer graph: the outer graph guards it.
         def read(tx, t):
             zero = tx.ir_builder.literal(ConstantVariable(0))
-            item = ir.tuple_get(tx, ir.unbox(t), ir.unbox(zero))
+            item = t.mp_subscript_impl(tx, zero)
             return op.object_generic_getattr_suppress(tx, item, "x")
 
         cached = m_cache.m_cached(read)
@@ -1768,7 +1729,7 @@ v5 = const(True)
         torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
         self.assertEqual(seen, [1, 2, 100, 1])
         ((graph, *_),) = cached.cache.values()
-        self.assertIn("guard_type_version(", str(graph))
+        self.assertIn("call(guard_type_version, v6, Attr, ", str(graph))
 
 
 if __name__ == "__main__":

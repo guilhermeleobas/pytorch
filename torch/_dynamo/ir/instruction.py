@@ -1,14 +1,17 @@
-"""The Dynamo IR instructions that are not ops: input, unbox, const, the
-guards, output and raise."""
+"""The Dynamo IR instructions: input, const, unbox, box, call, the guards,
+output and raise."""
 
 from __future__ import annotations
 
-from typing import Any, ClassVar
+import functools
+import types
+from typing import Any, ClassVar, TYPE_CHECKING
 
 from torch._C._dynamo import ir as cir
 
 from .. import variables
 from .node import (
+    _PRIMITIVES,
     format_literal,
     format_operand,
     lower_operands,
@@ -16,6 +19,10 @@ from .node import (
     Node,
     resolve,
 )
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 class Input(Node):
@@ -30,8 +37,54 @@ class Input(Node):
         return f"input({self.name})"
 
 
+class Call(Node):
+    """fn(*args), the one instruction that computes. fn is a function of
+    CPython (int.__add__), or a Python function of Dynamo, which gets the tx
+    first. writes: fn writes to a VT."""
+
+    def __init__(
+        self, fn: Callable[..., Any], *args: object, writes: bool = False
+    ) -> None:
+        self.fn = fn
+        self.args = args
+        self.writes = writes
+
+    def format(self, names: dict[Node, str]) -> str:
+        args = [format_operand(a, names) for a in self.args]
+        return f"call({', '.join([self.fn.__qualname__, *args])})"
+
+    def remap(self, mapping: dict[Node, Any]) -> Node:
+        node = Call(self.fn, *resolve(self.args, mapping), writes=self.writes)
+        node.boxed, node.has_value = self.boxed, self.has_value
+        return node
+
+    def lower(self, slots: dict[Node, int], out: int) -> Any:
+        operands = lower_operands(self.args, slots)
+        return operands and cir.Call(out, *operands, leaf(self.fn))
+
+
+@functools.cache
+def leaf(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """fn as a function of (tx, *args) that records no nodes: a dict calls the
+    __eq__ of its keys, which run slots."""
+    from .builder import paused
+
+    of_dynamo = isinstance(fn, types.FunctionType)
+
+    @functools.wraps(fn)
+    def run(tx: Any, *args: Any) -> Any:
+        if of_dynamo:
+            args = (tx, *args)
+        if tx is None or not tx.ir_builder.enabled:
+            return fn(*args)
+        with paused(tx):
+            return fn(*args)
+
+    return run
+
+
 class Unbox(Node):
-    """The value a VT holds, the value the ops compute on."""
+    """The value a VT holds, the value a call computes on."""
 
     def __init__(self, x: Node) -> None:
         self.x = x
@@ -47,8 +100,10 @@ class Unbox(Node):
 
 
 class Box(Node):
-    """The constant VT of a value: an op that takes a VT on a
-    value an op made."""
+    """The constant VT of a value: a call that takes a VT on
+    a value a call made."""
+
+    boxed = True
 
     def __init__(self, x: Node) -> None:
         self.x = x
@@ -60,35 +115,14 @@ class Box(Node):
         return Box(mapping[self.x])
 
     def lower(self, slots: dict[Node, int], out: int) -> Any:
-        return cir.PyOp(out, [slots[self.x]], [None], _box)
+        return cir.Call(out, [slots[self.x]], [None], _box)
 
 
 def _box(tx: Any, value: Any) -> Any:
-    from .builder import _PRIMITIVES
-
     if type(value) not in _PRIMITIVES:
-        # A list or a tuple an op made: its VT is not a constant.
+        # A list or a tuple a call made: its VT is not a constant.
         raise MissingNodes(f"Dynamo IR: no box for a {type(value).__name__}")
     return variables.ConstantVariable.create(value)
-
-
-class Mutated(Node):
-    """An effect: the VT of x was written. Replay reports it to the tx's side
-    effects (SideEffects.mutation), as the slot did while recording."""
-
-    has_value = False
-
-    def __init__(self, x: Node) -> None:
-        self.x = x
-
-    def format(self, names: dict[Node, str]) -> str:
-        return f"mutated({names[self.x]})"
-
-    def remap(self, mapping: dict[Node, Any]) -> Node:
-        return Mutated(mapping[self.x])
-
-    def lower(self, slots: dict[Node, int], out: int) -> Any:
-        return cir.Mutated(slots[self.x])
 
 
 class Const(Node):
@@ -135,10 +169,6 @@ class Guard(Node):
         return getattr(cir, type(self).__name__)(out, *operands)
 
 
-class GuardType(Guard):
-    name = "guard_type"
-
-
 class GuardTrue(Guard):
     name = "guard_true"
 
@@ -173,7 +203,7 @@ class Output(Node):
 
 
 class Raise(Node):
-    """The graph raised exc_type. An op that raises at replay raises before
+    """The graph raised exc_type. A call that raises at replay raises before
     this node; a slot that raised itself (a TypeError from dispatch) raises
     here."""
 

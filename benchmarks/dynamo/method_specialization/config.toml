@@ -6,7 +6,7 @@ enforce_after = "2026-12-24T00:00:00+00:00"
 worktree = "~/git/pytorch313-worktrees/m-cache-bench"
 build = "pixi run -e pytorch313 pip install -e . -v --no-build-isolation"
 # Remotes that hold PyTorch's own commits.
-upstream_remotes = ["origin", "upstream"]
+upstream_remotes = ["upstream"]
 
 # A label for this machine, saved in each result. The page never mixes machines.
 # Do not use the real host name if the results will be public.
