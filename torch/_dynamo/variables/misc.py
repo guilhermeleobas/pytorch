@@ -1808,10 +1808,16 @@ class CallMethodVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if type(self.obj) is variables.ConstDictVariable and not kwargs:
-            from .object_protocol import call_dict_method
+        if not kwargs and (
+            type(self.obj) is variables.ConstDictVariable
+            or (
+                type(self.obj) is variables.ListVariable
+                and self.method_name == "append"
+            )
+        ):
+            from .object_protocol import call_builtin_method
 
-            return call_dict_method(tx, self.obj, self.method_name, *args)
+            return call_builtin_method(tx, self.obj, self.method_name, *args)
         return self.obj.call_method(tx, self.method_name, args, kwargs)
 
     def reconstruct(self, codegen: "PyCodegen") -> None:

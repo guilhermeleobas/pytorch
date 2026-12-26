@@ -1,4 +1,4 @@
-// The instruction nodes: const, unbox, mutated, raise and the guards.
+// The instruction nodes: const, unbox, raise and the guards.
 
 #include <torch/csrc/dynamo/ir/common.h>
 
@@ -108,34 +108,6 @@ struct Unbox : Node {
   }
 };
 
-// An effect: the VT in slot x was written. Reports it to the tx's side
-// effects (tx.output.side_effects.mutation(vt)).
-struct Mutated : Node {
-  int x;
-  explicit Mutated(int x_) : x(x_) {}
-  bool run(PyObject** slots, PyObject* tx) override {
-    if (tx == Py_None) {
-      PyErr_SetString(
-          missing_nodes, "Dynamo IR: an effect node needs a tx to replay");
-      return false;
-    }
-    PyObject* output = PyObject_GetAttr(tx, str_output);
-    if (output == nullptr) {
-      return false;
-    }
-    PyObject* side_effects = PyObject_GetAttr(output, str_side_effects);
-    Py_DECREF(output);
-    if (side_effects == nullptr) {
-      return false;
-    }
-    PyObject* r =
-        PyObject_CallMethodOneArg(side_effects, str_mutation, slots[x]);
-    Py_DECREF(side_effects);
-    Py_XDECREF(r);
-    return r != nullptr;
-  }
-};
-
 // The raise node: raises exc_type() (exc_type.__new__ if it takes arguments).
 struct Raise : Node {
   py::object exc_type;
@@ -175,17 +147,6 @@ struct Guard : Node {
       PyErr_SetString(guard_failure, name());
     }
     return r == 1;
-  }
-};
-
-// type(x) is t
-struct GuardType : Guard {
-  using Guard::Guard;
-  const char* name() const override {
-    return "guard_type";
-  }
-  int check(PyObject** slots) override {
-    return (PyObject*)Py_TYPE(args[0].get(slots)) == args[1].get(slots);
   }
 };
 
@@ -284,12 +245,9 @@ void init_instructions(py::module& m) {
       .def(py::init<int, int, const py::object&>());
   py::class_<Const, Node, std::shared_ptr<Const>>(m, "Const")
       .def(py::init<int, py::object>());
-  py::class_<Mutated, Node, std::shared_ptr<Mutated>>(m, "Mutated")
-      .def(py::init<int>());
   py::class_<Raise, Node, std::shared_ptr<Raise>>(m, "Raise")
       .def(py::init<py::object>());
   py::class_<Guard, Node, std::shared_ptr<Guard>>(m, "Guard");
-  def_guard<GuardType>(m, "GuardType");
   def_guard<GuardTrue>(m, "GuardTrue");
   def_guard<GuardFalse>(m, "GuardFalse");
   def_guard<GuardEq>(m, "GuardEq");

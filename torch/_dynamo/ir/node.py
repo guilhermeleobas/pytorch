@@ -9,16 +9,18 @@ literal: an object fixed at compile time (a type, a function, an Inline str).
 from __future__ import annotations
 
 import types
-from typing import Any, ClassVar, NoReturn, TYPE_CHECKING
+from typing import Any, NoReturn, TYPE_CHECKING
 
 from torch._C._dynamo import ir as cir
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Sequence
 
 
-# Raised on a path that has no IR ops yet.
+_PRIMITIVES = (type(None), bool, int, float, complex, str, bytes)
+
+# Raised on a path that has no nodes.
 MissingNodes = cir.MissingNodes
 
 
@@ -28,10 +30,10 @@ def unsupported(what: str) -> NoReturn:
 
 class Node:
     """One instruction. has_value is False for an instruction with no result
-    (a guard, a write, a raising op, the output)."""
+    (a guard, a raising call, the output)."""
 
     has_value: bool = True
-    # The value at replay is a VT: an op reads it through an unbox node.
+    # The value at replay is a VT: a call gets its value through an unbox node.
     boxed: bool = False
 
     def format(self, names: dict[Node, str]) -> str:
@@ -108,7 +110,7 @@ def lower_operands(
 
 
 class Unboxed:
-    """ir.unbox(a): an argument of an op, the storage of the VT a. Not the
+    """ir.unbox(a): an argument of ir.call, the storage of the VT a. Not the
     storage itself: the builder finds the node of a by its identity, and
     Python shares small ints. A value that is not a VT stays as it is."""
 
@@ -116,79 +118,6 @@ class Unboxed:
 
     def __init__(self, a: object) -> None:
         self.a = a
-
-
-class _OpMeta(type):
-    def __call__(cls, tx: Any, *args: Any, **kwargs: Any) -> Any:
-        """op(tx, *args): compute the op on the args, record it with
-        tx.ir_builder and give the result (IRBuilder.call)."""
-        return tx.ir_builder.call(cls, args, kwargs)
-
-    def node(cls, *args: object, **kwargs: object) -> Any:
-        """A node of this op on the operands: no compute, no record."""
-        return super().__call__(*args, **kwargs)
-
-
-class OpNode(Node, metaclass=_OpMeta):
-    """`fn(tx, *args, **kwargs)` on the values of the operands. @op makes a
-    subclass for each op, with fn and name. ir.tuple_len(tx, t) computes and
-    records; ir.tuple_len.node(t) only makes the node."""
-
-    fn: ClassVar[Callable[..., Any]]
-    name: ClassVar[str]
-    # Only makes a source or a VT: RecordGraph.sink_builds moves it to the end.
-    build: ClassVar[bool]
-
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        self.args = args
-        self.kwargs = kwargs
-        self.has_value = True
-
-    def format(self, names: dict[Node, str]) -> str:
-        args = [format_operand(a, names) for a in self.args]
-        args += [f"{k}={format_operand(v, names)}" for k, v in self.kwargs.items()]
-        return f"{self.name}({', '.join(args)})"
-
-    def lower(self, slots: dict[Node, int], out: int) -> Any:
-        operands = lower_operands(self.args, slots)
-        if self.kwargs or operands is None:
-            return None
-        node = cir.CallOp if isinstance(self.fn, cir.COp) else cir.PyOp
-        return node(out, *operands, self.fn)
-
-    def remap(self, mapping: dict[Node, Any]) -> Node:
-        kwargs = {k: resolve(v, mapping) for k, v in self.kwargs.items()}
-        node = type(self).node(*resolve(self.args, mapping), **kwargs)
-        node.has_value = self.has_value
-        node.boxed = self.boxed
-        return node
-
-
-def op(
-    fn: Callable[..., Any] | None = None,
-    *,
-    name: str | None = None,
-    build: bool = False,
-) -> Any:
-    """@op or @op(name=...): make fn an OpNode subclass. fn takes the tx first,
-    and gives a value, or None for a write. ir.tuple_len(tx, ir.unbox(t))
-    computes and records it; ir.tuple_len.fn(tx, t) only computes. An op gets
-    each argument as the call gives it: ir.unbox(vt) is the storage of vt, and
-    vt is the VT itself (the value a write stores in a list). fn can be a C op
-    (cir.COp): record time calls it, and replay runs it in a CallOp node."""
-
-    def make(f: Callable[..., Any]) -> type[OpNode]:
-        n = name or (f.name if isinstance(f, cir.COp) else f.__name__)
-        cls_name = "".join(p.capitalize() for p in n.split("_"))
-        ns = {
-            "fn": staticmethod(f),
-            "name": n,
-            "build": build,
-            "__doc__": f.__doc__,
-        }
-        return _OpMeta(cls_name, (OpNode,), ns)
-
-    return make if fn is None else make(fn)
 
 
 def operands(node: Node) -> list[Node]:
@@ -201,11 +130,6 @@ def operands(node: Node) -> list[Node]:
             for i in a:
                 visit(i)
 
-    for attr in ("args", "nodes"):
-        for a in getattr(node, attr, ()):
-            visit(a)
-    for attr in ("x", "y"):
-        visit(getattr(node, attr, None))
-    for v in getattr(node, "kwargs", {}).values():
-        visit(v)
+    visit(getattr(node, "args", ()))
+    visit(getattr(node, "x", None))
     return found

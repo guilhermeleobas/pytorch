@@ -16,10 +16,11 @@ from torch._subclasses.fake_tensor import maybe_get_fake_constant
 from .. import config, graph_break_hints
 from ..bytecode_transformation import create_build_tuple, create_call_function
 from ..exc import raise_observed_exception, raise_type_error, unimplemented
-from ..ir import ir
+from ..ir import ir, leaves
 from ..utils import (
     check_positional,
     get_fake_value,
+    istype,
     iter_contains,
     no_keywords,
     set_example_value,
@@ -112,48 +113,31 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
         # tuplesubscript: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L783-L826
-        if not config.enable_method_specialization:
-            # tuplesubscript: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L783-L826
-            # The message names the C type, not a subclass (torch.Size()[5] says
-            # "tuple index out of range").
-            if pyindex_check(maybe_get_python_type(arg)):
-                index = pynumber_as_ssize_t(tx, arg).as_python_constant()
-                try:
-                    return self.items[index]
-                except IndexError:
-                    raise_observed_exception(
-                        IndexError, tx, args=["tuple index out of range"]
-                    )
-            elif pyslice_check(arg):
-                index = arg.as_index_slice(tx)
-                if index.step == 0:
-                    raise_observed_exception(
-                        ValueError, tx, args=["slice step cannot be zero"]
-                    )
-                # Slicing a tuple gives a new local, not sourced from self.
-                mutation_type = ValueMutationNew() if self.mutation_type else None
-                return self._new_tuple(self.items[index], mutation_type=mutation_type)
-            else:
-                raise_type_error(
-                    tx,
-                    f"{self.python_type_name()} indices must be integers or slices, "
-                    f"not {arg.python_type_name()}",
-                )
+        # The message names the C type, not a subclass (torch.Size()[5] says
+        # "tuple index out of range").
         if pyindex_check(maybe_get_python_type(arg)):
-            i = pynumber_as_ssize_t(tx, arg)
-            return self.sq_item_impl(
-                tx,
-                ir.wrap_index(
-                    tx, ir.unbox(i), ir.unbox(ir.tuple_len(tx, ir.unbox(self)))
-                ),
-            )
-        if not pyslice_check(arg):
+            index = pynumber_as_ssize_t(tx, arg).as_python_constant()
+            try:
+                return self.items[index]
+            except IndexError:
+                raise_observed_exception(
+                    IndexError, tx, args=["tuple index out of range"]
+                )
+        elif pyslice_check(arg):
+            index = arg.as_index_slice(tx)
+            if index.step == 0:
+                raise_observed_exception(
+                    ValueError, tx, args=["slice step cannot be zero"]
+                )
+            # Slicing a tuple gives a new local, not sourced from self.
+            mutation_type = ValueMutationNew() if self.mutation_type else None
+            return self._new_tuple(self.items[index], mutation_type=mutation_type)
+        else:
             raise_type_error(
                 tx,
-                f"tuple indices must be integers or slices, not {arg.python_type_name()}",
+                f"{self.python_type_name()} indices must be integers or slices, "
+                f"not {arg.python_type_name()}",
             )
-        items = ir.tuple_slice(tx, ir.unbox(self), ir.unbox(arg))
-        return TupleVariable(items, mutation_type=ValueMutationNew())
 
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
@@ -161,9 +145,7 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         return list(self.items)
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if config.enable_method_specialization:
-            return ir.tuple_len(tx, ir.unbox(self))
-        return VariableTracker.build(tx, len(self.items))
+        return ir.call(tx, len, ir.unbox(self))
 
     mp_length_impl = sq_length_impl
 
@@ -179,33 +161,35 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
     call_tree_map_with_path_branch = _seq_tree_map_with_path_branch
 
     def mp_subscript_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        key: VariableTracker,
+        self, tx: "InstructionTranslatorBase", key: VariableTracker
     ) -> VariableTracker:
-        return self.getitem_const(tx, key)
+        # tuplesubscript: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L783-L826
+        if type(self) is not TupleVariable:
+            return self.getitem_const(tx, key)
+        if pyindex_check(maybe_get_python_type(key)):
+            i = pynumber_as_ssize_t(tx, key)
+            return ir.call(tx, tuple.__getitem__, ir.unbox(self), ir.unbox(i))
+        if pyslice_check(key):
+            s = ir.call(tx, leaves.index_slice, key)
+            items = ir.call(tx, tuple.__getitem__, ir.unbox(self), s)
+            mutation_type = ValueMutationNew() if self.mutation_type else None
+            return TupleVariable(items, mutation_type=mutation_type)
+        raise_type_error(
+            tx,
+            f"tuple indices must be integers or slices, not {key.python_type_name()}",
+        )
 
     def sq_item_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        key: VariableTracker,
+        self, tx: "InstructionTranslatorBase", key: VariableTracker
     ) -> VariableTracker:
         # tupleitem: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L421-L430
-        if config.enable_method_specialization:
-            return ir.tuple_get(tx, ir.unbox(self), ir.unbox(key))
-        # No negative index here: tuplesubscript adds the length first.
-        i = key.as_python_constant()
-        if not 0 <= i < len(self.items):
-            raise_observed_exception(IndexError, tx, args=["tuple index out of range"])
-        return self.items[i]
+        return ir.call(tx, leaves.tuple_item, ir.unbox(self), ir.unbox(key))
 
     def sq_repeat_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        count: VariableTracker,
+        self, tx: "InstructionTranslatorBase", count: VariableTracker
     ) -> VariableTracker:
         # tuplerepeat: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L488-L536
-        if not config.enable_method_specialization:
+        if type(self) is not TupleVariable:
             # tuplerepeat: an exact tuple returns itself for n == 1 or when empty.
             n = count.as_python_constant()
             if pytuple_checkexact(self) and (n == 1 or not self.items):
@@ -215,8 +199,12 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
             except (MemoryError, OverflowError) as e:
                 raise_observed_exception(type(e), tx, args=list(e.args))
             return self._new_tuple(new_items)
-        items = ir.tuple_repeat(tx, ir.unbox(self), ir.unbox(count))
-        return TupleVariable(items, mutation_type=ValueMutationNew())
+        if ir.is_true(tx, ir.call(tx, int.__eq__, ir.unbox(count), 1)):
+            return self
+        if not ir.is_true(tx, ir.unbox(self)):
+            return self
+        items = ir.call(tx, tuple.__mul__, ir.unbox(self), ir.unbox(count))
+        return TupleVariable(items)
 
     def tuple_index(
         self,
@@ -323,26 +311,25 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         self,
         tx: "InstructionTranslatorBase",
         other: VariableTracker,
-    ):
+    ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L441-L486 (tuple_concat)
-        if config.enable_method_specialization:
-            items = ir.tuple_concat(tx, ir.unbox(self), ir.unbox(other))
-            return TupleVariable(items, mutation_type=ValueMutationNew())
-
-        if len(self.items) == 0 and pytuple_checkexact(other):
-            return other
-
         if not pytuple_check(other):
             raise_type_error(
                 tx,
                 f"can only concatenate tuple (not '{other.python_type_name()}') to tuple",
             )
-
-        right = tuple(unpack_iterable(tx, other))
-        if not right and pytuple_checkexact(self):
+        exact = pytuple_checkexact(other)
+        if exact and not ir.is_true(tx, ir.unbox(self)):
+            return other
+        if istype(other.realize(), TupleVariable):
+            right = ir.unbox(other)
+        else:
+            tx.ir_builder.unsupported("a tuple subclass")
+            right = tuple(unpack_iterable(tx, other))
+        if pytuple_checkexact(self) and not ir.is_true(tx, right):
             return self
-
-        return TupleVariable(self.items + right, mutation_type=ValueMutationNew())
+        items = ir.call(tx, tuple.__add__, ir.unbox(self), right)
+        return TupleVariable(items, mutation_type=ValueMutationNew())
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:
         # CPython tuplehash: https://github.com/python/cpython/blob/e76aa128fe/Objects/tupleobject.c#L321

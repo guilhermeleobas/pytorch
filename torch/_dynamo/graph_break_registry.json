@@ -2191,6 +2191,15 @@
     {
       "Gb_type": "UnspecializedNNModuleVariable missing method",
       "Context": "call_method: {self} {name} {args} {kwargs}",
+      "Explanation": "Dynamo does not support tracing method {name} of nn.Module {self.value}",
+      "Hints": [
+        "Dynamo does not really define unspecialized nn.Module very well.",
+        "This graph break may be difficult to debug. Please report an issue to PyTorch for assistance."
+      ]
+    },
+    {
+      "Gb_type": "UnspecializedNNModuleVariable missing method",
+      "Context": "call_method: {self} {name} {args} {kwargs}",
       "Explanation": "Dynamo does not support tracing method {name} of nn.Module {py_value}",
       "Hints": [
         "Dynamo does not really define unspecialized nn.Module very well.",

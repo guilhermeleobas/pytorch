@@ -3,29 +3,23 @@
 With TORCH_LOGS=+dynamo_ir, @m_cached (cache.py) logs each graph it records
 and stores, as in the Dynamo IR design doc:
 
-    v0 = input(L['t'])
-    v1 = input(L['i'])
-         guard_type(v0, tuple)
-         guard_type(v1, int)
-    v2 = const(IndexError)
-    v3 = pynumber_as_ssize_t(v1, v2)
-    v4 = tuple_get(v0, v3)
+    v0 = input(stack[0])
+    v1 = input(stack[1])
+    v2 = unbox(v0)
+    v3 = unbox(v1)
+    v4 = call(int.__add__, v2, v3)
          output(v4)
 
-The nodes are in node.py (Node, OpNode, @op) and instruction.py (input, const,
-guards, output, raise); the ops are in ir.py. A node that makes a value is the
-value; the names v0, v1, ... are given only when the graph is printed. A value
-is tracked by its identity, so a primitive (an int, a str) is not tracked: it
-is a const node each time it is an operand.
+The nodes are in instruction.py: input, const, unbox, box, call, the guards,
+output and raise. A new slot or type adds a Python function to call, not an
+instruction. A node that makes a value is the value; the names v0, v1, ... are
+given only when the graph is printed. A value is tracked by its identity, so a
+primitive (an int, a str) is not tracked: it is a const node each time it is an
+operand.
 
-- An op (an OpNode subclass) names a Python operation on plain values:
-  tuple_get(t, i) is t[i]. ir.tuple_get.fn(tx, t, i) only computes;
-  ir.tuple_get(tx, unbox(t), unbox(i)) computes and records.
-- tx.ir_builder (builder.py) records. It is a disabled IRBuilder, which records nothing,
-  except while record() runs a bytecode instruction:
-  - call(op, args, kwargs) computes the op and appends its node.
-  - emit(op, args, kwargs, out=vt) appends the node of a result the slot
-    already has.
+- tx.ir_builder (builder.py) records. It is a disabled IRBuilder, which records
+  nothing, except while record() runs a function:
+  - call(fn, args) computes fn and appends its node.
   - guard(g, *args) appends a guard node: a decision the slot made on a
     traced value.
 - RecordGraph.compile() gives the Program of the graph: program(tx, *values)
@@ -39,8 +33,7 @@ from typing import TYPE_CHECKING
 
 from torch._C._dynamo import ir as cir
 
-from .instruction import Input, Mutated, Output
-from .node import operands, OpNode
+from .instruction import Input, Output
 
 
 if TYPE_CHECKING:
@@ -61,28 +54,6 @@ class RecordGraph:
     @property
     def inputs(self) -> list[Input]:
         return [n for n in self.nodes if isinstance(n, Input)]
-
-    def sink_builds(self) -> None:
-        """Make the sources and VTs in the return: move each build op to just
-        before its first use by another node, and drop the ones with no use
-        (the VT of a.x in hasattr(a, "x")). A build does not move past a write."""
-        if any(isinstance(n, Mutated) for n in self.nodes):
-            return
-        nodes, self.nodes = self.nodes, []
-        builds: set[Node] = set()
-
-        def place(node: Node) -> None:
-            for a in operands(node):
-                if a in builds:
-                    builds.remove(a)
-                    place(a)
-            self.nodes.append(node)
-
-        for node in nodes:
-            if isinstance(node, OpNode) and node.build:
-                builds.add(node)
-            else:
-                place(node)
 
     def compile(self) -> cir.Program | None:
         """The graph as a Program: program(tx, *values) runs the nodes on values,

@@ -4,6 +4,8 @@ RecordGraph (recordgraph.py) while the instruction runs."""
 from __future__ import annotations
 
 import contextlib
+import os
+import types
 import weakref
 from types import NoneType
 from typing import Any, TYPE_CHECKING
@@ -14,20 +16,21 @@ from .. import config, variables
 from ..exc import raise_observed_exception
 from .instruction import (
     Box,
+    Call,
     Const,
     Guard,
     GuardEq,
     GuardFalse,
     GuardIs,
+    GuardIsNot,
     GuardTrue,
-    GuardType,
     Input,
-    Mutated,
+    leaf,
     Output,
     Raise,
     Unbox,
 )
-from .node import MissingNodes, Node, operands, OpNode, Unboxed, unsupported
+from .node import _PRIMITIVES, MissingNodes, Node, operands, Unboxed, unsupported
 from .recordgraph import RecordGraph
 
 
@@ -63,12 +66,15 @@ class IRBuilder(cir.BuilderFlags):
         self.keep: list[object] = []
         self.guards: set[tuple[Any, ...]] = set()
         self.guarded_classes: set[Node] = set()
+        self.typed: set[Node] = set()
         # The unbox node of each boxed node, made on its first read.
         self.unboxed: dict[Node, Node] = {}
+        # The box node of each node that is not boxed.
+        self.boxes: dict[Node, Node] = {}
         # Lazy inputs, bound to their VT when the slot realizes them.
         self.lazy: list[tuple[VariableTracker, Node]] = []
         # Strict: a VT with no node is not turned into a constant, because
-        # code that is not an op made it from values the graph does not
+        # code with no node made it from values the graph does not
         # compute. Only the VTs in literals (IRBuilder.literal) are.
         self.strict = False
         # Record in the frames that the slot inlines too (a user
@@ -76,8 +82,11 @@ class IRBuilder(cir.BuilderFlags):
         self.inlines = False
         # The last AttributeError is for a name that the nodes show is missing.
         self.missing = False
-        # An op wrote to a VT: the slot cannot run again.
+        # A call reported a write. The next call is the write.
+        self.writing = False
+        # A call wrote to a VT: the slot cannot run again.
         self.wrote = False
+        self.stopped = False
         self.literals: set[int] = set()
         for i, vt in enumerate(inputs):
             source = getattr(vt, "source", None)
@@ -89,7 +98,7 @@ class IRBuilder(cir.BuilderFlags):
         self.graph.append(node)
         first = self.lookup(vt)
         if first is not None:
-            # The same object in two inputs (x + x): the ops use the first
+            # The same object in two inputs (x + x): the calls use the first
             # node, so replay must check the aliasing.
             self.graph.append(GuardIs(node, first))
             return node
@@ -112,8 +121,7 @@ class IRBuilder(cir.BuilderFlags):
     def lookup(self, a: object) -> Node | None:
         node = self.ids.get(id(a))
         if node is None:
-            # A VT made around an op result (a TupleVariable of tuple_slice's
-            # tuple) has the result's node.
+            # A VT made around the storage of another has its node.
             storage = _storage(a)
             if storage is not None:
                 node = self.ids.get(id(storage))
@@ -140,10 +148,11 @@ class IRBuilder(cir.BuilderFlags):
         return node
 
     def operand(self, a: object) -> object:
-        """The operand of an op on the argument a: for unbox(vt), the node of
+        """The operand of a call on the argument a: for unbox(vt), the node of
         its storage; for a VT, its node, or a box node on the node of its
         value."""
         if type(a) is Unboxed:
+            self.guard_result(a.a)
             return self.unbox(self.source(a.a))
         node = self.source(a)
         if not issubclass(type(a), variables.VariableTracker):
@@ -155,27 +164,11 @@ class IRBuilder(cir.BuilderFlags):
     def _boxed(self, node: Node) -> Node:
         if node.boxed:
             return node
-        box = Box(node)
-        box.boxed = True
-        self.graph.append(box)
+        box = self.boxes.get(node)
+        if box is None:
+            box = self.boxes[node] = Box(node)
+            self.graph.append(box)
         return box
-
-    def mutated(self, vt: object) -> None:
-        """The effect node of a write to vt (the slot reports the write to
-        SideEffects itself)."""
-        if not self.enabled:
-            return
-        node = self.source(vt)
-        if not isinstance(node, Node) or not node.boxed:
-            unsupported(f"Dynamo IR: a write to a {type(vt).__name__} with no node")
-        self.graph.append(Mutated(node))
-        self.wrote = True
-
-    def not_an_op(self, vt: object) -> None:
-        """Code that is not an op writes to vt: a replay would drop the write."""
-        self.effect(f"a write to a {type(vt).__name__}")
-        if self.enabled:
-            raise AssertionError(f"Dynamo IR: {type(vt).__name__} write is not an op")
 
     def literal(self, vt: VariableTracker) -> VariableTracker:
         """Mark vt, a constant the code makes with the same value for every
@@ -197,50 +190,52 @@ class IRBuilder(cir.BuilderFlags):
         """fold() for x is y. The type of x decides x is None."""
         for x, y in (args, args[::-1]):
             if self.inlines and id(y) in self.literals and y.is_constant_none():
-                node = self._value_node(x)
-                if node is not None:
-                    self.graph.append(GuardType(node, x.python_type()))
+                if isinstance(self.lookup(x), Call):
+                    self.guard_result(x)
                     return self.literal(out)
         return self.fold(args, out)
 
-    def _value_node(self, vt: VariableTracker) -> Node | None:
-        """The node of the plain value of vt, an attribute that was read."""
-        from . import ir
-
+    def guard_result(self, vt: object) -> None:
+        """Guard the Python type of vt, the result of a call: the next slot was
+        picked by it. The type of an input is in the @m_cached key."""
         node = self.lookup(vt)
-        if isinstance(node, (ir.vt_build, ir.lazy_constant)):
-            return node.args[0]  # type: ignore[return-value]
-        return None if node is None or node.boxed else node
+        if not isinstance(node, Call) or not node.boxed or node in self.typed:
+            return
+        from . import leaves
+
+        self.typed.add(node)
+        ty = Call(leaves.python_type, node)
+        self.graph.append(ty)
+        self.graph.append(GuardIs(ty, vt.python_type()))  # type: ignore[attr-defined]
 
     def pin(self, vt: VariableTracker) -> None:
         """The code uses the value of vt at compile time (an attribute name)."""
         if not self.inlines or id(vt) in self.literals:
             return
         if self.lookup(vt) is None:
-            unsupported(f"a {type(vt).__name__} no op made")
+            return self.unsupported(f"a {type(vt).__name__} no call made")
         self.guard(GuardEq, vt, plain(vt))
 
     def branch(self, vt: VariableTracker) -> None:
         """An inlined frame jumps on vt."""
         if not self.inlines or id(vt) in self.literals:
             return
-        node = self._value_node(vt)
+        self.guard_result(vt)
+        node = self.unbox(self.lookup(vt))
         if node is None or type(value := plain(vt)) not in _PRIMITIVES:
-            unsupported(f"a jump on a {type(vt).__name__}")
+            return self.unsupported(f"a jump on a {type(vt).__name__}")
         self.graph.append((GuardTrue if value else GuardFalse)(node))
+
+    def guard_branch(self, vt: VariableTracker, value: bool) -> None:
+        node = self.unbox(self.source(vt))
+        if isinstance(node, Node):
+            self.graph.append((GuardTrue if value else GuardFalse)(node))
 
     def effect(self, what: str) -> None:
         """An inlined frame is about to do what has no node. Stop before it: fn
         runs again."""
         if self.inlines:
-            unsupported(what)
-
-    def built_from(self, vt: VariableTracker) -> Node | None:
-        """The node of the plain value that vt was built from."""
-        from . import ir
-
-        node = self.lookup(vt)
-        return node.args[0] if isinstance(node, ir.vt_build) else None  # type: ignore[return-value]
+            self.unsupported(what)
 
     def source(self, a: object) -> object:
         """The node of a. A primitive gets a const node; another value no node
@@ -253,14 +248,14 @@ class IRBuilder(cir.BuilderFlags):
             and issubclass(type(a), variables.VariableTracker)
             and id(a) not in self.literals
         ):
-            unsupported(f"Dynamo IR: a {type(a).__name__} no op made")
+            unsupported(f"Dynamo IR: a {type(a).__name__} no call made")
         if issubclass(type(a), variables.SliceVariable) and any(
             self.lookup(i) is not None
             for i in a.items  # type: ignore[attr-defined]
         ):
             # A slice literal would fix values the graph computes.
             unsupported("Dynamo IR: a slice of values with nodes")
-        # A constant VT no op made (an unmigrated slot's result): its value.
+        # A constant VT no call made: its value.
         a = plain(a)
         if type(a) in _PRIMITIVES or _is_exception_type(a):
             node = Const(a)
@@ -270,17 +265,6 @@ class IRBuilder(cir.BuilderFlags):
             # The items of a tensor_call argument.
             return type(a)(self.source(i) for i in a)  # type: ignore[attr-defined]
         return a
-
-    def _node(
-        self,
-        op: type[OpNode],
-        args: Sequence[object],
-        kwargs: dict[str, object],
-    ) -> OpNode:
-        return op.node(
-            *(self.operand(a) for a in args),
-            **{k: self.operand(v) for k, v in kwargs.items()},
-        )
 
     def _append(self, node: Node, out: Any) -> Any:
         """Append node, with out as its value unless it is None. Gives the
@@ -292,32 +276,20 @@ class IRBuilder(cir.BuilderFlags):
         self.graph.append(node)
         return out
 
-    def emit(
-        self,
-        op: type[OpNode],
-        args: Sequence[object],
-        kwargs: dict[str, object],
-        out: Any = None,
-        boxed: bool = False,
-    ) -> Any:
-        """Record `out = op(*args, **kwargs)` without running op: out is the
-        result the slot already has. Use the value it gives, not out. boxed:
-        op gives a VT, not a plain value."""
-        if not self.enabled:
-            return out
-        node = self._node(op, args, kwargs)
-        if boxed:
-            node.boxed = True
-        return self._append(node, out)
-
-    def step(self, op: type[OpNode], *args: object, boxed: bool = False) -> Node:
-        """Append op for a value the slot does not hold as a VT, and give its
-        node, to use as an operand. Such a value cannot be found by identity:
-        Python shares small ints."""
-        node = self._node(op, args, {})
-        node.boxed = boxed
-        self.graph.append(node)
-        return node
+    def has_nodes(self, inputs: Sequence[object]) -> bool:
+        """Each VT that a call takes has a node or is a literal. If not, nothing
+        checks its type, also when no node reads it: the recording stops."""
+        for vt in inputs:
+            if (
+                self.strict
+                and issubclass(type(vt), variables.VariableTracker)
+                and self.lookup(vt) is None
+                and id(vt) not in self.literals
+            ):
+                # Not unsupported(): the call has run, so do not run it again.
+                self.stop()
+                return False
+        return True
 
     def guard_class(self, vt: VariableTracker) -> None:
         """Guard the class of a user object the graph computes. The class of an
@@ -325,12 +297,13 @@ class IRBuilder(cir.BuilderFlags):
         node = self.lookup(vt)
         if node is None or isinstance(node, Input) or node in self.guarded_classes:
             return
-        from . import cache, ir
+        from . import leaves
 
         self.guarded_classes.add(node)
         cls = vt.python_type()
-        args = (vt, cls, cache.type_version(cls))
-        self.emit(ir.guard_type_version, args, {})
+        guard = Call(leaves.guard_type_version, node, cls, cir.type_version(cls))
+        guard.has_value = False
+        self.graph.append(guard)
 
     def splice(
         self,
@@ -343,11 +316,15 @@ class IRBuilder(cir.BuilderFlags):
         the copied output. Use the value it gives, not out. The raise node of
         a call that raised is not copied: record() appends it if the exception
         ends the outer recording."""
-        self.wrote |= any(isinstance(n, Mutated) for n in graph.nodes)
+        self.wrote |= any(isinstance(n, Call) and n.writes for n in graph.nodes)
+        if not self.has_nodes(inputs):
+            return out
         for vt in inputs:
             # The graph is for the class in its key.
             if issubclass(type(vt), variables.UserDefinedObjectVariable):
                 self.guard_class(vt)
+            else:
+                self.guard_result(vt)
         # An input no node reads (an op name the call takes) gets no node here.
         used = {
             id(a)
@@ -361,6 +338,8 @@ class IRBuilder(cir.BuilderFlags):
         for node in graph.nodes:
             if isinstance(node, Unbox):
                 mapping[node] = self.unbox(mapping[node.x])
+            elif isinstance(node, Box):
+                mapping[node] = self._boxed(mapping[node.x])
             elif isinstance(node, Output):
                 target = mapping.get(node.x)  # type: ignore[arg-type]
                 # An out that is an input (a.me is a): the input's node is not
@@ -374,9 +353,9 @@ class IRBuilder(cir.BuilderFlags):
                     self._bind(out, target)
             elif not isinstance(node, (Input, Raise)):
                 copy = mapping[node] = node.remap(mapping)
-                if isinstance(copy, OpNode):
-                    # An operand the op takes as a VT: the outer node may be a
-                    # value (an op result), where the inner one was an input.
+                if isinstance(node, Call) and isinstance(copy, Call):
+                    # An operand the call takes as a VT: the outer node may be
+                    # a value, where the inner one was an input.
                     copy.args = tuple(
                         self._boxed(a)
                         if isinstance(a, Node) and getattr(inner, "boxed", False)
@@ -387,39 +366,55 @@ class IRBuilder(cir.BuilderFlags):
         return out
 
     def call(
-        self,
-        op: type[OpNode],
-        args: Sequence[object],
-        kwargs: dict[str, object],
+        self, fn: Callable[..., Any], args: Sequence[object], writes: bool = False
     ) -> Any:
-        """Run op on the plain values of the VTs and record it. A primitive
-        result is given as its VT (VariableTracker.build), which gets the
-        node; other results are given as they are. An exception the op raises
-        is raised as an observed exception, which user code can catch."""
-        node = self._node(op, args, kwargs) if self.enabled else None
-        # Not in the try: a VT with no unbox is a Dynamo error, not an exception
-        # of the user's program.
-        values = [_argument(a) for a in args]
-        kwvalues = {k: _argument(v) for k, v in kwargs.items()}
-        try:
-            result = op.fn(self._tx(), *values, **kwvalues)
-        except MissingNodes:
-            raise
-        except Exception as e:
-            _log_op_error(op, args, e)  # TEMP experiment
-            if node is not None:
-                # A raising op is a node too: replay must raise at the same op.
-                self._append(node, None)
-            raise_observed_exception(type(e), self._tx(), args=list(e.args))
-        if node is None:
-            return self._build(result)
-        node.boxed = isinstance(result, variables.VariableTracker)
-        return self._append(node, self._build(result))
+        """ir.call: run the leaf fn on args and record it. It can give a VT or
+        None, and a Dynamo leaf raises its own exceptions. writes: fn writes to
+        a VT and reports it to SideEffects."""
+        from . import leaves
 
-    def _build(self, result: Any) -> Any:
-        if result is None or type(result) not in _PRIMITIVES:
-            return result
-        return variables.VariableTracker.build(self._tx(), result)
+        node = None
+        if self.enabled:
+            try:
+                node = Call(fn, *(self.operand(a) for a in args), writes=writes)
+            except MissingNodes:
+                if not self.wrote:
+                    raise
+                self.stop()
+        if self.writing:
+            self.wrote = self.enabled
+        if writes:
+            self.effect(f"a write by {fn.__qualname__}")
+            if fn is leaves.record_write:
+                self.writing = True
+            else:
+                self.wrote = self.enabled
+        values = [_argument(a) for a in args]
+        try:
+            result = leaf(fn)(self._tx(), *values)
+        except Exception as e:
+            if node is not None:
+                self._append(node, None)
+            if isinstance(fn, types.FunctionType):
+                raise
+            raise_observed_exception(type(e), self._tx(), args=list(e.args))
+        if node is not None and _returns_none(fn):
+            self._append(node, None)
+            return None
+        if node is not None and result is None and isinstance(fn, types.FunctionType):
+            # A Dynamo leaf that found nothing: the slot goes another way.
+            self.graph.append(node)
+            self.graph.append(GuardIs(node, None))
+            return None
+        is_vt = issubclass(type(result), variables.VariableTracker)
+        out = as_result(fn, result)
+        if node is None or result is NotImplemented:
+            return out
+        node.boxed = is_vt
+        out = self._append(node, out)
+        if is_vt and isinstance(fn, types.FunctionType):
+            self.graph.append(GuardIsNot(node, None))
+        return out
 
     def _tx(self) -> InstructionTranslatorBase:
         tx = self.tx_ref()
@@ -446,39 +441,23 @@ class IRBuilder(cir.BuilderFlags):
             self.graph.append(g(*operands))
 
     def unsupported(self, what: str) -> None:
-        if self.enabled:
+        """The slot is about to do what has no nodes. It runs again with no
+        recording or, after a write, goes on with none."""
+        if self.wrote:
+            self.stop()
+        elif self.enabled:
             unsupported(what)
+
+    def stop(self) -> None:
+        """Record no more, and do not store the graph."""
+        self.enabled = self.inlines = False
+        self.stopped = True
 
     def output(self, vt: VariableTracker) -> None:
         node = self.lookup(vt)
         if node is None and id(vt) in self.literals:
             node = self.source(vt)
-        elif self.wrote and vt is variables.constant.CONSTANT_VARIABLE_NONE:
-            # A store's None. Another constant no op made may come from a read
-            # that is not an op: no node, so the graph is not stored.
-            node = self.source(self.literal(vt))
         self.graph.append(Output(node if node is not None else vt))
-
-
-def _log_op_error(op: Any, args: Sequence[object], e: BaseException) -> None:
-    """TEMP experiment: with TORCH_DYNAMO_IR_OP_ERRORS=<file>, append the op,
-    its operand VT types and the exception to file."""
-    import json
-    import os
-
-    path = os.environ.get("TORCH_DYNAMO_IR_OP_ERRORS")
-    if path:
-        with open(path, "a") as f:
-            row = {
-                "op": op.__name__,
-                "args": [type(a).__name__ for a in args],
-                "exc": type(e).__name__,
-                "msg": str(e)[:160],
-            }
-            f.write(json.dumps(row) + "\n")
-
-
-_PRIMITIVES = (type(None), bool, int, float, complex, str, bytes)
 
 
 def _is_exception_type(a: object) -> bool:
@@ -486,7 +465,7 @@ def _is_exception_type(a: object) -> bool:
 
 
 def _storage(obj: object) -> object | None:
-    """The plain value a VT keeps its contents in: the value the ops run on."""
+    """The plain value a VT keeps its contents in: the value the calls run on."""
     # issubclass: isinstance would realize a lazy VT.
     t = type(obj)
     if issubclass(t, variables.TupleVariable) or t is variables.ListVariable:
@@ -510,13 +489,39 @@ def _unshared(out: Any) -> Any:
     return out
 
 
+def _returns_none(fn: Any) -> bool:
+    """fn is a Dynamo leaf with no result (record_write): None is not a miss."""
+    return (
+        isinstance(fn, types.FunctionType)
+        and fn.__annotations__.get("return") == "None"
+    )
+
+
+VALUES = frozenset((bool, int, float, complex, str, bytes))
+
+
+def as_result(fn: Any, result: Any) -> Any:
+    """What ir.call gives for the result of fn: a VT, or a storage (the items of
+    a list, a slice, a hashed key) that is the operand of another call. None is no
+    result for a Dynamo leaf."""
+    if issubclass(type(result), variables.VariableTracker):
+        return result
+    if type(result) in (list, slice):
+        return result
+    if type(result) is tuple and getattr(fn, "__objclass__", None) is tuple:
+        return result
+    if isinstance(fn, types.FunctionType) and type(result) not in VALUES:
+        return result
+    return variables.ConstantVariable.create(result)
+
+
 def _argument(a: object) -> Any:
-    """The value of an op argument at record time."""
+    """The value of a call argument at record time."""
     return plain(a.a) if type(a) is Unboxed else a
 
 
 def plain(a: object) -> Any:
-    """The value an op computes on: the storage of a VT (VariableTracker.unbox;
+    """The value a call computes on: the storage of a VT (VariableTracker.unbox;
     a lazy VT is realized), or a itself."""
     # issubclass: isinstance would realize a lazy VT.
     if issubclass(type(a), variables.VariableTracker):
@@ -534,10 +539,7 @@ def paused(tx: InstructionTranslatorBase) -> Iterator[None]:
         tx.ir_builder = outer
 
 
-import os as _os
-
-
-_STRICT = _os.environ.get("TORCH_DYNAMO_IR_STRICT", "1") == "1"
+_STRICT = os.environ.get("TORCH_DYNAMO_IR_STRICT", "1") == "1"
 
 
 def record(
@@ -555,9 +557,11 @@ def record(
     builder.inlines = outer.inlines
     try:
         out = run()
-        if out is not None:
+        if builder.stopped:
+            # An output that no node made: the graph is not stored.
+            graph.append(Output(out))
+        elif out is not None:
             builder.output(out)
-            graph.sink_builds()
     except MissingNodes as e:
         # The caller runs the slot again, which would write twice.
         if builder.wrote:
@@ -569,4 +573,7 @@ def record(
         raise
     finally:
         tx.ir_builder = outer
+        if builder.stopped and outer.enabled:
+            # The graph has not all of the writes.
+            outer.stop()
     return out

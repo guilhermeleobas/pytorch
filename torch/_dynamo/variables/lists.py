@@ -43,7 +43,7 @@ from ..exc import (
     unimplemented,
     Unsupported,
 )
-from ..ir import ir
+from ..ir import ir, leaves
 from ..utils import (
     _unpack_fast_types,
     check_positional,
@@ -401,49 +401,29 @@ class ListVariable(VariableTracker):  # noqa: RVT001
     def getitem_const(
         self, tx: "InstructionTranslatorBase", arg: VariableTracker
     ) -> VariableTracker:
-        # list_subscript: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3689-L3710
-        if config.enable_method_specialization:
-            if pyindex_check(maybe_get_python_type(arg)):
-                i = pynumber_as_ssize_t(tx, arg)
-                return self.sq_item_impl(
-                    tx,
-                    ir.wrap_index(
-                        tx, ir.unbox(i), ir.unbox(ir.list_len(tx, ir.unbox(self)))
-                    ),
+        if pyindex_check(maybe_get_python_type(arg)):
+            index = pynumber_as_ssize_t(tx, arg).as_python_constant()
+            try:
+                return self.items[index]
+            except IndexError:
+                raise_observed_exception(
+                    IndexError, tx, args=["list index out of range"]
                 )
-            if not pyslice_check(arg):
-                raise_type_error(
-                    tx,
-                    f"list indices must be integers or slices, not {arg.python_type_name()}",
+        elif pyslice_check(arg):
+            index = arg.as_index_slice(tx)
+            if index.step == 0:
+                raise_observed_exception(
+                    ValueError, tx, args=["slice step cannot be zero"]
                 )
-            return ListVariable(
-                ir.list_slice(tx, ir.unbox(self), ir.unbox(arg)),
-                mutation_type=ValueMutationNew(),
-            )
+            # Slicing a list gives a new local, not sourced from self.
+            mutation_type = ValueMutationNew() if self.mutation_type else None
+            return self._new_list(self.items[index], mutation_type=mutation_type)
         else:
-            if pyindex_check(maybe_get_python_type(arg)):
-                index = pynumber_as_ssize_t(tx, arg).as_python_constant()
-                try:
-                    return self.items[index]
-                except IndexError:
-                    raise_observed_exception(
-                        IndexError, tx, args=["list index out of range"]
-                    )
-            elif pyslice_check(arg):
-                index = arg.as_index_slice(tx)
-                if index.step == 0:
-                    raise_observed_exception(
-                        ValueError, tx, args=["slice step cannot be zero"]
-                    )
-                # Slicing a list gives a new local, not sourced from self.
-                mutation_type = ValueMutationNew() if self.mutation_type else None
-                return self._new_list(self.items[index], mutation_type=mutation_type)
-            else:
-                raise_type_error(
-                    tx,
-                    f"{self.python_type_name()} indices must be integers or slices, "
-                    f"not {arg.python_type_name()}",
-                )
+            raise_type_error(
+                tx,
+                f"{self.python_type_name()} indices must be integers or slices, "
+                f"not {arg.python_type_name()}",
+            )
 
     def unpack_var_sequence(
         self, tx: "InstructionTranslatorBase"
@@ -451,9 +431,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         return list(self.items)
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        if config.enable_method_specialization:
-            return ir.list_len(tx, ir.unbox(self))
-        return VariableTracker.build(tx, len(self.items))
+        return ir.call(tx, len, ir.unbox(self))
 
     mp_length_impl = sq_length_impl
 
@@ -470,51 +448,33 @@ class ListVariable(VariableTracker):  # noqa: RVT001
     call_tree_map_with_path_branch = _seq_tree_map_with_path_branch
 
     def mp_subscript_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        key: VariableTracker,
+        self, tx: "InstructionTranslatorBase", key: VariableTracker
     ) -> VariableTracker:
-        # list_subscript: https://github.com/python/cpython/blob/62a6e898e01/Objects/listobject.c#L3689-L3710
-        return self.getitem_const(tx, key)
+        # list_subscript: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3689-L3710
+        if pyindex_check(maybe_get_python_type(key)):
+            i = pynumber_as_ssize_t(tx, key)
+            return ir.call(tx, list.__getitem__, ir.unbox(self), ir.unbox(i))
+        if pyslice_check(key):
+            s = ir.call(tx, leaves.index_slice, key)
+            items = ir.call(tx, list.__getitem__, ir.unbox(self), s)
+            return ListVariable(items, mutation_type=ValueMutationNew())
+        raise_type_error(
+            tx,
+            f"list indices must be integers or slices, not {key.python_type_name()}",
+        )
 
     def sq_item_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        key: VariableTracker,
+        self, tx: "InstructionTranslatorBase", key: VariableTracker
     ) -> VariableTracker:
         # list_item: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L335-L351
-        if config.enable_method_specialization:
-            return ir.list_get(tx, ir.unbox(self), ir.unbox(key))
-        # list_item: https://github.com/python/cpython/blob/62a6e898e01/Objects/listobject.c#L335-L351
-        # CPython's sq_item takes Py_ssize_t (already int from generic_getitem's
-        # nb_index_impl).  Unlike mp_subscript, sq_item never handles slices.
-        # No negative index here: PySequence_GetItem adds the length first.
-        index = key.as_python_constant()
-        if not 0 <= index < len(self.items):
-            raise_observed_exception(IndexError, tx, args=["list index out of range"])
-        return self.items[index]
+        return ir.call(tx, leaves.list_item, ir.unbox(self), ir.unbox(key))
 
     def sq_repeat_impl(
-        self,
-        tx: "InstructionTranslatorBase",
-        count: VariableTracker,
+        self, tx: "InstructionTranslatorBase", count: VariableTracker
     ) -> VariableTracker:
         # list_repeat: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L775-L816
-        if config.enable_method_specialization:
-            return ListVariable(
-                ir.list_repeat(tx, ir.unbox(self), ir.unbox(count)),
-                mutation_type=ValueMutationNew(),
-            )
-        n = count.as_python_constant()
-        try:
-            new_items = self.items * n
-        except (MemoryError, OverflowError) as e:
-            raise_observed_exception(type(e), tx, args=list(e.args))
-        # self.items is a list, so we can't go through VariableTracker.build (which would wrap in a list variable)
-        mutation_type = (
-            ValueMutationNew() if issubclass(self.python_type(), list) else None
-        )
-        return self._new_list(new_items, mutation_type=mutation_type)
+        items = ir.call(tx, list.__mul__, ir.unbox(self), ir.unbox(count))
+        return ListVariable(items, mutation_type=ValueMutationNew())
 
     def list_index(
         self,
@@ -537,20 +497,16 @@ class ListVariable(VariableTracker):  # noqa: RVT001
             kwargs,
         )
 
-    def _record_write(self, tx: "InstructionTranslatorBase") -> None:
-        """Check that this VT may be written and record the write. An op then
-        writes; code that is not an op uses _items_for_write."""
-        tx.output.side_effects.mutation(self)
-        tx.ir_builder.mutated(self)
 
     def _items_for_write(
         self, tx: "InstructionTranslatorBase"
     ) -> list[VariableTracker]:
-        """Check that this list may be written and record the write, then return
+        """Check that this list may be written and report the write, then return
         the items to write to. Every write goes through here, so the check
         always comes before the write."""
-        tx.ir_builder.not_an_op(self)
-        self._record_write(tx)
+        # Before the write, so the slot can run again with no recording.
+        tx.ir_builder.unsupported("a write that is not in a leaf")
+        tx.output.side_effects.mutation(self)
         return self.items
 
     def list_append(
@@ -561,9 +517,9 @@ class ListVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker | None:
         if not self.is_mutable():
             return None
-        (arg,) = args
-        self._items_for_write(tx).append(arg)
-        return ConstantVariable.create(None)
+        (item,) = args
+        ir.call(tx, leaves.record_write, self)
+        return ir.call(tx, list.append, ir.unbox(self), item)
 
     def list_extend(
         self,
@@ -586,11 +542,13 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         from .user_defined import UserDefinedObjectVariable
 
         iterable = args[0].realize()
+        if istype(iterable, (ListVariable, variables.TupleVariable)):
+            if ir.is_true(tx, ir.unbox(iterable)):
+                ir.call(tx, leaves.record_write, self)
+                ir.call(tx, list.extend, ir.unbox(self), ir.unbox(iterable))
+            return ConstantVariable.create(None)
         # CPython extends from a snapshot when the list extends itself.
-        if (
-            istype(iterable, (ListVariable, variables.TupleVariable))
-            or iterable is self
-        ):
+        if iterable is self:
             items = list(iterable.items)
         elif not isinstance(args[0], UserDefinedObjectVariable) and isinstance(
             args[0],
@@ -930,25 +888,10 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L865-L890 (list_ass_item)
         if not self.is_mutable():
             return super().sq_ass_item_impl(tx, key, value)
-        if config.enable_method_specialization:
-            self._record_write(tx)
-            if value is None:
-                ir.list_delitem(tx, ir.unbox(self), ir.unbox(key))
-            else:
-                ir.list_setitem(tx, ir.unbox(self), ir.unbox(key), value)
-            return ConstantVariable.create(None)
+        ir.call(tx, leaves.record_write, self)
         # value=None signals delete (CPython NULL sentinel).
-        idx = key.nb_index_impl(tx).as_python_constant()
-        if not (0 <= idx < len(self.items)):
-            raise_observed_exception(
-                IndexError, tx, args=["list assignment index out of range"]
-            )
-        items = self._items_for_write(tx)
-        if value is None:
-            del items[idx]
-        else:
-            items[idx] = value
-        return ConstantVariable.create(None)
+        args = (ir.unbox(self), ir.unbox(key), value)
+        return ir.call(tx, leaves.list_ass_item, *args)
 
     def mp_ass_subscript_impl(
         self,
@@ -959,85 +902,57 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3119-L3150 (list_ass_subscript)
         if not self.is_mutable():
             return super().mp_ass_subscript_impl(tx, key, value)
-        if config.enable_method_specialization:
-            if pyindex_check(key.python_type()):
-                i = ir.wrap_index(
-                    tx,
-                    ir.unbox(key.nb_index_impl(tx)),
-                    ir.unbox(ir.list_len(tx, ir.unbox(self))),
-                )
-                return ListVariable.sq_ass_item_impl(self, tx, i, value)
-            if pyslice_check(key):
-                self._record_write(tx)
-                if value is None:
-                    ir.list_delslice(tx, ir.unbox(self), ir.unbox(key))
-                else:
-                    ir.list_setslice(tx, ir.unbox(self), ir.unbox(key), ir.unbox(value))
-                return ConstantVariable.create(None)
-        # value=None signals delete (CPython NULL sentinel).
         if pyindex_check(key.python_type()):
-            i = pynumber_as_ssize_t(tx, key, IndexError).as_python_constant()
-            if i < 0:
-                i += len(self.items)
-            # Explicit unbound dispatch
-            return ListVariable.sq_ass_item_impl(
-                self, tx, VariableTracker.build(tx, i), value
-            )
+            i = ir.unbox(pynumber_as_ssize_t(tx, key, IndexError))
+            new = value
         elif pyslice_check(key):
-            # CPython runs PySlice_Unpack first, which raises ValueError on
-            # step==0 before the iterable check.
-            key_as_const = key.as_python_constant()
-            if key_as_const.step == 0:
-                raise_observed_exception(
-                    ValueError, tx, args=["slice step cannot be zero"]
-                )
-            if value is None:
-                del self._items_for_write(tx)[key_as_const]
-            else:
-                # assign slice
-                # CPython list_ass_subscript runs PySequence_Fast on value
-                # before the step==1 branch, so this message applies to all
-                # slice forms.
-                if not vt_is_iterable(value):
-                    msg = "must assign iterable to extended slice"
-                    step = key_as_const.step
-                    if step in (None, 1) and _cpython_has_simple_slice_bug():
-                        msg = "can only assign an iterable"
-                    raise_type_error(tx, msg)
-
-                value_unpack = unpack_iterable(tx, value)
-                new_items = list(self.items)
-                try:
-                    new_items[key_as_const] = value_unpack
-                except ValueError as exc:
-                    raise_observed_exception(ValueError, tx, args=list(exc.args))
-                self._items_for_write(tx)[:] = new_items
+            # PySlice_Unpack runs before the check of value.
+            i = ir.call(tx, leaves.index_slice, key)
+            new = None if value is None else self._slice_items(tx, i, value)
         else:
             raise_type_error(
                 tx,
                 f"list indices must be integers or slices, not {key.python_type_name()}",
             )
-        return ConstantVariable.create(None)
+        ir.call(tx, leaves.record_write, self)
+        # value=None signals delete (CPython NULL sentinel).
+        if value is None:
+            return ir.call(tx, list.__delitem__, ir.unbox(self), i)
+        return ir.call(tx, list.__setitem__, ir.unbox(self), i, new)
+
+    def _slice_items(
+        self, tx: "InstructionTranslatorBase", s: slice, value: VariableTracker
+    ) -> Any:
+        """The PySequence_Fast(value) step of list_ass_subscript."""
+        if istype(value.realize(), (ListVariable, variables.TupleVariable)):
+            return ir.unbox(value)
+        if s.step == 0:
+            raise_observed_exception(ValueError, tx, args=["slice step cannot be zero"])
+        # This message applies to all slice forms.
+        if not vt_is_iterable(value):
+            msg = "must assign iterable to extended slice"
+            if s.step in (None, 1) and _cpython_has_simple_slice_bug():
+                msg = "can only assign an iterable"
+            raise_type_error(tx, msg)
+        tx.ir_builder.unsupported("a slice store of an iterator")
+        return unpack_iterable(tx, value)
 
     def sq_concat_impl(
         self,
         tx: "InstructionTranslatorBase",
         other: VariableTracker,
     ) -> VariableTracker:
-        # Implements PySequence_Concat for sequences
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L725-L773 (list_concat)
         if not pylist_check(other):
             raise_type_error(
                 tx,
                 f"can only concatenate list (not '{other.python_type_name()}') to list",
             )
-
-        if config.enable_method_specialization:
-            return ListVariable(
-                ir.list_concat(tx, ir.unbox(self), ir.unbox(other)),
-                mutation_type=ValueMutationNew(),
-            )
-        items = self.items + unpack_iterable(tx, other)
+        if istype(other.realize(), ListVariable):
+            items = ir.call(tx, list.__add__, ir.unbox(self), ir.unbox(other))
+        else:
+            tx.ir_builder.unsupported("a list subclass")
+            items = self.items + unpack_iterable(tx, other)
         return ListVariable(items, mutation_type=ValueMutationNew())
 
     def sq_inplace_concat_impl(
@@ -1045,13 +960,8 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         tx: "InstructionTranslatorBase",
         other: VariableTracker,
     ) -> VariableTracker:
-        # Implements PySequence_InPlaceConcat for sequences
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L1464-L1472
         # Uses the native extend, which bypasses a subclass's overridden extend.
-        if config.enable_method_specialization and self.is_mutable():
-            self._record_write(tx)
-            ir.list_extend(tx, ir.unbox(self), ir.unbox(other))
-            return self
         ListVariable.list_extend(self, tx, [other], {})
         return self
 

@@ -395,7 +395,7 @@ def trace_protocol_ir(  # type: ignore[no-untyped-def]
 ) -> "RecordGraph":
     """The IR graph of proto(tx, *vts, *extra), where vts are the VTs of values.
     If proto raises an observed exception, a graph break (Unsupported) or
-    MissingNodes (a path with no IR ops yet), the last node is
+    MissingNodes (a path with no nodes), the last node is
     `raise <Error>`.
 
     Each value is a constant local of a compiled function, so it is a
@@ -435,6 +435,7 @@ def trace_protocol_ir(  # type: ignore[no-untyped-def]
 def replay_values(graph: "RecordGraph", *values: Any) -> Any:
     """The C++ program of graph on the VTs of values (a constant VT for a
     primitive, a TupleVariable for a tuple). Gives the result as a value."""
+    from .ir.builder import IRBuilder
     from .variables import ConstantVariable, TupleVariable
 
     def box(v: Any) -> Any:
@@ -451,10 +452,17 @@ def replay_values(graph: "RecordGraph", *values: Any) -> Any:
             return tuple(map(value, r))
         return r
 
+    class ReplayTx:
+        """The part of a tx that a leaf uses: a builder that records nothing."""
+
+        def __init__(self) -> None:
+            self.ir_builder = IRBuilder(self)  # type: ignore[arg-type]
+
+    tx = ReplayTx()
     program = graph.compile()
     if program is None:
         raise AssertionError(f"no C++ program for the graph:\n{graph}")
-    return value(program(None, *map(box, values)))
+    return value(program(tx, *map(box, values)))
 
 
 def standard_test(

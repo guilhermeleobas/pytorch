@@ -13,6 +13,7 @@ import contextlib
 import enum
 import functools
 import inspect
+import operator
 import sys
 import threading
 import types
@@ -48,7 +49,7 @@ from ..exc import (
     unimplemented,
 )
 from ..guards import GuardBuilder, install_guard
-from ..ir import cache, ir
+from ..ir import cache, ir, leaves
 from ..source import (
     AttrSource,
     DictGetItemSource,
@@ -836,6 +837,18 @@ def generic_getitem(
     raise_type_error(tx, f"'{obj_type.__name__}' object is not subscriptable")
 
 
+def _wrap_index(
+    tx: "InstructionTranslatorBase", obj: VariableTracker, index: VariableTracker
+) -> VariableTracker:
+    """The index for sq_item: PySequence_GetItem adds the length to a negative one."""
+    if obj.tp_as_sequence.sq_length is None or not pylong_check(index.python_type()):
+        return index
+    if not ir.is_true(tx, ir.call(tx, operator.lt, ir.unbox(index), 0)):
+        return index
+    length = obj.sq_length_impl(tx)
+    return ir.call(tx, operator.add, ir.unbox(index), ir.unbox(length))
+
+
 @cache.m_cached
 def pysequence_getitem(
     tx: "InstructionTranslatorBase",
@@ -854,18 +867,7 @@ def pysequence_getitem(
     if sq_item is not None:
         # Negative index wrapping (abstract.c L2175-2183)
         if isinstance(index, ConstantVariable):
-            if config.enable_method_specialization:
-                if obj.tp_as_sequence.sq_length is not None:
-                    n = obj.sq_length_impl(tx)
-                    index = ir.wrap_index(tx, ir.unbox(index), ir.unbox(n))
-            else:
-                index_val = index.as_python_constant()
-                if isinstance(index_val, int) and index_val < 0:
-                    if obj.tp_as_sequence.sq_length is not None:
-                        length = obj.sq_length_impl(tx)
-                        index = ConstantVariable.create(
-                            index_val + length.as_python_constant()
-                        )
+            index = _wrap_index(tx, obj, index)
         return obj.sq_item_impl(tx, index)
 
     if obj.tp_as_mapping.mp_subscript is not None:
@@ -886,18 +888,7 @@ def pysequence_setitem(
     if sq_ass_item is not None:
         # Negative index wrapping (abstract.c L1944-1952)
         if isinstance(i, ConstantVariable):
-            if config.enable_method_specialization:
-                if s.tp_as_sequence.sq_length is not None:
-                    length = s.sq_length_impl(tx)
-                    i = ir.wrap_index(tx, ir.unbox(i), ir.unbox(length))
-            else:
-                index_val = i.as_python_constant()
-                if isinstance(index_val, int) and index_val < 0:
-                    if s.tp_as_sequence.sq_length is not None:
-                        length = s.sq_length_impl(tx)
-                        i = ConstantVariable.create(
-                            index_val + length.as_python_constant()
-                        )
+            i = _wrap_index(tx, s, i)
         return s.sq_ass_item_impl(tx, i, o)
 
     if s.tp_as_mapping.mp_ass_subscript is not None:
@@ -944,16 +935,7 @@ def pysequence_delitem(
     sq_ass_item = s.tp_as_sequence.sq_ass_item
     if sq_ass_item is not None:
         if isinstance(i, ConstantVariable):
-            if config.enable_method_specialization:
-                if s.tp_as_sequence.sq_length is not None:
-                    length = s.sq_length_impl(tx)
-                    i = ir.wrap_index(tx, ir.unbox(i), ir.unbox(length))
-            else:
-                idx = i.as_python_constant()
-                if idx < 0:
-                    if s.tp_as_sequence.sq_length is not None:
-                        length = s.sq_length_impl(tx)
-                        i = pynumber_add(tx, i, length)
+            i = _wrap_index(tx, s, i)
         return s.sq_ass_item_impl(tx, i, None)
 
     if s.tp_as_mapping.mp_ass_subscript is not None:
@@ -1243,37 +1225,8 @@ def pynumber_as_ssize_t(
 
     https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Objects/abstract.c#L1469
     """
-    from .tensor import SymNodeVariable
-
     value = _pynumber_index(tx, item)
-
-    # PyLong_AsSsize_t: a symbolic int must be specialized to a concrete
-    # ssize_t (with guard) to be usable as a C index.
-    # The op's message names 'int': the item's VT type (part of the cache key)
-    # says its type is exactly int or bool.
-    if config.enable_method_specialization:
-        return ir.pynumber_as_ssize_t(tx, ir.unbox(value), err)
-
-    if isinstance(value, SymNodeVariable):
-        val = value.evaluate_expr(tx.output)
-    else:
-        val = value.as_python_constant()
-
-    if not isinstance(val, int):
-        raise AssertionError("_pynumber_index did not return an int-like value")
-
-    # The C value: no user __int__ or comparison runs on an int subclass.
-    val = int.__index__(val)
-    if -sys.maxsize - 1 <= val <= sys.maxsize:
-        return ConstantVariable.create(val)
-    if err is None:
-        r = sys.maxsize if val > 0 else -sys.maxsize - 1
-        return ConstantVariable.create(r)
-    raise_observed_exception(
-        err,
-        tx,
-        args=[f"cannot fit '{item.python_type_name()}' into an index-sized integer"],
-    )
+    return ir.call(tx, leaves.long_as_ssize_t, value, item, err)
 
 
 def _pynumber_index(
@@ -1317,14 +1270,9 @@ def pynumber_index(
     https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1456-L1464
     """
     result = _pynumber_index(tx, obj)
-    # Only a ConstantVariable has an unbox; an int subclass held by another VT
-    # (an IntEnum member) folds.
-    if config.enable_method_specialization:
-        if result.python_type() is int:
-            return result
-        return ir.int_index(tx, ir.unbox(result))
     if result.python_type() is not int:
-        result = ConstantVariable.create(int.__index__(result.as_python_constant()))
+        # _PyLong_Copy: int's own slot, not an __index__ of the subclass.
+        result = variables.constant.IntConstantVariable.nb_index_impl(result, tx)
     return result
 
 
@@ -2402,13 +2350,13 @@ def generic_hash(
 
 
 @cache.m_cached
-def call_dict_method(
+def call_builtin_method(
     tx: "InstructionTranslatorBase",
     d: VariableTracker,
     name: str,
     *args: VariableTracker,
 ) -> VariableTracker:
-    """d.<name>(*args) for a plain dict d."""
+    """d.<name>(*args) for a plain dict or list d."""
     return d.call_method(tx, name, list(args), {})
 
 
@@ -2417,18 +2365,8 @@ def build_map(
     tx: "InstructionTranslatorBase", *items: VariableTracker
 ) -> VariableTracker:
     """{k: v, ...} for items = k, v, ..."""
-    if not tx.ir_builder.enabled:
-        return VariableTracker.build(tx, dict(zip(items[::2], items[1::2])))
-    from .dicts import record_insert, record_lookup
-
-    new = ir.dict_empty(tx)
-    for key, value in zip(items[::2], items[1::2]):
-        h, entry = record_lookup(tx, new, new, key)
-        if entry is None:
-            record_insert(tx, new, new, key, h, value)
-        else:
-            ir.dict_replace(tx, new, entry, value)
-    return ir.dict_vt_new(tx, new)
+    ir.expect_builtin(tx, *items[::2])
+    return ir.call(tx, leaves.dict_from_items, *items)
 
 
 @cache.m_cached
@@ -2912,33 +2850,6 @@ def _type_attr_get(
     return result
 
 
-def _emit_instance_attr(
-    tx: "InstructionTranslatorBase",
-    obj: VariableTracker,
-    name: str,
-    result: VariableTracker | None,
-) -> VariableTracker | None:
-    """Record the steps of obj.lookup_instance_dict(tx, name), which gave result."""
-    b, se = tx.ir_builder, tx.output.side_effects
-    if se.has_pending_mutation_of_attr(obj, name):
-        if result is not None:
-            args = (obj, name, None)
-            return b.emit(ir.pending_attr, args, {}, out=result, boxed=True)
-    elif se.has_pending_mutation_of_attr(obj, "__dict__"):
-        b.unsupported("a replaced __dict__")
-    if result is None:
-        return b.emit(ir.guard_not_in_instance_dict, (obj, name), {})
-    b.emit(ir.guard_no_pending_attr, (obj, name), {})
-    value = b.step(ir.pydict_getitem, b.step(ir.instance_dict, obj), name)
-    if obj.source is None:
-        b.emit(ir.vt_no_source, (obj,), {})
-        return ir.emit_build(b, value, None, result)
-    source = b.step(ir.attr_source, obj, name)
-    if isinstance(obj, variables.UnspecializedNNModuleVariable):
-        source = b.step(ir.nn_module_source, obj, name, source)
-    return ir.emit_build(b, value, source, result)
-
-
 @cache.m_cached
 def object_generic_getattr_suppress(
     tx: "InstructionTranslatorBase",
@@ -2953,12 +2864,6 @@ def object_generic_getattr_suppress(
     """
     from .user_defined import is_data_descriptor
 
-    b = tx.ir_builder
-    record = b.enabled and isinstance(obj, variables.UserDefinedObjectVariable)
-    if record:
-        b.guard_class(obj)
-        # From here, the node of obj is the realized VT.
-        b.emit(ir.vt_realize, (obj,), {}, out=obj, boxed=True)
     source = obj.source and AttrSource(obj.source, name)
     type_attr = mro_lookup(obj.python_type(), name)
 
@@ -2966,8 +2871,6 @@ def object_generic_getattr_suppress(
         return _type_attr_get(tx, obj, name, type_attr, source)
 
     result = obj.lookup_instance_dict(tx, name)
-    if record:
-        result = _emit_instance_attr(tx, obj, name, result)
     if result is not None:
         return result
 
