@@ -285,6 +285,20 @@ enable_method_specialization = (
     os.environ.get("TORCH_DYNAMO_ENABLE_METHOD_SPECIALIZATION", "0") == "1"
 )
 
+# What @m_cached does when it cannot store a recording because an ir.call is
+# missing. Needs enable_method_specialization.
+# "default": run the function with no graph.
+# "report": also log the gap and count it in counters["m_cache_missing"].
+# "strict": raise MethodSpecializationError.
+method_specialization_mode: Literal["default", "report", "strict"] = os.environ.get(  # type: ignore[assignment]
+    "TORCH_DYNAMO_METHOD_SPECIALIZATION_MODE", "default"
+)
+if method_specialization_mode not in ("default", "report", "strict"):
+    raise ValueError(
+        "TORCH_DYNAMO_METHOD_SPECIALIZATION_MODE must be default, report or strict, "
+        f"got {method_specialization_mode!r}"
+    )
+
 # Rewrite assert statement in python with torch._assert
 rewrite_assert_with_torch_assert = True
 
