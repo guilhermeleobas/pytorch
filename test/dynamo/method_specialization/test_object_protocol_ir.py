@@ -12,9 +12,11 @@ import torch._dynamo.test_case
 from torch._dynamo import variables
 from torch._dynamo.comptime import comptime
 from torch._dynamo.ir import cache as m_cache
+from torch._dynamo.ir.instruction import GuardFailure
 from torch._dynamo.testing import replay_values as replay, trace_protocol_ir as trace
 from torch._dynamo.utils import counters
 from torch._dynamo.variables import builtin, ConstantVariable, object_protocol as op
+from torch._dynamo.variables.base import ValueMutationNew
 from torch.testing._internal.common_utils import HardwareClassification
 
 
@@ -734,11 +736,13 @@ class TupleIRTests(torch._dynamo.test_case.TestCase):
             """\
 v0 = input(stack[0])
 v1 = input(stack[1])
-v2 = const(IndexError)
-v3 = call(long_as_ssize_t, v1, v1, v2)
-v4 = unbox(v0)
-v5 = call(tuple.__getitem__, v4, v3)
-     output(v5)""",
+v2 = unbox(v1)
+v3 = call(int.__index__, v2)
+v4 = call(range.__contains__, range(-9223372036854775808, 922337203..., v3)
+     guard_true(v4)
+v5 = unbox(v0)
+v6 = call(tuple.__getitem__, v5, v3)
+     output(v6)""",
         )
         self.assertEqual(replay(rg, (1, 2, 3), 1), 2)
 
@@ -750,11 +754,13 @@ v5 = call(tuple.__getitem__, v4, v3)
             """\
 v0 = input(stack[0])
 v1 = input(stack[1])
-v2 = const(IndexError)
-v3 = call(long_as_ssize_t, v1, v1, v2)
-v4 = unbox(v0)
-v5 = call(tuple.__getitem__, v4, v3)
-     output(v5)""",
+v2 = unbox(v1)
+v3 = call(int.__index__, v2)
+v4 = call(range.__contains__, range(-9223372036854775808, 922337203..., v3)
+     guard_true(v4)
+v5 = unbox(v0)
+v6 = call(tuple.__getitem__, v5, v3)
+     output(v6)""",
         )
         self.assertEqual(replay(rg, (1, 2, 3), -1), 3)
 
@@ -765,10 +771,12 @@ v5 = call(tuple.__getitem__, v4, v3)
             """\
 v0 = input(stack[0])
 v1 = input(stack[1])
-v2 = const(IndexError)
-v3 = call(long_as_ssize_t, v1, v1, v2)
-v4 = unbox(v0)
-     call(tuple.__getitem__, v4, v3)
+v2 = unbox(v1)
+v3 = call(int.__index__, v2)
+v4 = call(range.__contains__, range(-9223372036854775808, 922337203..., v3)
+     guard_true(v4)
+v5 = unbox(v0)
+     call(tuple.__getitem__, v5, v3)
      raise ObservedIndexError()""",
         )
 
@@ -877,6 +885,54 @@ v4 = call(tuple.__add__, v2, v3)
         )
         self.assertEqual(replay(rg, (1,), (2,)), (1, 2))
 
+    def test_tuple_sq_item(self):
+        # tupleitem takes no index from the end: PySequence_GetItem adds the
+        # length first, so -4 of a tuple of 3 stays negative.
+        def sq_item(tx, t, i):
+            return t.sq_item_impl(tx, i)
+
+        rg = trace(sq_item, (1, 2, 3), 1)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(stack[0])
+v1 = input(stack[1])
+v2 = unbox(v1)
+v3 = const(0)
+v4 = call(lt, v2, v3)
+     guard_false(v4)
+v5 = unbox(v0)
+v6 = call(tuple.__getitem__, v5, v2)
+     output(v6)""",
+        )
+        self.assertEqual(replay(rg, (4, 5, 6, 7), 3), 7)
+        with self.assertRaises(GuardFailure):
+            replay(rg, (1, 2, 3), -1)
+
+    def test_list_sq_ass_item(self):
+        # list_ass_item takes no index from the end. The guard on the index is
+        # before the write.
+        def sq_ass_item(tx, i, v):
+            x = variables.ListVariable([v, v], mutation_type=ValueMutationNew())
+            tx.ir_builder.input("x", x)
+            return x.sq_ass_item_impl(tx, i, v)
+
+        self.assertExpectedInline(
+            str(trace(sq_ass_item, 1, 5)),
+            """\
+v0 = input(stack[0])
+v1 = input(stack[1])
+v2 = input(x)
+v3 = unbox(v0)
+v4 = const(0)
+v5 = call(lt, v3, v4)
+     guard_false(v5)
+     call(record_write, tx, v2)
+v6 = unbox(v2)
+v7 = call(list.__setitem__, v6, v3, v1)
+     output(v7)""",
+        )
+
     def test_tuple_multiply(self):
         # int's nb_multiply gives NotImplemented for a tuple (CHECK_BINOP): a guard
         # on the types, not an int_mul. The count is v1, not a const.
@@ -886,15 +942,17 @@ v4 = call(tuple.__add__, v2, v3)
             """\
 v0 = input(stack[0])
 v1 = input(stack[1])
-v2 = const(OverflowError)
-v3 = call(long_as_ssize_t, v1, v1, v2)
-v4 = const(1)
-v5 = call(int.__eq__, v3, v4)
-     guard_false(v5)
-v6 = unbox(v0)
-     guard_true(v6)
-v7 = call(tuple.__mul__, v6, v3)
-     output(v7)""",
+v2 = unbox(v1)
+v3 = call(int.__index__, v2)
+v4 = call(range.__contains__, range(-9223372036854775808, 922337203..., v3)
+     guard_true(v4)
+v5 = const(1)
+v6 = call(int.__eq__, v3, v5)
+     guard_false(v6)
+v7 = unbox(v0)
+     guard_true(v7)
+v8 = call(tuple.__mul__, v7, v3)
+     output(v8)""",
         )
         self.assertEqual(replay(rg, (1, 2), 2), (1, 2, 1, 2))
 
@@ -968,7 +1026,8 @@ class CachedIRTests(torch._dynamo.test_case.TestCase):
     def test_m_cached_tuple_slice(self):
         trace(op.generic_getitem, (1, 2, 3), slice(0, 2))
         ((graph,),) = op.generic_getitem.cache.values()
-        self.assertIn("v4 = call(tuple.__getitem__, v3, v2)", str(graph))
+        self.assertIn("call(tuple.__getitem__, ", str(graph))
+        self.assertEqual(replay(graph, (4, 5, 6), slice(1, None)), (5, 6))
 
     @torch._dynamo.config.patch(enable_method_specialization=True)
     def test_m_cached_hit_matches_eager(self):
@@ -1055,7 +1114,7 @@ class Block(torch.nn.Module):
 INSTANCE = """\
 v0 = input({0})
 v1 = input(stack[1])
-v2 = call(instance_attr, v0, v1)
+v2 = call(UserDefinedObjectVariable.lookup_instance_dict, v0, tx, v1)
      guard_is_not(v2, None)
      output(v2)"""
 
@@ -1139,7 +1198,7 @@ class GetattrIRTests(torch._dynamo.test_case.TestCase):
             """\
 v0 = input(L['a'])
 v1 = input(stack[1])
-v2 = call(instance_attr, v0, v1)
+v2 = call(UserDefinedObjectVariable.lookup_instance_dict, v0, tx, v1)
      guard_is(v2, None)
 v3 = const(False)
      output(v3)""",
@@ -1238,9 +1297,9 @@ v3 = const(False)
             """\
 v0 = input(L['a'])
 v1 = input(stack[1])
-v2 = call(instance_attr, v0, v1)
+v2 = call(UserDefinedObjectVariable.lookup_instance_dict, v0, tx, v1)
      guard_is(v2, None)
-v3 = call(bind_method, v0, v1, m)
+v3 = call(bind_method, tx, v0, v1, m)
      guard_is_not(v3, None)
      output(v3)""",
         )
@@ -1285,10 +1344,10 @@ v3 = call(bind_method, v0, v1, m)
             """\
 v0 = input(stack[0])
 v1 = input(stack[1])
-v2 = call(instance_attr, v0, v1)
+v2 = call(UserDefinedObjectVariable.lookup_instance_dict, v0, tx, v1)
      guard_is(v2, None)
 v3 = const(5)
-v4 = call(class_attr, v0, v1, v3)
+v4 = call(class_attr, tx, v0, v1, v3)
      guard_is_not(v4, None)
      output(v4)""",
         )
@@ -1308,7 +1367,7 @@ v4 = call(class_attr, v0, v1, v3)
             """\
 v0 = input(L['a'])
 v1 = input(stack[1])
-v2 = call(member, v0, v1, <member 'x' of 'SlotAttr' objects>)
+v2 = call(member, tx, v0, v1, <member 'x' of 'SlotAttr' objects>)
      guard_is_not(v2, None)
      output(v2)""",
         )
@@ -1465,14 +1524,14 @@ v2 = call(member, v0, v1, <member 'x' of 'SlotAttr' objects>)
             """\
 v0 = input(L['a'])
 v1 = input(stack[1])
-v2 = call(instance_attr, v0, v1)
+v2 = call(UserDefinedObjectVariable.lookup_instance_dict, v0, tx, v1)
      guard_is_not(v2, None)
 v3 = const(True)
      output(v3)""",
         )
         self.assertEqual(len(has), 1)
         self.assertEqual(
-            [g.count("call(instance_attr,") for g in get],
+            [g.count("lookup_instance_dict,") for g in get],
             [2],
         )
 
@@ -1545,7 +1604,7 @@ v3 = const(True)
         # sub is None: it is in the instance __dict__.
         (graph,) = _module_graphs(Block, "sub")
         self.assertNotIn("nn_module", graph)
-        self.assertIn("instance_attr", graph)
+        self.assertIn("lookup_instance_dict", graph)
         torch._dynamo.reset()
         with torch._dynamo.config.patch(enable_method_specialization=False):
             self.assertEqual(got, self._compile_module(make, x))
@@ -1729,7 +1788,7 @@ v3 = const(True)
         torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
         self.assertEqual(seen, [1, 2, 100, 1])
         ((graph, *_),) = cached.cache.values()
-        self.assertIn("call(guard_type_version, v6, Attr, ", str(graph))
+        self.assertIn("guard_type(v5, Attr, ", str(graph))
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ from torch._dynamo.ir import builder, instruction, ir, leaves
 from torch._dynamo.ir.node import Node
 from torch._dynamo.ir.recordgraph import RecordGraph
 from torch._dynamo.testing import replay_values as replay
-from torch._dynamo.variables import ConstantVariable, ListVariable, TupleVariable
+from torch._dynamo.variables import ConstantVariable, ListVariable
 from torch._dynamo.variables.base import ValueMutationNew
 from torch.testing._internal.common_utils import HardwareClassification
 
@@ -26,7 +26,7 @@ class FakeTx:
     """The part of a tx that record() uses."""
 
     def __init__(self):
-        self.ir_builder = builder.IRBuilder(self)
+        self.ir_builder = builder.IRBuilder()
         self.output = mock.Mock()
 
 
@@ -38,7 +38,7 @@ def record(body, *inputs):
 
 
 def add(tx, a, b):
-    return ir.call(tx, int.__add__, ir.unbox(a), ir.unbox(b))
+    return ir.call(tx, int.__add__, [ir.unbox(a), ir.unbox(b)])
 
 
 def half(tx, x):
@@ -65,6 +65,7 @@ class IRTests(torch._dynamo.test_case.TestCase):
             "GuardEq",
             "GuardIs",
             "GuardIsNot",
+            "GuardType",
         }
         others = {"Input", "Const", "Unbox", "Box", "Call", "Output", "Raise"}
         self.assertEqual(nodes, guards | others)
@@ -90,7 +91,7 @@ v4 = call(int.__add__, v2, v3)
     @plain_errors
     def test_raising_call(self):
         def div(tx, a, b):
-            return ir.call(tx, operator.floordiv, ir.unbox(a), ir.unbox(b))
+            return ir.call(tx, operator.floordiv, [ir.unbox(a), ir.unbox(b)])
 
         graph = record(div, const(1), const(2))
         with self.assertRaises(ZeroDivisionError):
@@ -101,7 +102,7 @@ v4 = call(int.__add__, v2, v3)
     def test_leaf_that_finds_nothing(self):
         # The slot goes another way on None: the graph is only for that way.
         def slot(tx, x):
-            found = ir.call(tx, half, ir.unbox(x))
+            found = ir.call(tx, half, [tx, ir.unbox(x)])
             return add(tx, x, x) if found is None else found
 
         found, nothing = record(slot, const(4)), record(slot, const(5))
@@ -118,15 +119,15 @@ v4 = call(int.__add__, v2, v3)
             return add(tx, const(x), const(1))
 
         def slot(tx, x):
-            return ir.call(tx, outer, ir.unbox(x))
+            return ir.call(tx, outer, [tx, ir.unbox(x)])
 
         self.assertEqual(str(record(slot, const(4))).count("call("), 1)
 
     def test_no_nodes_after_a_write(self):
         # The write must not run again: the recording stops, and is not stored.
         def early(tx, x):
-            ir.call(tx, leaves.record_write, x)
-            ir.call(tx, list.append, ir.unbox(x), x.items[0])
+            ir.call(tx, leaves.record_write, [tx, x])
+            ir.call(tx, list.append, [ir.unbox(x), x.items[0]])
             return const(1)
 
         x = ListVariable([const(1)], mutation_type=ValueMutationNew())
@@ -136,28 +137,14 @@ v4 = call(int.__add__, v2, v3)
         self.assertEqual(len(x.items), 1)
 
         def slot(tx, x, y):
-            ir.call(tx, leaves.record_write, x)
-            ir.call(tx, list.append, ir.unbox(x), y)
-            tx.ir_builder.unsupported("a step")
+            ir.call(tx, leaves.record_write, [tx, x])
+            ir.call(tx, list.append, [ir.unbox(x), y])
+            tx.ir_builder.raise_missing("a step")
             return const(1)
 
         graph = record(slot, x, const(2))
         self.assertEqual(len(x.items), 2)
         self.assertNotIsInstance(graph.nodes[-1].x, Node)
-
-    def test_expect_builtin(self):
-        class Tuple(TupleVariable):
-            pass
-
-        def slot(tx, t):
-            ir.expect_builtin(tx, t)
-            return ir.call(tx, len, ir.unbox(t))
-
-        graph = record(slot, TupleVariable([const(1), const(2)]))
-        self.assertEqual(replay(graph, (7, 8, 9)), 3)
-        # Not a builtin type: its slots can run user code.
-        with self.assertRaises(builder.MissingNodes):
-            record(slot, Tuple([const(1)]))
 
 
 if __name__ == "__main__":

@@ -307,7 +307,7 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         the items to write to. Every write goes through here, so the check
         always comes before the write."""
         # Before the write, so the slot can run again with no recording.
-        tx.ir_builder.unsupported("a write that is not in a leaf")
+        tx.ir_builder.raise_missing("a write that is not in a leaf")
         tx.output.side_effects.mutation(self)
         return self.items
 

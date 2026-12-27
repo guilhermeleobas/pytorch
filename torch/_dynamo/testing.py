@@ -456,7 +456,7 @@ def replay_values(graph: "RecordGraph", *values: Any) -> Any:
         """The part of a tx that a leaf uses: a builder that records nothing."""
 
         def __init__(self) -> None:
-            self.ir_builder = IRBuilder(self)  # type: ignore[arg-type]
+            self.ir_builder = IRBuilder()  # type: ignore[arg-type]
 
     tx = ReplayTx()
     program = graph.compile()
