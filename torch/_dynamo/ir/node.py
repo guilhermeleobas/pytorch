@@ -23,6 +23,9 @@ _PRIMITIVES = (type(None), bool, int, float, complex, str, bytes)
 # Raised on a path that has no nodes.
 MissingNodes = cir.MissingNodes
 
+# What is missing when Dynamo adds an FX node: the IR has no nodes for them yet.
+FX_NODE = "an FX node"
+
 
 def raise_missing(what: str) -> NoReturn:
     raise MissingNodes(f"Dynamo IR: no nodes for {what}")

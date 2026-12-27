@@ -281,7 +281,7 @@ class IRBuilder(cir.BuilderFlags):
                 and id(vt) not in self.literals
             ):
                 # Not raise_missing(): the call has run, so do not run it again.
-                self.stop()
+                self.stop(f"a {type(vt).__name__} no call made")
                 return False
         return True
 
@@ -374,10 +374,10 @@ class IRBuilder(cir.BuilderFlags):
             try:
                 node_args = [TX if a is tx else self.operand(a) for a in args]
                 node = Call(fn, *node_args, names=names, writes=writes)
-            except MissingNodes:
+            except MissingNodes as e:
                 if not self.wrote:
                     raise
-                self.stop()
+                self.stop(str(e))
         if self.writing:
             self.wrote = self.enabled
         if writes:
@@ -442,12 +442,13 @@ class IRBuilder(cir.BuilderFlags):
         """The slot is about to do what has no nodes. It runs again with no
         recording or, after a write, goes on with none."""
         if self.wrote:
-            self.stop()
+            self.stop(what)
         elif self.enabled:
             raise_missing(what)
 
-    def stop(self) -> None:
-        """Record no more, and do not store the graph."""
+    def stop(self, what: str) -> None:
+        """Record no more, and do not store the graph: what has no nodes."""
+        self.graph.missing = what
         self.enabled = self.inlines = False
         self.stopped = True
 
@@ -580,5 +581,5 @@ def record(
         tx.ir_builder = outer
         if builder.stopped and outer.enabled:
             # The graph has not all of the writes.
-            outer.stop()
+            outer.stop(graph.missing or "a nested recording")
     return out

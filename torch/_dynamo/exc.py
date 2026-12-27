@@ -464,6 +464,11 @@ class PackageError(TorchDynamoException):
     pass
 
 
+class MethodSpecializationError(TorchDynamoException):
+    """@m_cached could not store a recording because an ir.call is missing, with
+    config.method_specialization_mode = "strict"."""
+
+
 class ObservedException(TorchDynamoException):
     # An exception observed during the tracing. This exception is used by Dynamo to handle exceptions.
     def __init__(

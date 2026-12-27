@@ -27,6 +27,7 @@ from ._subgraph_aliasing import (
     find_input_mutation,
 )
 from ._symbol_binding import LazyProxy, lift_basic_symbols, track_produced_symints
+from .ir.node import FX_NODE
 from .source import GetItemSource, is_from_local_source
 from .utils import bytecode_tracing_timed, get_unique_name_wrt, set_example_value
 
@@ -234,7 +235,7 @@ class SubgraphTracer(fx.Tracer):
     ) -> fx.Node:
         check_pt2_compliant_op(self.output_graph, kind, target, args, kwargs)
         if kind.startswith("call_"):
-            self.output_graph.current_tx.ir_builder.effect("an FX node")
+            self.output_graph.current_tx.ir_builder.effect(FX_NODE)
         if self.parent is not None:
             flat_args = pytree.arg_tree_leaves(*args, **kwargs)
             for arg in flat_args:

@@ -47,6 +47,8 @@ class RecordGraph:
         self.nodes: list[Node] = []
         # The program of the graph (compile()), set when a cache stores it.
         self.program: cir.Program | None = None
+        # Why the recording stopped before the end (IRBuilder.stop).
+        self.missing: str | None = None
 
     def append(self, node: Node) -> None:
         self.nodes.append(node)
