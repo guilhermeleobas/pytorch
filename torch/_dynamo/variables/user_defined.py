@@ -3161,7 +3161,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # the name for consistency with CPython's typeobject.c
         if not tx.ir_builder.inlines:
             # Before user code: with no nodes, the caller of the slot runs again.
-            tx.ir_builder.unsupported(f"a user {name}")
+            tx.ir_builder.raise_missing(f"a user {name}")
         m = self._lookup_method(tx, name)
         return m.call_function(tx, args, kwargs)
 
@@ -4257,7 +4257,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             and name in _NN_MODULE_NAMES
             and isinstance(self, variables.UnspecializedNNModuleVariable)
         ):
-            tx.ir_builder.unsupported(f"nn.Module.{name}")
+            tx.ir_builder.raise_missing(f"nn.Module.{name}")
         getattribute = self.lookup_class_mro_attr("__getattribute__")
         if self.lookup_class_mro_attr("__getattr__") is NO_SUCH_SUBOBJ:
             return self._call_getattribute(tx, getattribute, name)
@@ -4270,7 +4270,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         except ObservedAttributeError:
             handle_observed_exception(tx)
             if not tx.ir_builder.missing:
-                tx.ir_builder.unsupported("an AttributeError")
+                tx.ir_builder.raise_missing("an AttributeError")
             tx.ir_builder.missing = False
             result = None
         if result is not None:
@@ -4325,7 +4325,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
 
         result = object_generic_getattr_suppress(tx, self, name)
         if result is None and getattribute not in _safe_c_slots():
-            tx.ir_builder.unsupported("a custom tp_getattro")
+            tx.ir_builder.raise_missing("a custom tp_getattro")
             result = self._lookup_custom_storage(tx, name)
         if result is None:
             tx.ir_builder.missing = True
@@ -4391,7 +4391,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             and self._dict_is_c_descriptor()
         ):
             # It can run user code: stop the recording before it.
-            tx.ir_builder.unsupported(f"a {type(type_attr).__name__} attribute")
+            tx.ir_builder.raise_missing(f"a {type(type_attr).__name__} attribute")
         if name == "__dict__" and self._dict_is_c_descriptor():
             if self._live_instance_dict() is None:
                 raise_observed_exception(
@@ -4424,7 +4424,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if isinstance(type_attr, _C_DATA_DESCRIPTOR_TYPES):
             is_member = isinstance(type_attr, types.MemberDescriptorType)
             if is_member and config.enable_method_specialization:
-                result = ir.call(tx, leaves.member, self, name, type_attr)
+                result = ir.call(tx, leaves.member, [tx, self, name, type_attr])
                 deleted = result is None
             else:
                 # A pending write to a __slots__ member or a C getset.
@@ -4488,7 +4488,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             type(type_attr), "__get__"
         ):
             # It can run user code: stop the recording before it.
-            tx.ir_builder.unsupported(f"a {type(type_attr).__name__} attribute")
+            tx.ir_builder.raise_missing(f"a {type(type_attr).__name__} attribute")
 
         if type_attr is torch.nn.Module.__init__:
             from ..mutation_guard import unpatched_nn_module_init
@@ -4553,7 +4553,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     fn_vt, self, source=source
                 )
             if config.enable_method_specialization:
-                return ir.call(tx, leaves.bind_method, self, name, type_attr)
+                return ir.call(tx, leaves.bind_method, [tx, self, name, type_attr])
             return self._bind_method(tx, name, type_attr, source)
         # Check for a Python-level __get__ (non-data descriptor with traceable __get__).
         get_fn = inspect.getattr_static(type(type_attr), "__get__", None)
@@ -4574,7 +4574,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Plain class variable (or MethodType, C-level non-data descriptor
         # without __get__, etc.).
         if config.enable_method_specialization:
-            return ir.call(tx, leaves.class_attr, self, name, type_attr)
+            return ir.call(tx, leaves.class_attr, [tx, self, name, type_attr])
         if can_use_mro_source:
             source = self.get_source_by_walking_mro(tx, name)
         return VariableTracker.build(tx, type_attr, source)
@@ -4687,7 +4687,25 @@ class UserDefinedObjectVariable(UserDefinedVariable):
     def lookup_instance_dict(
         self, tx: "InstructionTranslatorBase", name: str
     ) -> VariableTracker | None:
-        return ir.call(tx, leaves.instance_attr, self, name)
+        result = tx.output.side_effects.pending_attr(self, name, _INSTANCE_ATTR_KINDS)
+        if result is not None:
+            return None if isinstance(result, variables.DeletedVariable) else result
+
+        if tx.output.side_effects.has_pending_mutation_of_attr(
+            self, "__dict__", AttrMutationKind.GENERIC_SETATTR
+        ):
+            dict_vt = self.get_dict_vt(tx)
+            if dict_vt.contains(name):
+                return dict_vt.getitem(name)
+            return None
+
+        instance_dict = self._live_instance_dict()
+        if instance_dict is not None and name in instance_dict:
+            source = AttrSource(self.source, name) if self.source else None
+            source = self.maybe_wrap_nn_module_source_for_instance(tx, name, source)
+            return VariableTracker.build(tx, instance_dict[name], source)
+
+        return None
 
     def call_getattr_fallback(
         self, tx: "InstructionTranslatorBase", name: str
@@ -4717,10 +4735,10 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 and istype(py_value._buffers, dict)  # type: ignore[attr-defined]
                 and istype(py_value._modules, dict)  # type: ignore[attr-defined]
             ):
-                tx.ir_builder.unsupported("nn.Module.__getattr__")
+                tx.ir_builder.raise_missing("nn.Module.__getattr__")
                 out = self.manually_trace_nn_module_getattr(tx, name)
             else:
-                tx.ir_builder.unsupported("a user __getattr__")
+                tx.ir_builder.raise_missing("a user __getattr__")
                 new_source = None
                 if self.source:
                     new_source = AttrSource(self.source, "__getattr__")

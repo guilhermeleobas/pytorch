@@ -24,7 +24,7 @@ _PRIMITIVES = (type(None), bool, int, float, complex, str, bytes)
 MissingNodes = cir.MissingNodes
 
 
-def unsupported(what: str) -> NoReturn:
+def raise_missing(what: str) -> NoReturn:
     raise MissingNodes(f"Dynamo IR: no nodes for {what}")
 
 
@@ -107,6 +107,15 @@ def lower_operands(
             indices.append(-1)
             literals.append(a)
     return indices, literals
+
+
+class _Tx:
+    def __repr__(self) -> str:
+        return "tx"
+
+
+# The operand for the tx: each replay has its own.
+TX = _Tx()
 
 
 class Unboxed:

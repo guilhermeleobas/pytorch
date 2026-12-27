@@ -3,17 +3,17 @@ RecordGraph (recordgraph.py) while the instruction runs."""
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import os
 import types
-import weakref
 from types import NoneType
 from typing import Any, TYPE_CHECKING
 
 from torch._C._dynamo import ir as cir
 
 from .. import config, variables
-from ..exc import raise_observed_exception
+from ..exc import raise_observed_exception, TorchDynamoException
 from .instruction import (
     Box,
     Call,
@@ -24,13 +24,14 @@ from .instruction import (
     GuardIs,
     GuardIsNot,
     GuardTrue,
+    GuardType,
     Input,
     leaf,
     Output,
     Raise,
     Unbox,
 )
-from .node import _PRIMITIVES, MissingNodes, Node, operands, Unboxed, unsupported
+from .node import _PRIMITIVES, MissingNodes, Node, operands, raise_missing, TX, Unboxed
 from .recordgraph import RecordGraph
 
 
@@ -48,12 +49,9 @@ class IRBuilder(cir.BuilderFlags):
 
     def __init__(
         self,
-        tx: InstructionTranslatorBase,
         inputs: Sequence[VariableTracker] = (),
         graph: RecordGraph | None = None,
     ) -> None:
-        # Weak: the tx holds its builder.
-        self.tx_ref = weakref.ref(tx)
         self.enabled = graph is not None
         # config reads are slow, and @m_cached checks this on every call. A
         # config.patch inside a trace applies from the next frame. This and
@@ -158,7 +156,7 @@ class IRBuilder(cir.BuilderFlags):
         if not issubclass(type(a), variables.VariableTracker):
             return node
         if not isinstance(node, Node):
-            unsupported(f"Dynamo IR: no node for the stored {type(a).__name__}")
+            raise_missing(f"Dynamo IR: no node for the stored {type(a).__name__}")
         return self._boxed(node)
 
     def _boxed(self, node: Node) -> Node:
@@ -201,19 +199,15 @@ class IRBuilder(cir.BuilderFlags):
         node = self.lookup(vt)
         if not isinstance(node, Call) or not node.boxed or node in self.typed:
             return
-        from . import leaves
-
         self.typed.add(node)
-        ty = Call(leaves.python_type, node)
-        self.graph.append(ty)
-        self.graph.append(GuardIs(ty, vt.python_type()))  # type: ignore[attr-defined]
+        self.graph.append(GuardType(node, vt.python_type()))  # type: ignore[attr-defined]
 
     def pin(self, vt: VariableTracker) -> None:
         """The code uses the value of vt at compile time (an attribute name)."""
         if not self.inlines or id(vt) in self.literals:
             return
         if self.lookup(vt) is None:
-            return self.unsupported(f"a {type(vt).__name__} no call made")
+            return self.raise_missing(f"a {type(vt).__name__} no call made")
         self.guard(GuardEq, vt, plain(vt))
 
     def branch(self, vt: VariableTracker) -> None:
@@ -223,7 +217,7 @@ class IRBuilder(cir.BuilderFlags):
         self.guard_result(vt)
         node = self.unbox(self.lookup(vt))
         if node is None or type(value := plain(vt)) not in _PRIMITIVES:
-            return self.unsupported(f"a jump on a {type(vt).__name__}")
+            return self.raise_missing(f"a jump on a {type(vt).__name__}")
         self.graph.append((GuardTrue if value else GuardFalse)(node))
 
     def guard_branch(self, vt: VariableTracker, value: bool) -> None:
@@ -235,7 +229,7 @@ class IRBuilder(cir.BuilderFlags):
         """An inlined frame is about to do what has no node. Stop before it: fn
         runs again."""
         if self.inlines:
-            self.unsupported(what)
+            self.raise_missing(what)
 
     def source(self, a: object) -> object:
         """The node of a. A primitive gets a const node; another value no node
@@ -248,13 +242,13 @@ class IRBuilder(cir.BuilderFlags):
             and issubclass(type(a), variables.VariableTracker)
             and id(a) not in self.literals
         ):
-            unsupported(f"Dynamo IR: a {type(a).__name__} no call made")
+            raise_missing(f"Dynamo IR: a {type(a).__name__} no call made")
         if issubclass(type(a), variables.SliceVariable) and any(
             self.lookup(i) is not None
             for i in a.items  # type: ignore[attr-defined]
         ):
             # A slice literal would fix values the graph computes.
-            unsupported("Dynamo IR: a slice of values with nodes")
+            raise_missing("Dynamo IR: a slice of values with nodes")
         # A constant VT no call made: its value.
         a = plain(a)
         if type(a) in _PRIMITIVES or _is_exception_type(a):
@@ -286,7 +280,7 @@ class IRBuilder(cir.BuilderFlags):
                 and self.lookup(vt) is None
                 and id(vt) not in self.literals
             ):
-                # Not unsupported(): the call has run, so do not run it again.
+                # Not raise_missing(): the call has run, so do not run it again.
                 self.stop()
                 return False
         return True
@@ -297,13 +291,9 @@ class IRBuilder(cir.BuilderFlags):
         node = self.lookup(vt)
         if node is None or isinstance(node, Input) or node in self.guarded_classes:
             return
-        from . import leaves
-
         self.guarded_classes.add(node)
         cls = vt.python_type()
-        guard = Call(leaves.guard_type_version, node, cls, cir.type_version(cls))
-        guard.has_value = False
-        self.graph.append(guard)
+        self.graph.append(GuardType(node, cls, cir.type_version(cls)))
 
     def splice(
         self,
@@ -366,17 +356,24 @@ class IRBuilder(cir.BuilderFlags):
         return out
 
     def call(
-        self, fn: Callable[..., Any], args: Sequence[object], writes: bool = False
+        self,
+        tx: InstructionTranslatorBase,
+        fn: Callable[..., Any],
+        args: Sequence[object],
+        kwargs: dict[str, object],
+        writes: bool = False,
     ) -> Any:
         """ir.call: run the leaf fn on args and record it. It can give a VT or
         None, and a Dynamo leaf raises its own exceptions. writes: fn writes to
         a VT and reports it to SideEffects."""
         from . import leaves
 
+        args, names = (*args, *kwargs.values()), tuple(kwargs)
         node = None
         if self.enabled:
             try:
-                node = Call(fn, *(self.operand(a) for a in args), writes=writes)
+                node_args = [TX if a is tx else self.operand(a) for a in args]
+                node = Call(fn, *node_args, names=names, writes=writes)
             except MissingNodes:
                 if not self.wrote:
                     raise
@@ -391,18 +388,25 @@ class IRBuilder(cir.BuilderFlags):
                 self.wrote = self.enabled
         values = [_argument(a) for a in args]
         try:
-            result = leaf(fn)(self._tx(), *values)
+            result = leaf(fn, None, names)(tx, *values)
         except Exception as e:
             if node is not None:
                 self._append(node, None)
-            if isinstance(fn, types.FunctionType):
+            # A dict function runs the __eq__ of its keys, which can raise.
+            if (
+                isinstance(fn, types.FunctionType)
+                or fn is variables.hashable.HashableTracker
+                or isinstance(e, TorchDynamoException)
+            ):
                 raise
-            raise_observed_exception(type(e), self._tx(), args=list(e.args))
+            raise_observed_exception(type(e), tx, args=exception_args(e))
         if node is not None and _returns_none(fn):
             self._append(node, None)
             return None
-        if node is not None and result is None and isinstance(fn, types.FunctionType):
-            # A Dynamo leaf that found nothing: the slot goes another way.
+        finds = isinstance(fn, types.FunctionType) or fn is dict.get
+        if node is not None and result is None and finds:
+            # fn found nothing (a dict of VTs has no None): the slot goes another
+            # way.
             self.graph.append(node)
             self.graph.append(GuardIs(node, None))
             return None
@@ -412,15 +416,9 @@ class IRBuilder(cir.BuilderFlags):
             return out
         node.boxed = is_vt
         out = self._append(node, out)
-        if is_vt and isinstance(fn, types.FunctionType):
+        if is_vt and finds:
             self.graph.append(GuardIsNot(node, None))
         return out
-
-    def _tx(self) -> InstructionTranslatorBase:
-        tx = self.tx_ref()
-        if tx is None:
-            raise AssertionError("IRBuilder used after its tx was freed")
-        return tx
 
     def guard(self, g: type[Guard], *args: object) -> None:
         if not self.enabled:
@@ -440,13 +438,13 @@ class IRBuilder(cir.BuilderFlags):
             self.guards.add(key)
             self.graph.append(g(*operands))
 
-    def unsupported(self, what: str) -> None:
+    def raise_missing(self, what: str) -> None:
         """The slot is about to do what has no nodes. It runs again with no
         recording or, after a write, goes on with none."""
         if self.wrote:
             self.stop()
         elif self.enabled:
-            unsupported(what)
+            raise_missing(what)
 
     def stop(self) -> None:
         """Record no more, and do not store the graph."""
@@ -491,10 +489,9 @@ def _unshared(out: Any) -> Any:
 
 def _returns_none(fn: Any) -> bool:
     """fn is a Dynamo leaf with no result (record_write): None is not a miss."""
-    return (
-        isinstance(fn, types.FunctionType)
-        and fn.__annotations__.get("return") == "None"
-    )
+    return isinstance(fn, types.FunctionType) and fn.__annotations__.get(
+        "return", ""
+    ) in (None, "None")
 
 
 VALUES = frozenset((bool, int, float, complex, str, bytes))
@@ -506,13 +503,21 @@ def as_result(fn: Any, result: Any) -> Any:
     result for a Dynamo leaf."""
     if issubclass(type(result), variables.VariableTracker):
         return result
-    if type(result) in (list, slice):
+    if fn is variables.hashable.HashableTracker or (result is None and fn is dict.get):
+        return result
+    if type(result) in (list, slice, dict, collections.OrderedDict):
         return result
     if type(result) is tuple and getattr(fn, "__objclass__", None) is tuple:
         return result
     if isinstance(fn, types.FunctionType) and type(result) not in VALUES:
         return result
     return variables.ConstantVariable.create(result)
+
+
+def exception_args(e: Exception) -> list[Any]:
+    """The args of e, for an observed exception: a KeyError has the hashed key."""
+    hashed = variables.hashable.HashableTracker
+    return [a.vt if type(a) is hashed else a for a in e.args]
 
 
 def _argument(a: object) -> Any:
@@ -532,7 +537,7 @@ def plain(a: object) -> Any:
 @contextlib.contextmanager
 def paused(tx: InstructionTranslatorBase) -> Iterator[None]:
     """No nodes while Dynamo itself makes and raises an exception for a slot."""
-    outer, tx.ir_builder = tx.ir_builder, IRBuilder(tx)
+    outer, tx.ir_builder = tx.ir_builder, IRBuilder()
     try:
         yield
     finally:
@@ -552,7 +557,7 @@ def record(
     result. A result of None (a store) has no output node; an exception ends
     the graph with a raise node, and `graph` is filled when it propagates."""
     outer = tx.ir_builder
-    builder = tx.ir_builder = IRBuilder(tx, inputs, graph)
+    builder = tx.ir_builder = IRBuilder(inputs, graph)
     builder.strict = _STRICT
     builder.inlines = outer.inlines
     try:
