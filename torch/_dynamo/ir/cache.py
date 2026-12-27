@@ -14,7 +14,8 @@ runs, nothing is recorded), m_cache_bypass (recorded, not
 stored: the path raised,
 has no nodes, or its output is not a node) and m_cache_replay_error (the
 replay raised, fn ran). With TORCH_LOGS=+dynamo_ir, each stored graph is
-logged.
+logged. config.method_specialization_mode reports a bypass, or makes it an
+error.
 """
 
 from __future__ import annotations
@@ -26,13 +27,14 @@ from typing import Any, NamedTuple, TYPE_CHECKING
 import torch._logging
 from torch._C._dynamo import ir as cir
 
-from .. import variables
+from .. import config, variables
+from ..exc import MethodSpecializationError
 from ..utils import counters
 from ..variables import constant
 from ..variables.lazy import GraphResultCache
 from . import builder
 from .instruction import GuardFalse, GuardTrue, Output
-from .node import MissingNodes, Node
+from .node import format_literal, FX_NODE, MissingNodes, Node
 from .recordgraph import RecordGraph
 
 
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
     from torch._dynamo.variables import VariableTracker
 
+log = logging.getLogger(__name__)
 dynamo_ir_log = torch._logging.getArtifactLogger(__name__, "dynamo_ir")
 
 _caches: list[dict[tuple[Any, ...], Any]] = []
@@ -127,6 +130,11 @@ _BYPASS: Any = None
 _MAX_CLASS_GRAPHS = 4
 
 
+def _signature(fn: Callable[..., Any], key: tuple[Any, ...]) -> str:
+    types = ", ".join(getattr(t, "__name__", repr(t)) for t in key)
+    return f"{fn.__qualname__} ({types})"
+
+
 def m_cached(fn: Callable[..., Any]) -> Any:
     # key -> its graphs, tried in order. A last _BYPASS stops more recordings.
     cache: dict[tuple[Any, ...], list[Any]] = {}
@@ -135,8 +143,28 @@ def m_cached(fn: Callable[..., Any]) -> Any:
     _caches.append(cache)
     _caches.append(bypasses)
 
-    def bypass(tx: InstructionTranslatorBase, key: tuple[Any, ...]) -> None:
+    def bypass(
+        tx: InstructionTranslatorBase,
+        key: tuple[Any, ...],
+        graph: RecordGraph,
+        missing: str | None,
+        fx_nodes: int,
+    ) -> None:
+        """The recording is not stored. missing: what has no ir.call, or None if
+        that is not the reason. fx_nodes: the FX nodes before the recording."""
         counters["m_cache"]["m_cache_bypass"] += 1
+        # The IR has no FX nodes yet: a recording that adds one is not a gap.
+        if (
+            missing is not None
+            and config.method_specialization_mode != "default"
+            and FX_NODE not in missing
+            and _num_fx_nodes(tx) == fx_nodes
+        ):
+            gap = f"{_signature(fn, key)}: {missing}"
+            if config.method_specialization_mode == "strict":
+                raise MethodSpecializationError(f"{gap}\n{graph}")
+            counters["m_cache_missing"][gap] += 1
+            log.warning("%s\n%s", gap, graph)
         if tx.ir_builder.enabled:
             # The outer recording fails too and runs fn again: count it once.
             return
@@ -183,9 +211,11 @@ def m_cached(fn: Callable[..., Any]) -> Any:
         fx_nodes = _num_fx_nodes(tx)
         try:
             out = builder.record(tx, list(args), lambda: fn(tx, *args), graph)
-        except MissingNodes:
-            bypass(tx, key)
+        except MissingNodes as e:
+            bypass(tx, key, graph, str(e), fx_nodes)
             return fn(tx, *args)
+        except MethodSpecializationError:
+            raise
         except BaseException:
             counters["m_cache"]["m_cache_bypass"] += 1
             if tx.ir_builder.enabled:
@@ -206,10 +236,14 @@ def m_cached(fn: Callable[..., Any]) -> Any:
             bypasses.pop(key, None)
             counters["m_cache"]["m_cache_miss"] += 1
             if dynamo_ir_log.isEnabledFor(logging.DEBUG):
-                types = ", ".join(getattr(t, "__name__", repr(t)) for t in key)
-                dynamo_ir_log.debug("%s (%s)\n%s\n", fn.__qualname__, types, graph)
+                dynamo_ir_log.debug("%s\n%s\n", _signature(fn, key), graph)
         else:
-            bypass(tx, key)
+            missing = graph.missing
+            if missing is None and not (
+                isinstance(last, Output) and isinstance(last.x, Node)
+            ):
+                missing = f"the output {format_literal(out)} has no node"
+            bypass(tx, key, graph, missing, fx_nodes)
         return tx.ir_builder.splice(graph, args, out) if tx.ir_builder.enabled else out
 
     return functools.wraps(fn)(cir.CachedFn(fn, record, cache))
