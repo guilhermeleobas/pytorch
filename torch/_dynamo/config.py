@@ -285,6 +285,16 @@ enable_method_specialization = (
     os.environ.get("TORCH_DYNAMO_ENABLE_METHOD_SPECIALIZATION", "0") == "1"
 )
 
+# With enable_method_specialization, also record a graph for a whole bytecode
+# instruction (torch/_dynamo/ir/bytecode.py).
+bytecode_graphs = os.environ.get("TORCH_DYNAMO_BYTECODE_GRAPHS", "0") == "1"
+
+# A graph that starts at a bytecode also records the frames that the
+# instruction inlines (a polyfill).
+bytecode_graph_inlines = (
+    os.environ.get("TORCH_DYNAMO_BYTECODE_GRAPH_INLINES", "0") == "1"
+)
+
 # Rewrite assert statement in python with torch._assert
 rewrite_assert_with_torch_assert = True
 

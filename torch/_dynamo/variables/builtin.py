@@ -54,7 +54,7 @@ from ..exc import (
     UserErrorType,
 )
 from ..guards import GuardBuilder, install_guard, strip_local_scope
-from ..ir import cache
+from ..ir import cache, ir
 from ..source import (
     AttrSource,
     GetItemSource,
@@ -1171,14 +1171,7 @@ class BuiltinVariable(TypeVariable):
             def compare_by_value(
                 tx: "InstructionTranslatorBase", a: VariableTracker, b: VariableTracker
             ) -> VariableTracker:
-                try:
-                    return VariableTracker.build(tx, op(a.value, b.value))  # type: ignore[attr-defined]
-                except TypeError as exc:
-                    raise_observed_exception(
-                        type(exc),
-                        tx,
-                        args=list(exc.args),
-                    )
+                return ir.call(tx, op, [ir.unbox(a), ir.unbox(b)])
 
             result: list[
                 tuple[

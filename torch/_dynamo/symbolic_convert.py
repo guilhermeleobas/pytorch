@@ -127,6 +127,7 @@ from .exc import (
 from .funcname_cache import get_funcname
 from .guards import GuardBuilder, install_guard, strip_local_scope
 from .ir.builder import IRBuilder
+from .ir.bytecode import Entry as BytecodeEntry, starts_graph
 from .output_graph import (
     CodeOptions,
     GraphCompileReason,
@@ -1351,6 +1352,7 @@ class InstructionTranslatorBase(
     latest_bytecode_queue: deque[str]
     # Records the IR of the bytecode instruction that runs (ir/builder.py).
     ir_builder: IRBuilder
+    bytecode_entry: BytecodeEntry
     # Store the latest bytecode before graph_break() call by user
 
     def mark_inconsistent_side_effects(self) -> None:
@@ -3164,6 +3166,7 @@ class InstructionTranslatorBase(
         push=True,
         msg_prefix="Encountered graph break when attempting to trace COMPARE_OP: a comparison operation, e.g. a == b",
     )
+    @starts_graph(2)
     def COMPARE_OP(self, inst: Instruction) -> None:
         if inst.argval == "exception match":
             self.CHECK_EXC_MATCH(inst)
@@ -3172,6 +3175,7 @@ class InstructionTranslatorBase(
             result = compare_op_handlers[inst.argval](self, args, {})
             self.push(self.ir_builder.fold(args, result))
 
+    @starts_graph(1)
     def GET_ITER(self, inst: Instruction) -> None:
         # This is intentionally different from cpython 3.15+.  Cpython creates virtual iterators for certain types
         # (i.e. lists/tuples), represented on the stack by the iterable + an integer index.  Other types call the
@@ -3325,6 +3329,7 @@ class InstructionTranslatorBase(
         )
         self.push(result)
 
+    @starts_graph(1)
     def LOAD_ATTR(self, inst: Instruction) -> None:
         if sys.version_info >= (3, 12):
             if inst.arg is None or inst.arg % 2 != 0:
@@ -3985,6 +3990,7 @@ class InstructionTranslatorBase(
         push=False,
         msg_prefix="Encountered graph break when attempting to trace STORE_SUBSCR: trying to store subscript, e.g. x[key] = y",
     )
+    @starts_graph(3, push=False)
     def STORE_SUBSCR(self, inst: Instruction) -> None:
         val, obj, key = self.popn(3)
         generic_setitem(self, obj, key, val)
@@ -4342,6 +4348,7 @@ class InstructionTranslatorBase(
         result = compare_op_handlers[argval](self, args, {})
         self.push(self.ir_builder.fold_is(args, result))
 
+    @starts_graph(2)
     def CONTAINS_OP(self, inst: Instruction) -> None:
         if not (inst.argval == 0 or inst.argval == 1):
             raise AssertionError(
@@ -4601,10 +4608,10 @@ class InstructionTranslatorBase(
     def LOAD_BUILD_CLASS(self, inst: Instruction) -> None:
         self.push(self.load_builtin_from_argval("__build_class__"))
 
-    UNARY_POSITIVE = stack_op(operator.pos)
-    UNARY_NEGATIVE = stack_op(operator.neg)
-    UNARY_NOT = stack_op(operator.not_)
-    UNARY_INVERT = stack_op(operator.invert)
+    UNARY_POSITIVE = starts_graph(1)(stack_op(operator.pos))
+    UNARY_NEGATIVE = starts_graph(1)(stack_op(operator.neg))
+    UNARY_NOT = starts_graph(1)(stack_op(operator.not_))
+    UNARY_INVERT = starts_graph(1)(stack_op(operator.invert))
 
     BINARY_POWER = stack_op(operator.pow)
     BINARY_MULTIPLY = stack_op(operator.mul)
@@ -4619,7 +4626,7 @@ class InstructionTranslatorBase(
     BINARY_SUBSCR = break_graph_if_unsupported(
         push=True,
         msg_prefix="Encountered graph break when attempting to trace BINARY_SUBSCR: a binary subscript, e.g. x[attr]",
-    )(stack_op(operator.getitem))
+    )(starts_graph(2)(stack_op(operator.getitem)))
     BINARY_LSHIFT = stack_op(operator.lshift)
     BINARY_RSHIFT = stack_op(operator.rshift)
     BINARY_AND = stack_op(operator.and_)
@@ -4653,6 +4660,7 @@ class InstructionTranslatorBase(
             if self.accept_prefix_inst:
                 raise AssertionError("expected not self.accept_prefix_inst to be true")
 
+    @starts_graph(2)
     def BINARY_OP(self, inst: Instruction) -> None:
         if inst.arg is None:
             raise AssertionError("expected inst.arg is not None to be true")
@@ -4738,6 +4746,7 @@ class InstructionTranslatorBase(
         push=True,
         msg_prefix="Encountered graph break when attempting to trace CALL: a function call, e.g. f(x, y)",
     )
+    @starts_graph()
     def CALL(self, inst: Instruction) -> None:
         self._call(inst)
 

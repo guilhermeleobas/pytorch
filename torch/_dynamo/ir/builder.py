@@ -78,6 +78,9 @@ class IRBuilder(cir.BuilderFlags):
         # Record in the frames that the slot inlines too (a user
         # __getattribute__): they share this builder.
         self.inlines = False
+        # The recording started at a bytecode: the whole handler runs under it,
+        # with code that knows nothing of the recording. See start_at_bytecode.
+        self.at_bytecode = False
         # The last AttributeError is for a name that the nodes show is missing.
         self.missing = False
         # A call reported a write. The next call is the write.
@@ -89,6 +92,12 @@ class IRBuilder(cir.BuilderFlags):
         for i, vt in enumerate(inputs):
             source = getattr(vt, "source", None)
             self.input(source.name if source is not None else f"stack[{i}]", vt)
+
+    def start_at_bytecode(self) -> None:
+        """The handler can change state before the recording fails (it moves an
+        iterator forward), so it must not run twice: with wrote set, the
+        recording stops where it would fail, and the handler goes on."""
+        self.at_bytecode = self.wrote = self.enabled
 
     def input(self, name: str, vt: VariableTracker) -> Node:
         # issubclass: isinstance would realize a lazy VT.
@@ -204,7 +213,7 @@ class IRBuilder(cir.BuilderFlags):
 
     def pin(self, vt: VariableTracker) -> None:
         """The code uses the value of vt at compile time (an attribute name)."""
-        if not self.inlines or id(vt) in self.literals:
+        if not (self.inlines or self.at_bytecode) or id(vt) in self.literals:
             return
         if self.lookup(vt) is None:
             return self.raise_missing(f"a {type(vt).__name__} no call made")
@@ -226,9 +235,9 @@ class IRBuilder(cir.BuilderFlags):
             self.graph.append((GuardTrue if value else GuardFalse)(node))
 
     def effect(self, what: str) -> None:
-        """An inlined frame is about to do what has no node. Stop before it: fn
-        runs again."""
-        if self.inlines:
+        """An inlined frame or a bytecode handler is about to do what has no
+        node. Stop recording before it."""
+        if self.inlines or self.at_bytecode:
             self.raise_missing(what)
 
     def source(self, a: object) -> object:
@@ -381,7 +390,8 @@ class IRBuilder(cir.BuilderFlags):
         if self.writing:
             self.wrote = self.enabled
         if writes:
-            self.effect(f"a write by {fn.__qualname__}")
+            if self.inlines:
+                self.effect(f"a write by {fn.__qualname__}")
             if fn is leaves.record_write:
                 self.writing = True
             else:
@@ -448,7 +458,7 @@ class IRBuilder(cir.BuilderFlags):
 
     def stop(self) -> None:
         """Record no more, and do not store the graph."""
-        self.enabled = self.inlines = False
+        self.enabled = self.inlines = self.at_bytecode = False
         self.stopped = True
 
     def output(self, vt: VariableTracker) -> None:
