@@ -26,11 +26,9 @@ def runs() -> list[dict]:
     before: dict[str, dict] = {}
     for r in rows:
         r.pop("commit", None)  # it changes with the message: the page shows the key
+        r.pop("cpython_tests", None)  # no longer measured; some old results have it
         # Computed again, so that a change in summarize() applies to old results.
         r["summary"] = common.summarize(r["cases"], r["models"])
-        if "cpython_tests" in r:
-            files = r["cpython_tests"]
-            r["summary"]["cpython_tests"] = common.summarize_cpython_tests(files)
         for c in r["cases"].values():
             for k in ("off", "on", "cpython"):
                 c.pop(k, None)
