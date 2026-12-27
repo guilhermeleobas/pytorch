@@ -165,7 +165,7 @@ class BaseSetVariable(VariableTracker):
         should_reconstruct_all, because replay cannot express removals as
         key updates."""
         # Before the write, so the slot can run again with no recording.
-        tx.ir_builder.unsupported("a write that is not in a leaf")
+        tx.ir_builder.raise_missing("a write that is not in a leaf")
         tx.output.side_effects.mutation(self)
         if removes:
             self.should_reconstruct_all = True
@@ -550,7 +550,7 @@ class BaseSetVariable(VariableTracker):
         return BaseSetVariable.symmetric_difference(self_, tx, [other_], {})
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        return ir.call(tx, len, ir.unbox(self))
+        return ir.call(tx, len, [ir.unbox(self)])
 
     def tp_richcompare_impl(
         self,

@@ -18,6 +18,7 @@ from .node import (
     MissingNodes,
     Node,
     resolve,
+    TX,
 )
 
 
@@ -38,47 +39,65 @@ class Input(Node):
 
 
 class Call(Node):
-    """fn(*args), the one instruction that computes. fn is a function of
-    CPython (int.__add__), or a Python function of Dynamo, which gets the tx
-    first. writes: fn writes to a VT."""
+    """fn(*args), the one instruction that computes. names: the last args are
+    keyword arguments with these names. writes: fn writes to a VT."""
 
     def __init__(
-        self, fn: Callable[..., Any], *args: object, writes: bool = False
+        self,
+        fn: Callable[..., Any],
+        *args: object,
+        names: tuple[str, ...] = (),
+        writes: bool = False,
     ) -> None:
         self.fn = fn
         self.args = args
+        self.names = names
         self.writes = writes
 
     def format(self, names: dict[Node, str]) -> str:
         args = [format_operand(a, names) for a in self.args]
+        for i, name in enumerate(self.names, len(args) - len(self.names)):
+            args[i] = f"{name}={args[i]}"
         return f"call({', '.join([self.fn.__qualname__, *args])})"
 
     def remap(self, mapping: dict[Node, Any]) -> Node:
-        node = Call(self.fn, *resolve(self.args, mapping), writes=self.writes)
+        args = resolve(self.args, mapping)
+        node = Call(self.fn, *args, names=self.names, writes=self.writes)
         node.boxed, node.has_value = self.boxed, self.has_value
         return node
 
     def lower(self, slots: dict[Node, int], out: int) -> Any:
         operands = lower_operands(self.args, slots)
-        return operands and cir.Call(out, *operands, leaf(self.fn))
+        tx_at = next((i for i, a in enumerate(self.args) if a is TX), None)
+        return operands and cir.Call(out, *operands, leaf(self.fn, tx_at, self.names))
 
 
 @functools.cache
-def leaf(fn: Callable[..., Any]) -> Callable[..., Any]:
+def leaf(
+    fn: Callable[..., Any], tx_at: int | None = None, names: tuple[str, ...] = ()
+) -> Callable[..., Any]:
     """fn as a function of (tx, *args) that records no nodes: a dict calls the
-    __eq__ of its keys, which run slots."""
+    __eq__ of its keys, which run slots. tx_at: the index of TX in args. names:
+    see Call. A method of a VT gets its VT realized, as in a slot."""
     from .builder import paused
 
-    of_dynamo = isinstance(fn, types.FunctionType)
+    params = getattr(getattr(fn, "__code__", None), "co_varnames", ())
+    is_method = isinstance(fn, types.MethodType) or params[:1] == ("self",)
 
     @functools.wraps(fn)
     def run(tx: Any, *args: Any) -> Any:
-        if of_dynamo:
-            args = (tx, *args)
+        if tx_at is not None:
+            args = (*args[:tx_at], tx, *args[tx_at + 1 :])
+        if is_method and issubclass(type(args[0]), variables.VariableTracker):
+            args = (args[0].realize(), *args[1:])
+        kwargs = {}
+        if names:
+            kwargs = dict(zip(names, args[-len(names) :]))
+            args = args[: -len(names)]
         if tx is None or not tx.ir_builder.enabled:
-            return fn(*args)
+            return fn(*args, **kwargs)
         with paused(tx):
-            return fn(*args)
+            return fn(*args, **kwargs)
 
     return run
 
@@ -187,6 +206,24 @@ class GuardIs(Guard):
 
 class GuardIsNot(Guard):
     name = "guard_is_not"
+
+
+class GuardType(Guard):
+    """guard_type(vt, cls): the Python type of vt is cls. With a third operand,
+    its type_version: cls has not changed since the recording."""
+
+    name = "guard_type"
+
+    def lower(self, slots: dict[Node, int], out: int) -> Any:
+        operands = lower_operands(self.args, slots)
+        return operands and cir.Call(out, *operands, _guard_type)
+
+
+def _guard_type(tx: Any, vt: Any, cls: type, version: int | None = None) -> None:
+    if vt.python_type() is not cls:
+        raise GuardFailure(f"not a {cls.__name__}")
+    if version is not None and cir.type_version(cls) != version:
+        raise GuardFailure(f"{cls.__name__} changed")
 
 
 class Output(Node):

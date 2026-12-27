@@ -1,19 +1,18 @@
 """What a slot uses of the Dynamo IR, under config.enable_method_specialization.
-ir.call(tx, fn, *args) computes fn(*args) and, while tx.ir_builder records, adds a
-call node.
+ir.call(tx, fn, args, kwargs) computes fn(*args, **kwargs) and, while
+tx.ir_builder records, adds a call node.
 fn is a function of CPython (int.__add__), or a leaf, a Python function of
-Dynamo that takes the tx first (leaves.py)."""
+Dynamo (leaves.py). It gets only args and kwargs: pass the tx if fn takes it."""
 
 from __future__ import annotations
 
-import functools
 import types
 from typing import Any, TYPE_CHECKING
 
 from .. import variables
-from ..exc import raise_observed_exception
+from ..exc import raise_observed_exception, TorchDynamoException
 from . import leaves
-from .builder import as_result, plain, VALUES
+from .builder import as_result, exception_args, plain, VALUES
 from .node import Unboxed
 
 
@@ -28,23 +27,38 @@ unbox = Unboxed
 _Function = types.FunctionType
 
 
-def call(tx: InstructionTranslatorBase, fn: Callable[..., Any], *args: Any) -> Any:
-    """fn(*args). While tx.ir_builder records, it also adds a call node."""
+def call(
+    tx: InstructionTranslatorBase,
+    fn: Callable[..., Any],
+    args: list[Any],
+    kwargs: dict[str, Any] | None = None,
+) -> Any:
+    """fn(*args, **kwargs). While tx.ir_builder records, it also adds a call node."""
+    kwargs = kwargs or {}
     b = tx.ir_builder
     if b.enabled:
-        return b.call(fn, args, writes=fn in leaves.WRITES)
+        return b.call(tx, fn, args, kwargs, writes=fn in leaves.WRITES)
     # Only the call itself, with no node to make. Dynamo with the cache off runs
     # this for each step of a slot, so it is short.
     values = [a.a.unbox() if type(a) is Unboxed else a for a in args]
+    if kwargs:
+        kwargs = {
+            k: a.a.unbox() if type(a) is Unboxed else a for k, a in kwargs.items()
+        }
     if type(fn) is _Function:
-        result = fn(tx, *values)
+        result = fn(*values, **kwargs)
         if type(result) not in VALUES:
             return result
     else:
         try:
-            result = fn(*values)
+            result = fn(*values, **kwargs)
+        except TorchDynamoException:
+            # A dict function runs the __eq__ of its keys, which can raise.
+            raise
         except Exception as e:
-            raise_observed_exception(type(e), tx, args=list(e.args))
+            if fn is variables.hashable.HashableTracker:
+                raise
+            raise_observed_exception(type(e), tx, args=exception_args(e))
         if type(result) not in VALUES:
             return as_result(fn, result)
     return variables.ConstantVariable.create(result)
@@ -64,26 +78,3 @@ def is_true(tx: InstructionTranslatorBase, vt: Any) -> bool:
 def const(tx: InstructionTranslatorBase, value: Any) -> Any:
     """The VT of a value that the slot gives for every input (None)."""
     return tx.ir_builder.literal(variables.ConstantVariable.create(value))
-
-
-def expect_builtin(tx: InstructionTranslatorBase, *vts: Any) -> None:
-    """The next call hashes or compares vts. If one can run user code, there is no
-    recording: a replay that fails runs the call again."""
-    if tx.ir_builder.enabled and not all(map(_is_builtin, vts)):
-        tx.ir_builder.unsupported("a hash or a compare with user code")
-
-
-def _is_builtin(vt: Any) -> bool:
-    if issubclass(type(vt), variables.LazyVariableTracker):
-        vt = vt.realize()
-    return type(vt) in _builtin_vts()
-
-
-@functools.cache
-def _builtin_vts() -> frozenset[type]:
-    v = variables
-    containers = (v.ListVariable, v.TupleVariable, v.SizeVariable, v.SliceVariable)
-    dicts = (v.ConstDictVariable, v.DictKeysVariable, v.DictValuesVariable)
-    others = (v.DictItemsVariable, v.SetVariable, v.FrozensetVariable)
-    constants = v.constant._CONSTANT_VT_CLASSES
-    return frozenset((*containers, *dicts, *others, *constants))

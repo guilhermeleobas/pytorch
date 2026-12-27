@@ -20,6 +20,7 @@ in sets.py.
 import collections
 import functools
 import gc
+import operator
 import sys
 import types
 import weakref
@@ -814,17 +815,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 f"cannot use '{key.python_qualified_name()}' as a dict key ({message})",
             )
 
-    def _hash_key(
-        self,
-        tx: "InstructionTranslatorBase",
-        key: VariableTracker,
-        site: str,
-        reword: bool = True,
-    ) -> Any:
-        """key as a HashableTracker. site: the code, with {d} and {key}."""
-        ir.expect_builtin(tx, self, key)
-        return ir.call(tx, leaves.dict_key, self, key, site, reword)
-
     def mp_subscript_impl(
         self,
         tx: "InstructionTranslatorBase",
@@ -832,14 +822,25 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker:
         # dict_subscript: https://github.com/python/cpython/blob/62a6e898e01/Objects/dictobject.c#L3673-L3706
         # Unhashable key check happens inside HashableTracker (tp_hash_impl -> TypeError).
-        hashed = self._hash_key(tx, key, "{d}[{key}]")
-        value = ir.call(tx, leaves.dict_lookup, ir.unbox(self), hashed)
+        ir.call(tx, _guard_nan_key, [key])
+        hashed = ir.call(tx, HashableTracker, [key])
+        value = ir.call(tx, type(self.unbox()).get, [ir.unbox(self), hashed])
         if value is not None:
             return value
         if hasattr(self.python_type(), "__missing__"):
-            ir.call(tx, leaves.guard_key, self, hashed, False)
+            ir.call(
+                tx,
+                type(self).install_dict_contains_guard,
+                [self, tx, hashed],
+                {"key_present": False},
+            )
             return self.call_method(tx, "__missing__", [key], {})
-        ir.call(tx, leaves.guard_key, self, hashed, False)
+        ir.call(
+            tx,
+            type(self).install_dict_contains_guard,
+            [self, tx, hashed],
+            {"key_present": False},
+        )
         raise_observed_exception(KeyError, tx, args=[key])
 
     def sq_contains_impl(
@@ -848,9 +849,15 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         item: VariableTracker,
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L4657-L4668
-        key = self._hash_key(tx, item, "{key} in {d}")
-        found = ir.call(tx, leaves.dict_has, ir.unbox(self), key)
-        ir.call(tx, leaves.guard_key, self, key, ir.unbox(found))
+        ir.call(tx, _guard_nan_key, [item])
+        key = ir.call(tx, HashableTracker, [item])
+        found = ir.call(tx, operator.contains, [ir.unbox(self), key])
+        ir.call(
+            tx,
+            type(self).install_dict_contains_guard,
+            [self, tx, key],
+            {"key_present": ir.unbox(found)},
+        )
         return found
 
     def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
@@ -893,8 +900,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        ir.call(tx, leaves.guard_order, self)
-        return ir.call(tx, leaves.dict_view, self, DictItemsVariable)
+        ir.call(tx, ConstDictVariable.install_dict_order_guard, [self, tx])
+        return ir.call(tx, DictItemsVariable.create, [self])
 
     def dict_keys(
         self,
@@ -902,8 +909,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        ir.call(tx, leaves.guard_order, self)
-        return ir.call(tx, leaves.dict_view, self, DictKeysVariable)
+        ir.call(tx, ConstDictVariable.install_dict_order_guard, [self, tx])
+        return ir.call(tx, DictKeysVariable.create, [self])
 
     def dict_values(
         self,
@@ -911,8 +918,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        ir.call(tx, leaves.guard_order, self)
-        return ir.call(tx, leaves.dict_view, self, DictValuesVariable)
+        ir.call(tx, ConstDictVariable.install_dict_order_guard, [self, tx])
+        return ir.call(tx, DictValuesVariable.create, [self])
 
     def _new_dict(
         self, items: dict[HashableTracker, VariableTracker]
@@ -927,8 +934,9 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        ir.call(tx, leaves.guard_keys, self)
-        return ir.call(tx, leaves.dict_copy, self)
+        ir.call(tx, type(self).install_dict_keys_match_guard, [self])
+        items = ir.call(tx, type(self.unbox()).copy, [ir.unbox(self)])
+        return ir.call(tx, type(self)._new_dict, [self, items])
 
     def dict_get(
         self,
@@ -938,13 +946,18 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker:
         check_positional(tx, "get", len(args), 1, 2)
         default = len(args) == 2
-        site = "{d}.get({key}, default)" if default else "{d}.get({key})"
-        key = self._hash_key(tx, args[0], site)
-        value = ir.call(tx, leaves.dict_lookup, ir.unbox(self), key)
+        ir.call(tx, _guard_nan_key, [args[0]])
+        key = ir.call(tx, HashableTracker, [args[0]])
+        value = ir.call(tx, type(self.unbox()).get, [ir.unbox(self), key])
         if value is not None:
             # Key guarding - Nothing to do.
             return value
-        ir.call(tx, leaves.guard_key, self, key, False)
+        ir.call(
+            tx,
+            type(self).install_dict_contains_guard,
+            [self, tx, key],
+            {"key_present": False},
+        )
         return args[1] if default else ir.const(tx, None)
 
     def dict_pop(
@@ -960,13 +973,32 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         ordered = isinstance(self, OrderedDictVariable)
         # OrderedDict.pop uses PyObject_Hash, including for an empty mapping.
         if not ordered and not ir.is_true(tx, ir.unbox(self)):
-            ir.call(tx, leaves.guard_keys, self)
+            ir.call(tx, type(self).install_dict_keys_match_guard, [self])
             if default is None:
                 raise_observed_exception(KeyError, tx, args=[args[0]])
             return default
-        site = "{d}.pop({key})" if default is None else "{d}.pop({key}, default)"
-        key = self._hash_key(tx, args[0], site, reword=not ordered)
-        return ir.call(tx, leaves.dict_pop_item, self, key, args[0], default)
+        ir.call(tx, _guard_nan_key, [args[0]])
+        key = ir.call(tx, HashableTracker, [args[0]])
+        if not ir.is_true(tx, ir.call(tx, operator.contains, [ir.unbox(self), key])):
+            ir.call(
+                tx,
+                type(self).install_dict_contains_guard,
+                [self, tx, key],
+                {"key_present": False},
+            )
+            if default is None:
+                raise_observed_exception(KeyError, tx, args=[args[0]])
+            return default
+        if isinstance(self, DunderDictVariable):
+            # Its storage is not a dict.
+            value = ir.call(tx, operator.getitem, [ir.unbox(self), key])
+            ir.call(tx, leaves.record_write, [tx, self, True])
+            ir.call(tx, operator.delitem, [ir.unbox(self), key])
+            return value
+        ir.call(tx, leaves.record_write, [tx, self, True])
+        # dict.pop would break the order of an OrderedDict.
+        pop = collections.OrderedDict.pop if ordered else dict.pop
+        return ir.call(tx, pop, [ir.unbox(self), key])
 
     def _items_for_write(
         self, tx: "InstructionTranslatorBase", *, removes: bool = False
@@ -977,7 +1009,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         should_reconstruct_all, because replay cannot express removals as
         key updates."""
         # Before the write, so the slot can run again with no recording.
-        tx.ir_builder.unsupported("a write that is not in a leaf")
+        tx.ir_builder.raise_missing("a write that is not in a leaf")
         tx.output.side_effects.mutation(self)
         if removes:
             self.should_reconstruct_all = True
@@ -997,8 +1029,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             raise_observed_exception(
                 KeyError, tx, args=["popitem(): dictionary is empty"]
             )
-        ir.call(tx, leaves.record_write, self, True)
-        return ir.call(tx, leaves.dict_popitem, ir.unbox(self))
+        k, v = self._items_for_write(tx, removes=True).popitem()
+        return variables.TupleVariable([k.vt, v])
 
     def dict_clear(
         self,
@@ -1006,11 +1038,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        if not self.is_mutable():
+        if not self.is_mutable() or isinstance(self, DunderDictVariable):
             self._items_for_write(tx, removes=True).clear()
             return ConstantVariable.create(None)
-        ir.call(tx, leaves.record_write, self, True)
-        return ir.call(tx, leaves.dict_clear, ir.unbox(self))
+        ir.call(tx, leaves.record_write, [tx, self, True])
+        return ir.call(tx, type(self.unbox()).clear, [ir.unbox(self)])
 
     def dict_update(
         self,
@@ -1024,15 +1056,21 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # __getitem__; else treat arg as iterable of (key, value) pairs.
         # kwargs are always merged on top.
         # ref: https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Objects/dictobject.c#L3571
-        ir.call(tx, _guard_updated, self)
+        ir.call(tx, _guard_updated, [tx, self])
         check_positional(tx, "update", len(args), 0, 1)
         if not args and not kwargs:
             return ConstantVariable.create(None)
-        if args and not kwargs and istype(args[0].realize(), ConstDictVariable):
+        if (
+            args
+            and not kwargs
+            and istype(args[0].realize(), ConstDictVariable)
+            and not isinstance(self, DunderDictVariable)
+        ):
             other = args[0]
-            ir.call(tx, _guard_incoming, other, self)
-            ir.call(tx, leaves.record_write, self)
-            return ir.call(tx, leaves.dict_merge, ir.unbox(self), ir.unbox(other))
+            ir.call(tx, _guard_incoming, [tx, other, self])
+            ir.call(tx, leaves.record_write, [tx, self])
+            update = type(self.unbox()).update
+            return ir.call(tx, update, [ir.unbox(self), ir.unbox(other)])
         items = self._items_for_write(tx)
         if args:
             other = args[0]
@@ -1076,7 +1114,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             isinstance(self, OrderedDictVariable)
             and self.python_type() is not collections.OrderedDict
         ):
-            tx.ir_builder.unsupported("an OrderedDict subclass")
+            tx.ir_builder.raise_missing("an OrderedDict subclass")
             # `OrderedDict_setdefault_impl` dispatches every operation for subclasses.
             contains = pysequence_contains(tx, self, args[0])
             if generic_is_true(tx, contains).as_python_constant():
@@ -1084,19 +1122,29 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             value = args[1] if len(args) == 2 else ConstantVariable.create(None)
             generic_setitem(tx, self, args[0], value)
             return value
-        ir.call(tx, leaves.guard_keys, self)
+        ir.call(tx, type(self).install_dict_keys_match_guard, [self])
         default = len(args) == 2
-        site = "{d}.setdefault({key}, default)" if default else "{d}.setdefault({key})"
-        key = self._hash_key(tx, args[0], site)
+        ir.call(tx, _guard_nan_key, [args[0]])
+        key = ir.call(tx, HashableTracker, [args[0]])
         x = args[1] if default else ir.const(tx, None)
         if not isinstance(self, OrderedDictVariable):
-            return ir.call(tx, leaves.dict_setdefault_item, self, key, x)
-        value = self.items.get(key)
-        if value is not None and type(value) is not variables.DeletedVariable:
+            ir.call(tx, leaves.check_write, [tx, self, key, False])
+            size = ir.call(tx, len, [ir.unbox(self)])
+            setdefault = type(self.unbox()).setdefault
+            value = ir.call(tx, setdefault, [ir.unbox(self), key, x])
+            new_size = ir.call(tx, len, [ir.unbox(self)])
+            inserted = ir.call(tx, int.__ne__, [ir.unbox(new_size), ir.unbox(size)])
+            # A guard cannot come after the write, so record_write gets the test.
+            when = {"when": ir.unbox(inserted)}
+            ir.call(tx, leaves.record_write, [tx, self], when)
+            return value
+        value = ir.call(tx, type(self.unbox()).get, [ir.unbox(self), key])
+        if value is not None:
             return value
         # OrderedDict.setdefault looks up, then hashes again to insert.
-        key = HashableTracker(args[0])
-        self._items_for_write(tx)[key] = x
+        key = ir.call(tx, HashableTracker, [args[0]])
+        ir.call(tx, leaves.record_write, [tx, self])
+        ir.call(tx, operator.setitem, [ir.unbox(self), key, x])
         return x
 
     def dict_reversed(
@@ -1171,6 +1219,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if pydict_check(self_) and pydict_check(other_):
             # dict.__or__ copies and merges via internal helpers, bypassing a
             # subclass's overridden copy/update.
+            self_ = cast(ConstDictVariable, self_.realize())
             new = cast(
                 ConstDictVariable, ConstDictVariable.dict_copy(self_, tx, [], {})
             )
@@ -1199,19 +1248,20 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         if not self.is_mutable():
             return super().mp_ass_subscript_impl(tx, key, value)
 
+        ir.call(tx, type(self).install_dict_keys_match_guard, [self])
+        ir.call(tx, _guard_nan_key, [key])
+        hkey = ir.call(tx, HashableTracker, [key])
         # value=None signals delete (CPython NULL sentinel).
-        deletes = value is None
-        ir.call(tx, leaves.guard_keys, self)
-        site = "del {d}[{key}]" if deletes else "{d}[{key}] = value"
-        ordered = isinstance(self, OrderedDictVariable)
-        hkey = self._hash_key(tx, key, site, reword=not ordered)
-        ir.call(tx, leaves.record_write, self, deletes)
-        return ir.call(tx, leaves.dict_ass_item, ir.unbox(self), hkey, key, value)
+        if value is not None:
+            ir.call(tx, leaves.record_write, [tx, self])
+            return ir.call(tx, operator.setitem, [ir.unbox(self), hkey, value])
+        ir.call(tx, leaves.record_write, [tx, self, True])
+        return ir.call(tx, operator.delitem, [ir.unbox(self), hkey])
 
     def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Mapping length for dict objects."""
-        ir.call(tx, leaves.guard_keys, self)
-        return ir.call(tx, len, ir.unbox(self))
+        ir.call(tx, type(self).install_dict_keys_match_guard, [self])
+        return ir.call(tx, len, [ir.unbox(self)])
 
     def clone(self, **kwargs: Any) -> VariableTracker:
         self.install_dict_keys_match_guard(
@@ -1805,7 +1855,8 @@ class BaseDictViewVariable(VariableTracker):
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Sequence length for dict view objects."""
-        return ir.call(tx, leaves.view_len, self)
+        d = ir.call(tx, getattr, [self, "dv_dict"])
+        return ir.call(tx, len, [ir.unbox(d)])
 
 
 class DictViewSetSlots(VariableTracker):
@@ -1933,7 +1984,7 @@ class DictKeysVariable(DictViewSetSlots, BaseDictViewVariable):
         # so a dict subclass's __contains__ never runs -- call the base slot
         # rather than dispatching on dv_dict's type.
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L5998-L6005
-        d = ir.call(tx, leaves.view_dict, self)
+        d = ir.call(tx, getattr, [self, "dv_dict"])
         return ConstDictVariable.sq_contains_impl(d, tx, item)
 
     tp_methods = {
@@ -2185,6 +2236,8 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
         pending = self.side_effects.pending_attr(
             self.item, name, AttrMutationKind.INSTANCE_DICT
         )
+        if type(pending) is variables.DeletedVariable:
+            raise KeyError(name)
         return self.item_dict[name] if pending is None else pending
 
     def __setitem__(self, key: kV, value: VariableTracker) -> None:
@@ -2198,6 +2251,8 @@ class SideEffectsProxyDict(collections.abc.MutableMapping[kV, VariableTracker]):
 
     def __delitem__(self, key: kV) -> None:
         name = self._maybe_unwrap_key(key)
+        if key not in self:
+            raise KeyError(name)
         self.side_effects.store_instance_dict_attr(
             self.item, name, variables.DeletedVariable()
         )
@@ -2284,9 +2339,10 @@ class DunderDictVariable(ConstDictVariable):
             result = self.dict_get(tx, args, kwargs)
         b.pin(args[0])
         name = args[0].as_python_constant()
-        value = self.owner.lookup_instance_dict(tx, name)
+        owner = self.owner.realize()
+        value = ir.call(tx, type(owner).lookup_instance_dict, [owner, tx, name])
         if value is not None and not value.is_constant_none():
-            b.unsupported("__dict__.get of a name that is present")
+            b.raise_missing("__dict__.get of a name that is present")
         if value is None:
             return args[1] if len(args) == 2 else b.literal(result)
         b.guard_result(value)

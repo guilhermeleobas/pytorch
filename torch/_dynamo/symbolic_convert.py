@@ -5471,7 +5471,7 @@ class InstructionTranslatorBase(
         self.accept_prefix_inst = True
         self.prefix_insts = []
         self.exn_vt_stack = exn_vt_stack
-        self.ir_builder = IRBuilder(self)
+        self.ir_builder = IRBuilder()
         self.latest_bytecode_queue = deque(maxlen=20)
         self._source_location_cache: dict[
             int, tuple[Instruction, SourceLocation | None]

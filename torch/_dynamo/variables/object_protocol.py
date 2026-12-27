@@ -839,10 +839,10 @@ def _wrap_index(
     """The index for sq_item: PySequence_GetItem adds the length to a negative one."""
     if obj.tp_as_sequence.sq_length is None or not pylong_check(index.python_type()):
         return index
-    if not ir.is_true(tx, ir.call(tx, operator.lt, ir.unbox(index), 0)):
+    if not ir.is_true(tx, ir.call(tx, operator.lt, [ir.unbox(index), 0])):
         return index
     length = obj.sq_length_impl(tx)
-    return ir.call(tx, operator.add, ir.unbox(index), ir.unbox(length))
+    return ir.call(tx, operator.add, [ir.unbox(index), ir.unbox(length)])
 
 
 @cache.m_cached
@@ -1208,6 +1208,10 @@ def pylong_as_ssize_t(tx: "InstructionTranslatorBase", obj: VariableTracker) -> 
     return val
 
 
+# The values of a Py_ssize_t.
+_SSIZE_T = range(-sys.maxsize - 1, sys.maxsize + 1)
+
+
 @cache.m_cached
 def pynumber_as_ssize_t(
     tx: "InstructionTranslatorBase",
@@ -1222,7 +1226,26 @@ def pynumber_as_ssize_t(
     https://github.com/python/cpython/blob/60403a5409ff2c3f3b07dd2ca91a7a3e096839c7/Objects/abstract.c#L1469
     """
     value = _pynumber_index(tx, item)
-    return ir.call(tx, leaves.long_as_ssize_t, value, item, err)
+
+    # PyLong_AsSsize_t: a symbolic int must be specialized to a concrete
+    # ssize_t (with guard) to be usable as a C index.
+    if not isinstance(value, ConstantVariable):
+        tx.ir_builder.raise_missing("an index that is not a constant")
+        val = specialize_symnode(value).as_python_constant()
+        value = ConstantVariable.create(int.__index__(val))
+
+    # The C value: no user __int__ or comparison runs on an int subclass.
+    i = ir.call(tx, int.__index__, [ir.unbox(value)])
+    if ir.is_true(tx, ir.call(tx, range.__contains__, [_SSIZE_T, ir.unbox(i)])):
+        return i
+    if err is None:
+        positive = ir.is_true(tx, ir.call(tx, int.__gt__, [ir.unbox(i), 0]))
+        return ir.const(tx, sys.maxsize if positive else -sys.maxsize - 1)
+    raise_observed_exception(
+        err,
+        tx,
+        args=[f"cannot fit '{item.python_type_name()}' into an index-sized integer"],
+    )
 
 
 def _pynumber_index(
@@ -2361,8 +2384,7 @@ def build_map(
     tx: "InstructionTranslatorBase", *items: VariableTracker
 ) -> VariableTracker:
     """{k: v, ...} for items = k, v, ..."""
-    ir.expect_builtin(tx, *items[::2])
-    return ir.call(tx, leaves.dict_from_items, *items)
+    return ir.call(tx, leaves.dict_from_items, [tx, *items])
 
 
 @cache.m_cached
@@ -2962,7 +2984,7 @@ def _getattr_dispatch(
     getset = obj.lookup_tp_getset_member(name)
     if getset is not None and getset.getter is not None:
         if has_generic_getattro(obj):
-            tx.ir_builder.unsupported("a getset of the VT")
+            tx.ir_builder.raise_missing("a getset of the VT")
         result = getset.getter(obj, tx)
         if result is not None:
             return result
@@ -3074,7 +3096,7 @@ def _user_object_hasattr(
     b = tx.ir_builder
     found = _hasattr_dispatch(tx, obj, name)
     if not found and not b.missing:
-        b.unsupported("an AttributeError")
+        b.raise_missing("an AttributeError")
     b.missing = False
     return b.literal(ConstantVariable.create(found))
 

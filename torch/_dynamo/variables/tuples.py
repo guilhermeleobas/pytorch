@@ -13,10 +13,10 @@ from torch._C._dynamo import ir as cir
 from torch._guards import ReconstructionStatus
 from torch._subclasses.fake_tensor import maybe_get_fake_constant
 
-from .. import config, graph_break_hints
+from .. import graph_break_hints
 from ..bytecode_transformation import create_build_tuple, create_call_function
 from ..exc import raise_observed_exception, raise_type_error, unimplemented
-from ..ir import ir, leaves
+from ..ir import ir
 from ..utils import (
     check_positional,
     get_fake_value,
@@ -34,6 +34,7 @@ from .lists import (
     _seq_richcompare,
     _seq_tree_map_branch,
     _seq_tree_map_with_path_branch,
+    _slice_operand,
     BaseListIteratorVariable,
 )
 from .object_protocol import (
@@ -145,7 +146,7 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         return list(self.items)
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        return ir.call(tx, len, ir.unbox(self))
+        return ir.call(tx, len, [ir.unbox(self)])
 
     mp_length_impl = sq_length_impl
 
@@ -168,10 +169,10 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
             return self.getitem_const(tx, key)
         if pyindex_check(maybe_get_python_type(key)):
             i = pynumber_as_ssize_t(tx, key)
-            return ir.call(tx, tuple.__getitem__, ir.unbox(self), ir.unbox(i))
+            return ir.call(tx, tuple.__getitem__, [ir.unbox(self), ir.unbox(i)])
         if pyslice_check(key):
-            s = ir.call(tx, leaves.index_slice, key)
-            items = ir.call(tx, tuple.__getitem__, ir.unbox(self), s)
+            s = _slice_operand(tx, key)
+            items = ir.call(tx, tuple.__getitem__, [ir.unbox(self), s])
             mutation_type = ValueMutationNew() if self.mutation_type else None
             return TupleVariable(items, mutation_type=mutation_type)
         raise_type_error(
@@ -183,7 +184,10 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         self, tx: "InstructionTranslatorBase", key: VariableTracker
     ) -> VariableTracker:
         # tupleitem: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L421-L430
-        return ir.call(tx, leaves.tuple_item, ir.unbox(self), ir.unbox(key))
+        # tuple.__getitem__ takes an index from the end, which tupleitem does not.
+        if ir.is_true(tx, ir.call(tx, operator.lt, [ir.unbox(key), 0])):
+            raise_observed_exception(IndexError, tx, args=["tuple index out of range"])
+        return ir.call(tx, tuple.__getitem__, [ir.unbox(self), ir.unbox(key)])
 
     def sq_repeat_impl(
         self, tx: "InstructionTranslatorBase", count: VariableTracker
@@ -199,11 +203,11 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
             except (MemoryError, OverflowError) as e:
                 raise_observed_exception(type(e), tx, args=list(e.args))
             return self._new_tuple(new_items)
-        if ir.is_true(tx, ir.call(tx, int.__eq__, ir.unbox(count), 1)):
+        if ir.is_true(tx, ir.call(tx, int.__eq__, [ir.unbox(count), 1])):
             return self
         if not ir.is_true(tx, ir.unbox(self)):
             return self
-        items = ir.call(tx, tuple.__mul__, ir.unbox(self), ir.unbox(count))
+        items = ir.call(tx, tuple.__mul__, [ir.unbox(self), ir.unbox(count)])
         return TupleVariable(items)
 
     def tuple_index(
@@ -324,11 +328,11 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         if istype(other.realize(), TupleVariable):
             right = ir.unbox(other)
         else:
-            tx.ir_builder.unsupported("a tuple subclass")
+            tx.ir_builder.raise_missing("a tuple subclass")
             right = tuple(unpack_iterable(tx, other))
         if pytuple_checkexact(self) and not ir.is_true(tx, right):
             return self
-        items = ir.call(tx, tuple.__add__, ir.unbox(self), right)
+        items = ir.call(tx, tuple.__add__, [ir.unbox(self), right])
         return TupleVariable(items, mutation_type=ValueMutationNew())
 
     def tp_hash_impl(self, tx: "InstructionTranslatorBase") -> tuple[int, bool]:

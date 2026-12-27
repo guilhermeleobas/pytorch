@@ -16,7 +16,7 @@ class FakeTx:
     """The part of a tx that record() uses."""
 
     def __init__(self):
-        self.ir_builder = builder.IRBuilder(self)
+        self.ir_builder = builder.IRBuilder()
 
 
 def _item(tx, t, i):
@@ -24,13 +24,13 @@ def _item(tx, t, i):
 
 
 def _getitem(tx, t, i):
-    return ir.call(tx, _item, t, ir.unbox(i))
+    return ir.call(tx, _item, [tx, t, ir.unbox(i)])
 
 
 def _first_plus_one(tx, t):
     item = getitem(tx, t, tx.ir_builder.literal(const(0)))
     one = tx.ir_builder.literal(const(1))
-    return ir.call(tx, int.__add__, ir.unbox(item), ir.unbox(one))
+    return ir.call(tx, int.__add__, [ir.unbox(item), ir.unbox(one)])
 
 
 getitem = cache.m_cached(_getitem)
@@ -89,14 +89,13 @@ class IRCacheTests(torch._dynamo.test_case.TestCase):
                 """\
 v0 = input(stack[0])
 v1 = const(0)
-v2 = call(_item, v0, v1)
+v2 = call(_item, tx, v0, v1)
      guard_is_not(v2, None)
-v3 = call(python_type, v2)
-     guard_is(v3, int)
-v4 = unbox(v2)
-v5 = const(1)
-v6 = call(int.__add__, v4, v5)
-     output(v6)""",
+     guard_type(v2, int)
+v3 = unbox(v2)
+v4 = const(1)
+v5 = call(int.__add__, v3, v4)
+     output(v5)""",
             )
 
     def test_result_goes_to_next_graph_unrealized(self):
