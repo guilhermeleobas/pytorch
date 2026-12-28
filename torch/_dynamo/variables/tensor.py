@@ -70,6 +70,7 @@ from ..exc import (
 )
 from ..external_utils import call_hook_from_backward_state
 from ..guards import GuardBuilder, install_guard
+from ..ir import ir
 from ..source import AttrSource, TensorProperty, TensorPropertySource
 from ..utils import (
     cmp_name_to_op_mapping,
@@ -3471,6 +3472,7 @@ class SymNodeVariable(VariableTracker):
                 return result
         return self._proxy_method(tx, name, args, kwargs)
 
+    @ir.opaque
     def nb_index_impl(
         self,
         tx: "InstructionTranslatorBase",

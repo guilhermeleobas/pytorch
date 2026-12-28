@@ -11,6 +11,7 @@ from torch._guards import ReconstructionStatus
 from .. import polyfills, variables
 from ..bytecode_transformation import create_call_function
 from ..exc import raise_observed_exception, raise_type_error
+from ..ir import ir
 from ..utils import guard_if_dyn, iter_contains, range_iterator, specialize_symnode
 from .base import Member, Method, readonly_setter, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
@@ -94,7 +95,8 @@ class RangeVariable(VariableTracker):  # noqa: RVT001
 
     def nb_bool_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # ref: range_bool in https://github.com/python/cpython/blob/v3.13.0/Objects/rangeobject.c#L740-L744
-        return ConstantVariable.create(self.range_length() != 0)
+        length = ir.call(tx, RangeVariable.range_length, [self])
+        return ir.call_native(tx, operator.ne, [length, 0])
 
     def range_length(self) -> int:
         lo = self.start()

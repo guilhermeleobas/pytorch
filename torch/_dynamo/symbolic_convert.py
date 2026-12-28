@@ -125,6 +125,7 @@ from .exc import (
 )
 from .funcname_cache import get_funcname
 from .guards import GuardBuilder, install_guard, strip_local_scope
+from .ir import ir
 from .ir.builder import IRBuilder
 from .output_graph import (
     CodeOptions,
@@ -275,6 +276,7 @@ tls = threading.local()
 # Prefix of the global an inlined frame's globals are guarded through when they
 # belong to no module (see get_globals_source_and_value).
 UNNAMED_SCOPE_PREFIX = "___unnamed_scope"
+_POLYFILLS = "torch._dynamo.polyfills"
 compare_op_handlers: dict[str, Any] = {
     k: SourcelessBuilder.create_internal_builtin(v).call_function
     for k, v in supported_comparison_ops.items()
@@ -4183,9 +4185,22 @@ class InstructionTranslatorBase(
             )
         )
 
+    def _unpack_node(self, seq: VariableTracker, n: int) -> list[VariableTracker]:
+        """The items of seq, a value the graph computes: each one gets a node."""
+        if not istype(seq, TupleVariable):
+            self.ir_builder.effect(f"an unpack of a {type(seq).__name__}")
+            return unpack_iterable(self, seq)
+        size = ir.call_native(self, len, [seq])
+        if not ir.is_true(self, ir.eq(self, size, n)):
+            return unpack_iterable(self, seq)
+        return [ir.call_native(self, tuple.__getitem__, [seq, i]) for i in range(n)]
+
     def UNPACK_SEQUENCE(self, inst: Instruction) -> None:
         seq = self.pop()
-        val = unpack_iterable(self, seq)
+        if self.ir_builder.inlines and self.ir_builder.lookup(seq) is not None:
+            val = self._unpack_node(seq.realize(), inst.argval)
+        else:
+            val = unpack_iterable(self, seq)
         if len(val) < inst.argval:
             raise_value_error(
                 self,
@@ -4337,9 +4352,7 @@ class InstructionTranslatorBase(
                 "expected inst.argval == 0 or inst.argval == 1 to be true"
             )
         argval = "is" if inst.argval == 0 else "is not"
-        args = self.popn(2)
-        result = compare_op_handlers[argval](self, args, {})
-        self.push(self.ir_builder.fold_is(args, result))
+        self.push(compare_op_handlers[argval](self, self.popn(2), {}))
 
     def CONTAINS_OP(self, inst: Instruction) -> None:
         if not (inst.argval == 0 or inst.argval == 1):
@@ -4873,9 +4886,8 @@ class InstructionTranslatorBase(
                 raise AssertionError(
                     "expected isinstance(self.symbolic_locals[inst.argval], NullVariable) to be true"
                 )
-            self.symbolic_locals[inst.argval] = (
-                self.output.side_effects.track_cell_new()
-            )
+            cell = self.output.side_effects.track_cell_new()
+            self.symbolic_locals[inst.argval] = self.ir_builder.literal(cell)
         else:
             self.append_prefix_inst(inst)
 
@@ -6320,8 +6332,9 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
         self.funcvar = funcvar
         self.is_inlining_dynamo_polyfill = funcvar.is_dynamo_polyfill()
         self.parent = parent
-        if parent.ir_builder.inlines:
+        if parent.ir_builder.enabled:
             self.ir_builder = parent.ir_builder
+            self.ir_builder.inlines = True
         self.num_calls = parent.num_calls
         self.symbolic_result = None
         self.nn_module_stack = parent.nn_module_stack.copy()
@@ -6468,7 +6481,13 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 self.push(self.output.side_effects.load_attr(fglobals_vt, name))
             else:
                 value = self.f_globals[name]
-                self.push(VariableTracker.build(self, value, global_source))
+                vt = VariableTracker.build(self, value, global_source)
+                module = self.f_globals.get("__name__", "")
+                if self.ir_builder.inlines and module.startswith(_POLYFILLS):
+                    # The globals of a polyfill do not change. realize: a handler
+                    # gets the VT inside a lazy one.
+                    vt = self.ir_builder.literal(vt.realize())
+                self.push(vt)
 
     def STORE_GLOBAL(self, inst: Instruction) -> None:
         if self.output.global_scope is self.f_globals:

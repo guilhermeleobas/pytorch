@@ -4,7 +4,6 @@ RecordGraph (recordgraph.py) while the instruction runs."""
 from __future__ import annotations
 
 import collections
-import contextlib
 import types
 from types import NoneType
 from typing import Any, TYPE_CHECKING
@@ -35,7 +34,7 @@ from .recordgraph import RecordGraph
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Sequence
 
     from ..symbolic_convert import InstructionTranslatorBase
     from ..variables.base import VariableTracker
@@ -70,12 +69,14 @@ class IRBuilder(cir.BuilderFlags):
         self.boxes: dict[Node, Node] = {}
         # Lazy inputs, bound to their VT when the slot realizes them.
         self.lazy: list[tuple[VariableTracker, Node]] = []
+        # Each lazy VT with a node: two of them can be the same object.
+        self.lazy_values: list[tuple[VariableTracker, Node]] = []
         # Record in the frames that the slot inlines too (a user
         # __getattribute__): they share this builder.
         self.inlines = False
         # The last AttributeError is for a name that the nodes show is missing.
         self.missing = False
-        # Dynamo added an FX node (stop()).
+        # The graph is not stored (stop()).
         self.stopped = False
         # The VTs that are the same for every input value (literal()).
         self.literals: set[int] = set()
@@ -87,11 +88,11 @@ class IRBuilder(cir.BuilderFlags):
         # issubclass: isinstance would realize a lazy VT.
         node = Input(name, issubclass(type(vt), variables.VariableTracker))
         self.graph.append(node)
-        first = self.lookup(vt)
+        first = self._alias(vt)
         if first is not None:
             # The same object in two inputs (x + x): the calls use the first
             # node, so replay must check the aliasing.
-            self.graph.append(GuardIs(node, first))
+            self._bind_alias(vt, node, first)
             return node
         self._bind(vt, node)
         if issubclass(type(vt), variables.LazyVariableTracker):
@@ -104,10 +105,36 @@ class IRBuilder(cir.BuilderFlags):
     def _bind(self, obj: object, node: Node) -> None:
         self.ids[id(obj)] = node
         self.keep.append(obj)
+        if type(obj) is variables.LazyVariableTracker:
+            self.lazy_values.append((obj, node))
         if (self.inlines and issubclass(type(obj), variables.LazyVariableTracker)) or (
             type(obj) is variables.LazyVariableTracker and obj.is_graph_result()
         ):
             self.lazy.append((obj, node))  # type: ignore[arg-type]
+
+    def _alias(self, a: object) -> Node | None:
+        """The node of the object that a is, also if a lazy VT hides it."""
+        node = self.lookup(a)
+        if node is not None or not issubclass(type(a), variables.VariableTracker):
+            return node
+        key = _identity(a)
+        for lazy, node in self.lazy_values:
+            if _identity(lazy) is key:
+                return node
+        return self.ids.get(id(key))
+
+    def _bind_alias(self, a: object, node: Node, first: Node) -> None:
+        """a, the value of node, is the object of first: use first for it."""
+        if type(a) is variables.LazyVariableTracker:
+            # Two lazy VTs of one object are two objects.
+            same = Call(_same_object, node, first)
+            same.has_value = True
+            self.graph.append(same)
+            self.graph.append(GuardTrue(same))
+        else:
+            self.graph.append(GuardIs(node, first))
+        self.ids[id(a)] = first
+        self.keep.append(a)
 
     def lookup(self, a: object) -> Node | None:
         node = self.ids.get(id(a))
@@ -145,6 +172,8 @@ class IRBuilder(cir.BuilderFlags):
         if type(a) is Unboxed:
             self.guard_result(a.a)
             return self.unbox(self.source(a.a))
+        if id(a) in self.literals and self.lookup(a) is None:
+            return a
         node = self.source(a)
         if not issubclass(type(a), variables.VariableTracker):
             return node
@@ -170,12 +199,13 @@ class IRBuilder(cir.BuilderFlags):
             self.keep.append(vt)
         return vt
 
+    def all_literals(self, args: list[VariableTracker]) -> bool:
+        return self.inlines and all(id(a) in self.literals for a in args)
+
     def fold(self, args: list[VariableTracker], out: Any) -> Any:
         """The result of a compare in an inlined frame: a literal if the args
         are, since it is then the same for every input value."""
-        if self.inlines and all(id(a) in self.literals for a in args):
-            return self.literal(out)
-        return out
+        return self.literal(out) if self.all_literals(args) else out
 
     def fold_is(self, args: list[VariableTracker], out: Any) -> Any:
         """fold() for x is y. The type of x decides x is None."""
@@ -195,7 +225,7 @@ class IRBuilder(cir.BuilderFlags):
         self.typed.add(node)
         self.graph.append(GuardType(node, vt.python_type()))  # type: ignore[attr-defined]
 
-    def pin(self, vt: VariableTracker) -> None:
+    def guard_value(self, vt: VariableTracker) -> None:
         """The code uses the value of vt at compile time (an attribute name)."""
         if not self.inlines or id(vt) in self.literals:
             return
@@ -207,9 +237,20 @@ class IRBuilder(cir.BuilderFlags):
         """An inlined frame jumps on vt."""
         if not self.inlines or id(vt) in self.literals:
             return
+        if isinstance(vt, variables.SymNodeVariable):
+            # Dynamo adds an FX node or a guard on the symbolic value.
+            return self.stop()
+        node = self.lookup(vt)
+        if node is None:
+            return self.raise_missing(f"a jump on a {type(vt).__name__}")
         self.guard_result(vt)
-        node = self.unbox(self.lookup(vt))
-        if node is None or type(value := plain(vt)) not in _PRIMITIVES:
+        node, value = self.unbox(node), plain(vt)
+        if type(value) in (list, tuple, dict):
+            # A call of len, since a guard on the value takes a primitive.
+            node, value = Call(len, node), len(value)
+            node.has_value = True
+            self.graph.append(node)
+        elif type(value) not in _PRIMITIVES:
             return self.raise_missing(f"a jump on a {type(vt).__name__}")
         self.graph.append((GuardTrue if value else GuardFalse)(node))
 
@@ -250,6 +291,12 @@ class IRBuilder(cir.BuilderFlags):
         node.has_value = out is not None
         if out is not None and type(out) not in _PRIMITIVES:
             out = _unshared(out)
+            first = self._alias(out)
+            if first is not None:
+                # Two calls gave the same object: replay checks that they do.
+                self.graph.append(node)
+                self._bind_alias(out, node, first)
+                return out
             self._bind(out, node)
         self.graph.append(node)
         return out
@@ -312,13 +359,15 @@ class IRBuilder(cir.BuilderFlags):
                 target = mapping.get(node.x)  # type: ignore[arg-type]
                 # An out that is an input (a.me is a): the input's node is not
                 # the result for other values.
-                if (
-                    out is not None
-                    and isinstance(target, Node)
-                    and isinstance(self.lookup(out), (Input, NoneType))
-                ):
+                if out is None or not isinstance(target, Node):
+                    continue
+                first = self._alias(out)
+                if isinstance(first, (Input, NoneType)):
                     out = _unshared(out)
                     self._bind(out, target)
+                elif first is not target:
+                    # An earlier call gave the same object.
+                    self._bind_alias(out, target, first)
             elif not isinstance(node, (Input, Raise)):
                 copy = mapping[node] = node.remap(mapping)
                 if isinstance(node, Call) and isinstance(copy, Call):
@@ -409,8 +458,9 @@ class IRBuilder(cir.BuilderFlags):
             raise_missing(what)
 
     def stop(self) -> None:
-        """Dynamo adds an FX node, which the IR has no nodes for yet: the slot goes
-        on with no recording, and the graph is not stored."""
+        """The slot goes on with no recording, and the graph is not stored: Dynamo
+        adds an FX node, which the IR has no nodes for yet, or traced code runs that
+        a replay must not skip."""
         self.enabled = self.inlines = False
         self.stopped = True
 
@@ -423,6 +473,24 @@ class IRBuilder(cir.BuilderFlags):
 
 def _is_exception_type(a: object) -> bool:
     return isinstance(a, type) and issubclass(a, BaseException)
+
+
+def _identity(vt: Any) -> object:
+    """What two VTs of the same object share: the real VT, or the value of a
+    lazy VT that has none yet."""
+    if type(vt) is not variables.LazyVariableTracker:
+        return vt
+    if vt.is_realized() or vt.is_graph_result():
+        return vt.unwrap()
+    value = vt.peek_value()
+    from ..symbolic_convert import InstructionTranslator
+
+    tx = InstructionTranslator.current_tx()
+    return tx.output.side_effects.id_to_variable.get(id(value), value)
+
+
+def _same_object(a: Any, b: Any) -> bool:
+    return _identity(a) is _identity(b)
 
 
 def _storage(obj: object) -> object | None:
@@ -497,19 +565,6 @@ def plain(a: object) -> Any:
     return a
 
 
-@contextlib.contextmanager
-def paused(tx: InstructionTranslatorBase) -> Iterator[None]:
-    """No nodes while Dynamo itself makes and raises an exception for a slot."""
-    outer = tx.ir_builder
-    builder = tx.ir_builder = IRBuilder()
-    try:
-        yield
-    finally:
-        tx.ir_builder = outer
-        if builder.stopped:
-            outer.stop()
-
-
 def record(
     tx: InstructionTranslatorBase,
     inputs: list[VariableTracker],
@@ -520,20 +575,21 @@ def record(
     result. A result of None (a store) has no output node; an exception ends
     the graph with a raise node, and `graph` is filled when it propagates."""
     outer = tx.ir_builder
-    builder = tx.ir_builder = IRBuilder(inputs, graph)
-    builder.inlines = outer.inlines
+    tx.ir_builder = IRBuilder(inputs, graph)
+    tx.ir_builder.inlines = outer.inlines
     try:
         out = run()
-        if out is not None and not builder.stopped:
-            builder.output(out)
+        if out is not None and not tx.ir_builder.stopped:
+            tx.ir_builder.output(out)
     except MissingNodes:
         raise
     except BaseException as e:
-        outer.missing = builder.missing
+        outer.missing = tx.ir_builder.missing
         graph.append(Raise(type(e)))
         raise
     finally:
+        stopped = tx.ir_builder.stopped
         tx.ir_builder = outer
-        if builder.stopped:
+        if stopped:
             outer.stop()
     return out

@@ -549,7 +549,7 @@ class BaseSetVariable(VariableTracker):
         return BaseSetVariable.symmetric_difference(self_, tx, [other_], {})
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        return ir.call(tx, len, [ir.unbox(self)])
+        return ir.call_native(tx, len, [self])
 
     def tp_richcompare_impl(
         self,

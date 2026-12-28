@@ -4269,7 +4269,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         except ObservedAttributeError:
             handle_observed_exception(tx)
             if not tx.ir_builder.missing:
-                tx.ir_builder.raise_missing("an AttributeError")
+                # Traced code raised it.
+                tx.ir_builder.stop()
             tx.ir_builder.missing = False
             result = None
         if result is not None:
@@ -4384,7 +4385,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             # The getter records into the same graph.
             tx.ir_builder.inlines = tx.ir_builder.enabled
         elif not isinstance(type_attr, types.MemberDescriptorType) and not (
-            # Its reads have the nodes (DunderDictVariable.dunder_dict_get).
+            # get_dict_vt has a node.
             tx.ir_builder.inlines
             and name == "__dict__"
             and self._dict_is_c_descriptor()
@@ -4401,7 +4402,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                     ],
                     kwargs={"name": ConstantVariable.create(name), "obj": self},
                 )
-            return self.get_dict_vt(tx)
+            return ir.call(tx, type(self).get_dict_vt, [self, tx])
 
         # TODO(anijain2305) - Investigate if we need specialization for more
         # dunder attrs. inspect.getattr_static does not return correct value for
@@ -4712,6 +4713,9 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         getattr_fn = self._check_for_getattr()
         py_value = self.get_python_backed_value().unsafe_raw()
         if isinstance(getattr_fn, types.FunctionType):
+            # The code below is for the object that is read, so a graph cannot
+            # skip it.
+            tx.ir_builder.stop()
             if not self._object_has_getattribute:
                 if self.cls_source is not None and not is_constant_source(
                     self.cls_source
@@ -4734,10 +4738,8 @@ class UserDefinedObjectVariable(UserDefinedVariable):
                 and istype(py_value._buffers, dict)  # type: ignore[attr-defined]
                 and istype(py_value._modules, dict)  # type: ignore[attr-defined]
             ):
-                tx.ir_builder.raise_missing("nn.Module.__getattr__")
                 out = self.manually_trace_nn_module_getattr(tx, name)
             else:
-                tx.ir_builder.raise_missing("a user __getattr__")
                 new_source = None
                 if self.source:
                     new_source = AttrSource(self.source, "__getattr__")

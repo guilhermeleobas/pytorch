@@ -1,5 +1,7 @@
 # Owner(s): ["module: dynamo"]
-from types import SimpleNamespace
+import operator
+from types import FunctionType, SimpleNamespace
+from unittest.mock import patch
 
 import torch._dynamo
 import torch._dynamo.test_case
@@ -9,6 +11,7 @@ from torch._dynamo.ir import builder, cache, ir
 from torch._dynamo.utils import counters
 from torch._dynamo.variables.constant import ConstantVariable
 from torch._dynamo.variables.lazy import LazyVariableTracker
+from torch._dynamo.variables.lists import ListVariable
 from torch.testing._internal.common_utils import HardwareClassification
 
 
@@ -174,8 +177,7 @@ v2 = call(int.__neg__, v1)
         @cache.m_cached
         def inner(tx, a):
             ran.append("inner")
-            with builder.paused(tx):
-                tx.ir_builder.stop()
+            tx.ir_builder.stop()
             tx.ir_builder.raise_missing("a test")
             return const(1)
 
@@ -210,14 +212,98 @@ v2 = call(int.__neg__, v1)
         first_plus_one(self.tx, self.t)
         self.assertEqual(counters["m_cache"], {"m_cache_miss": 2})
 
+    # A slot with no ir.call.
+    @patch.object(ListVariable, "tp_richcompare_impl", lambda *args: const(True))
     def test_gap_leaves_compile(self):
-        def fn(x, d):
-            return x + (d.keys() == {"a": 1}.keys())
+        def fn(x, y):
+            return x + (y == [1])
 
         with self.assertRaisesRegex(MethodSpecializationError, "generic_richcompare"):
-            torch.compile(fn, backend="eager")(torch.ones(1), {"a": 1})
+            torch.compile(fn, backend="eager")(torch.ones(1), [1])
         with config.patch(enable_method_specialization=False):
-            torch.compile(fn, backend="eager")(torch.ones(1), {"a": 1})
+            torch.compile(fn, backend="eager")(torch.ones(1), [1])
+
+    def test_dict_and_list_compare(self):
+        # One IR cache for all of the pairs: the graph of one pair must not be
+        # used for a pair that takes another path.
+        nan = float("nan")
+        d, l = {1: 2}, [5]
+        pairs = [
+            # The same object on both sides, then two objects.
+            ({1: d}, {1: d}),
+            ({1: d}, {1: {1: 9}}),
+            ([l], [l]),
+            ([l], [[6]]),
+            ({1: 2}, {}),
+            ({}, {}),
+            ({1: 2}, {1: 2}),
+            ({1: 2}, {1: 3}),
+            ({1: 2}, {3: 2}),
+            ({1: 2, 3: 4}, {3: 4, 1: 2}),
+            ({1: nan}, {1: nan}),
+            ({1: nan}, {1: float("nan")}),
+            ({1: {2: 3}}, {1: {2: 4}}),
+        ]
+
+        def fn(x, a, b):
+            keys = isinstance(a, dict) and (a.keys() == b.keys(), a.keys() != b.keys())
+            return x + 1, a == b, a != b, keys
+
+        for i, (a, b) in enumerate(pairs):
+            # A new name: an int that changes between calls becomes symbolic.
+            code = fn.__code__.replace(co_name=f"fn_{i}")
+            f = FunctionType(code, globals())
+            opt_f = torch.compile(f, backend="eager", fullgraph=True)
+            x = torch.ones(1)
+            self.assertEqual(opt_f(x, a, b), f(x, a, b))
+
+    def test_compare(self):
+        for op in ("lt", "gt", "eq"):
+            fn = getattr(ir, op)
+            compare = cache.m_cached(lambda tx, a, b, fn=fn: fn(tx, a, b))
+            is_op_zero = cache.m_cached(lambda tx, a, fn=fn: fn(tx, a, 0))
+            for a in (-1, 0, 1):
+                expected = getattr(operator, op)(a, 0)
+                self.assertIs(compare(self.tx, const(a), const(0)).value, expected)
+                self.assertIs(is_op_zero(self.tx, const(a)).value, expected)
+        self.assertEqual(counters["m_cache"], {"m_cache_miss": 6, "m_cache_hit": 12})
+
+    def test_is_false(self):
+        @cache.m_cached
+        def sign(tx, a):
+            return ir.const(tx, "neg" if ir.is_false(tx, ir.gt(tx, a, 0)) else "pos")
+
+        for a, expected in ((1, "pos"), (2, "pos"), (-1, "neg"), (-2, "neg")):
+            self.assertEqual(sign(self.tx, const(a)).value, expected)
+
+    def test_call_native(self):
+        @cache.m_cached
+        def fn(tx, a, b):
+            total = ir.call_native(tx, int.__add__, [a, b])
+            text = ir.call_native(tx, str, [total])
+            return ir.call_native(tx, int, [text], {"base": ir.const(tx, 16)})
+
+        for a, b in ((1, 2), (5, 5), (-3, 20)):
+            self.assertEqual(fn(self.tx, const(a), const(b)).value, int(str(a + b), 16))
+        self.assertEqual(counters["m_cache"], {"m_cache_miss": 1, "m_cache_hit": 2})
+
+    def test_opaque(self):
+        @ir.opaque
+        def total(tx, t):
+            out = const(0)
+            for item in t.items:
+                out = ir.call(tx, int.__add__, [ir.unbox(out), ir.unbox(item)])
+            return out
+
+        @ir.opaque
+        def slot_total(self, tx):
+            return total(tx, self)
+
+        for fn in (lambda tx, t: total(tx, t), lambda tx, t: slot_total(t, tx)):
+            cached = cache.m_cached(fn)
+            for t in ((1,), (1, 2, 3), ()):
+                self.assertEqual(cached(self.tx, const(t)).value, sum(t))
+        self.assertEqual(counters["m_cache"], {"m_cache_miss": 2, "m_cache_hit": 4})
 
     def test_clear_all(self):
         getitem(self.tx, self.t, const(1))

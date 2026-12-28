@@ -48,7 +48,6 @@ from ..exc import (
 )
 from ..guards import GuardBuilder, install_guard, strip_local_scope
 from ..ir import ir, leaves
-from ..ir.builder import paused
 from ..source import (
     AttrSource,
     DictGetItemSource,
@@ -935,7 +934,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         ir.call(tx, type(self).install_dict_keys_match_guard, [self])
-        items = ir.call(tx, type(self.unbox()).copy, [ir.unbox(self)])
+        items = ir.call_native(tx, type(self.unbox()).copy, [self])
         return ir.call(tx, type(self)._new_dict, [self, items])
 
     def dict_get(
@@ -1041,7 +1040,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             self._items_for_write(tx, removes=True).clear()
             return ConstantVariable.create(None)
         ir.call(tx, leaves.record_write, [tx, self, True])
-        return ir.call(tx, type(self.unbox()).clear, [ir.unbox(self)])
+        return ir.call_native(tx, type(self.unbox()).clear, [self])
 
     def dict_update(
         self,
@@ -1069,7 +1068,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             ir.call(tx, _guard_incoming, [tx, other, self])
             ir.call(tx, leaves.record_write, [tx, self])
             update = type(self.unbox()).update
-            return ir.call(tx, update, [ir.unbox(self), ir.unbox(other)])
+            return ir.call_native(tx, update, [self, other])
         items = self._items_for_write(tx)
         if args:
             other = args[0]
@@ -1128,11 +1127,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         x = args[1] if default else ir.const(tx, None)
         if not isinstance(self, OrderedDictVariable):
             ir.call(tx, leaves.check_write, [tx, self, key, False])
-            size = ir.call(tx, len, [ir.unbox(self)])
+            size = ir.call_native(tx, len, [self])
             setdefault = type(self.unbox()).setdefault
             value = ir.call(tx, setdefault, [ir.unbox(self), key, x])
-            new_size = ir.call(tx, len, [ir.unbox(self)])
-            inserted = ir.call(tx, int.__ne__, [ir.unbox(new_size), ir.unbox(size)])
+            new_size = ir.call_native(tx, len, [self])
+            inserted = ir.call_native(tx, int.__ne__, [new_size, size])
             # A guard cannot come after the write, so record_write gets the test.
             when = {"when": ir.unbox(inserted)}
             ir.call(tx, leaves.record_write, [tx, self], when)
@@ -1260,7 +1259,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Mapping length for dict objects."""
         ir.call(tx, type(self).install_dict_keys_match_guard, [self])
-        return ir.call(tx, len, [ir.unbox(self)])
+        return ir.call_native(tx, len, [self])
 
     def clone(self, **kwargs: Any) -> VariableTracker:
         self.install_dict_keys_match_guard(
@@ -1300,7 +1299,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             tx, [self, other], {}
         )
         if op == "__ne__":
-            return VariableTracker.build(tx, not eq_result.as_python_constant())
+            return ir.call_native(tx, operator.not_, [eq_result])
         return eq_result
 
     def tp_getattro_impl(self, tx: "InstructionTranslatorBase", name: str):
@@ -1815,10 +1814,13 @@ class BaseDictViewVariable(VariableTracker):
     def view_iterator_cls(self) -> type[DictViewIterator]:
         raise NotImplementedError
 
-    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+    def _new_iterator(self, tx: "InstructionTranslatorBase") -> DictViewIterator:
         if self.dv_dict.source and not is_constant_source(self.dv_dict.source):
             tx.output.guard_on_key_order.add(self.dv_dict.source)
         return self.view_iterator_cls().create(self.dv_dict.items)
+
+    def tp_iter_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        return ir.call(tx, BaseDictViewVariable._new_iterator, [self, tx])
 
     def dict_view_reversed(
         self,
@@ -1855,7 +1857,7 @@ class BaseDictViewVariable(VariableTracker):
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Sequence length for dict view objects."""
         d = ir.call(tx, getattr, [self, "dv_dict"])
-        return ir.call(tx, len, [ir.unbox(d)])
+        return ir.call_native(tx, len, [d])
 
 
 class DictViewSetSlots(VariableTracker):
@@ -1932,17 +1934,11 @@ class DictViewSetSlots(VariableTracker):
 
         if not _is_set_or_dictview(other):
             return ConstantVariable.create(NotImplemented)
+        # op is in the @m_cached key.
+        op_vt = SourcelessBuilder.create(tx, cmp_name_to_op_mapping[op])
         return SourcelessBuilder.create(
             tx, polyfills.dictview_richcompare
-        ).call_function(
-            tx,
-            [
-                SourcelessBuilder.create(tx, cmp_name_to_op_mapping[op]),
-                self,
-                other,
-            ],
-            {},
-        )
+        ).call_function(tx, [tx.ir_builder.literal(op_vt), self, other], {})
 
 
 class DictKeysVariable(DictViewSetSlots, BaseDictViewVariable):
@@ -2324,29 +2320,6 @@ class DunderDictVariable(ConstDictVariable):
         self.owner = vt
         self.items = SideEffectsProxyDict(vt, tx)
 
-    def dunder_dict_get(
-        self,
-        tx: "InstructionTranslatorBase",
-        args: list[VariableTracker],
-        kwargs: dict[str, VariableTracker],
-    ) -> VariableTracker:
-        """obj.__dict__.get(name). As IR nodes, it is a read of obj's attribute."""
-        b = tx.ir_builder
-        if not b.inlines:
-            return self.dict_get(tx, args, kwargs)
-        with paused(tx):
-            result = self.dict_get(tx, args, kwargs)
-        b.pin(args[0])
-        name = args[0].as_python_constant()
-        owner = self.owner.realize()
-        value = ir.call(tx, type(owner).lookup_instance_dict, [owner, tx, name])
-        if value is not None and not value.is_constant_none():
-            b.raise_missing("__dict__.get of a name that is present")
-        if value is None:
-            return args[1] if len(args) == 2 else b.literal(result)
-        b.guard_result(value)
-        return b.literal(ConstantVariable.create(None))
-
     def can_reconstruct(
         self, codegen: "PyCodegen", *, visiting: set[int]
     ) -> ReconstructionStatus:
@@ -2412,7 +2385,6 @@ class DunderDictVariable(ConstDictVariable):
 
     # ref: https://github.com/python/cpython/blob/c3aefdb9eff0734058376b96fc86d89b1a345d75/Objects/dictobject.c#L5252-L5273
     tp_methods = {
-        "get": Method(dunder_dict_get),
         "copy": Method(dict_copy),
     }
 

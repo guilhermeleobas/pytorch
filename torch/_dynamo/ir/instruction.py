@@ -74,11 +74,8 @@ class Call(Node):
 def leaf(
     fn: Callable[..., Any], tx_at: int | None = None, names: tuple[str, ...] = ()
 ) -> Callable[..., Any]:
-    """fn as a function of (tx, *args) that records no nodes: a dict calls the
-    __eq__ of its keys, which run slots. tx_at: the index of TX in args. names:
+    """fn as a function of (tx, *args). tx_at: the index of TX in args. names:
     see Call. A method of a VT gets its VT realized, as in a slot."""
-    from .builder import paused
-
     params = getattr(getattr(fn, "__code__", None), "co_varnames", ())
     is_method = isinstance(fn, types.MethodType) or params[:1] == ("self",)
 
@@ -92,10 +89,7 @@ def leaf(
         if names:
             kwargs = dict(zip(names, args[-len(names) :]))
             args = args[: -len(names)]
-        if tx is None or not tx.ir_builder.enabled:
-            return fn(*args, **kwargs)
-        with paused(tx):
-            return fn(*args, **kwargs)
+        return fn(*args, **kwargs)
 
     return run
 

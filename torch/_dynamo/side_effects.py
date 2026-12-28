@@ -518,7 +518,10 @@ class SideEffects:
             return True
         output_graph = self.output_graph_weakref()
         if output_graph is not None:
-            output_graph.current_tx.ir_builder.effect(f"a write to {item}")
+            tx = output_graph.current_tx
+            # A literal is a cell of an inlined frame: nothing outside sees it.
+            if id(item) not in tx.ir_builder.literals:
+                tx.ir_builder.effect(f"a write to {item}")
         if (
             self.is_reconstructing_generator()
             and self._should_graph_break_for_generator_reconstruction_mutation(item)

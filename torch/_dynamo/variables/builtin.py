@@ -54,7 +54,7 @@ from ..exc import (
     UserErrorType,
 )
 from ..guards import GuardBuilder, install_guard, strip_local_scope
-from ..ir import cache
+from ..ir import cache, ir
 from ..source import (
     AttrSource,
     GetItemSource,
@@ -1172,7 +1172,7 @@ class BuiltinVariable(TypeVariable):
                 tx: "InstructionTranslatorBase", a: VariableTracker, b: VariableTracker
             ) -> VariableTracker:
                 try:
-                    return VariableTracker.build(tx, op(a.value, b.value))  # type: ignore[attr-defined]
+                    return ir.call_native(tx, op, [a, b])
                 except TypeError as exc:
                     raise_observed_exception(
                         type(exc),
@@ -1311,13 +1311,10 @@ class BuiltinVariable(TypeVariable):
                     left: VariableTracker,
                     right: VariableTracker,
                 ) -> VariableTracker | None:
-                    result = vt_identity_compare(left, right)
-                    if result is None:
-                        return None
-                    is_same = result.as_python_constant()
-                    return VariableTracker.build(
-                        tx, is_same if op.__name__ == "is_" else not is_same
-                    )
+                    result = ir.call(tx, vt_identity_compare, [left, right])
+                    if result is None or op.__name__ == "is_":
+                        return result
+                    return ir.call_native(tx, operator.not_, [result])
 
                 result.append(((VariableTracker, VariableTracker), handle_is))  # type: ignore[arg-type]
 
@@ -1404,6 +1401,9 @@ class BuiltinVariable(TypeVariable):
             name = self.fn.__name__
 
         return f"{self.__class__.__name__}({name})"
+
+    def unbox(self) -> Any:
+        return self.fn
 
     def as_python_constant(self) -> Any:
         return self.fn
@@ -3389,7 +3389,7 @@ class BuiltinVariable(TypeVariable):
         result = generic_is_true(tx, a)
         if isinstance(result, SymNodeVariable):
             return self.call_not_(tx, result)
-        return VariableTracker.build(tx, not result.as_python_constant())
+        return ir.call_native(tx, operator.not_, [result])
 
     def call_contains(
         self, tx: "InstructionTranslatorBase", a: VariableTracker, b: VariableTracker
@@ -3591,7 +3591,6 @@ class GetAttrBuiltinVariable(BuiltinVariable):
         ):
             name = args[1]
             if isinstance(name, ConstantVariable) and type(name.value) is str:
-                tx.ir_builder.pin(name)
                 return _user_object_getattr_builtin(tx, args[0], name.value, *args[2:])
         return self._call_function(tx, args, kwargs)
 
@@ -3730,7 +3729,6 @@ class HasAttrBuiltinVariable(BuiltinVariable):
         from .object_protocol import generic_hasattr
 
         obj, attr = args
-        tx.ir_builder.pin(attr)
         return generic_hasattr(tx, obj, attr)
 
 

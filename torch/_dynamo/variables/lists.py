@@ -203,6 +203,7 @@ def _seq_tree_map_with_path_branch(
     )
 
 
+@ir.opaque
 def _seq_richcompare(
     self: "ListVariable | TupleVariable | DequeVariable",
     tx: "InstructionTranslatorBase",
@@ -441,10 +442,11 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         return list(self.items)
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        return ir.call(tx, len, [ir.unbox(self)])
+        return ir.call_native(tx, len, [self])
 
     mp_length_impl = sq_length_impl
 
+    @ir.opaque
     def sq_contains_impl(
         self, tx: "InstructionTranslatorBase", item: VariableTracker
     ) -> VariableTracker:
@@ -463,7 +465,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         # list_subscript: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L3689-L3710
         if pyindex_check(maybe_get_python_type(key)):
             i = pynumber_as_ssize_t(tx, key)
-            return ir.call(tx, list.__getitem__, [ir.unbox(self), ir.unbox(i)])
+            return ir.call_native(tx, list.__getitem__, [self, i])
         if pyslice_check(key):
             s = _slice_operand(tx, key)
             items = ir.call(tx, list.__getitem__, [ir.unbox(self), s])
@@ -478,15 +480,15 @@ class ListVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker:
         # list_item: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L335-L351
         # list.__getitem__ takes an index from the end, which list_item does not.
-        if ir.is_true(tx, ir.call(tx, operator.lt, [ir.unbox(key), 0])):
+        if ir.is_true(tx, ir.call_native(tx, operator.lt, [key, 0])):
             raise_observed_exception(IndexError, tx, args=["list index out of range"])
-        return ir.call(tx, list.__getitem__, [ir.unbox(self), ir.unbox(key)])
+        return ir.call_native(tx, list.__getitem__, [self, key])
 
     def sq_repeat_impl(
         self, tx: "InstructionTranslatorBase", count: VariableTracker
     ) -> VariableTracker:
         # list_repeat: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L775-L816
-        items = ir.call(tx, list.__mul__, [ir.unbox(self), ir.unbox(count)])
+        items = ir.call_native(tx, list.__mul__, [self, count])
         return ListVariable(items, mutation_type=ValueMutationNew())
 
     def list_index(
@@ -556,7 +558,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         if istype(iterable, (ListVariable, variables.TupleVariable)):
             if ir.is_true(tx, ir.unbox(iterable)):
                 ir.call(tx, leaves.record_write, [tx, self])
-                ir.call(tx, list.extend, [ir.unbox(self), ir.unbox(iterable)])
+                ir.call_native(tx, list.extend, [self, iterable])
             return ConstantVariable.create(None)
         # CPython extends from a snapshot when the list extends itself.
         if iterable is self:
@@ -900,13 +902,13 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         if not self.is_mutable():
             return super().sq_ass_item_impl(tx, key, value)
         # list.__setitem__ takes an index from the end, which list_ass_item does not.
-        if ir.is_true(tx, ir.call(tx, operator.lt, [ir.unbox(key), 0])):
+        if ir.is_true(tx, ir.call_native(tx, operator.lt, [key, 0])):
             msg = "list assignment index out of range"
             raise_observed_exception(IndexError, tx, args=[msg])
         ir.call(tx, leaves.record_write, [tx, self])
         # value=None signals delete (CPython NULL sentinel).
         if value is None:
-            return ir.call(tx, list.__delitem__, [ir.unbox(self), ir.unbox(key)])
+            return ir.call_native(tx, list.__delitem__, [self, key])
         return ir.call(tx, list.__setitem__, [ir.unbox(self), ir.unbox(key), value])
 
     def mp_ass_subscript_impl(
@@ -968,7 +970,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
                 f"can only concatenate list (not '{other.python_type_name()}') to list",
             )
         if istype(other.realize(), ListVariable):
-            items = ir.call(tx, list.__add__, [ir.unbox(self), ir.unbox(other)])
+            items = ir.call_native(tx, list.__add__, [self, other])
         else:
             tx.ir_builder.raise_missing("a list subclass")
             items = self.items + unpack_iterable(tx, other)

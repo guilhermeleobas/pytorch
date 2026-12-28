@@ -9,7 +9,7 @@ from typing import Any, TYPE_CHECKING
 from torch._C._dynamo import ir as cir
 
 from .. import variables
-from ..exc import Unsupported
+from ..exc import handle_observed_exception, ObservedAttributeError, Unsupported
 from ..source import AttrSource
 
 
@@ -74,7 +74,8 @@ def bind_method(tx: Any, obj: Any, name: str, fn: types.FunctionType) -> Any:
 
 
 def member(tx: Any, obj: Any, name: str, descr: types.MemberDescriptorType) -> Any:
-    """The value of a __slots__ member, or of the pending write to it."""
+    """The value of a __slots__ member, or of the pending write to it. None if it
+    is not set."""
     obj = obj.realize()
     result = tx.output.side_effects.pending_attr(
         obj, name, variables.base.AttrMutationKind.GENERIC_SETATTR
@@ -83,7 +84,10 @@ def member(tx: Any, obj: Any, name: str, descr: types.MemberDescriptorType) -> A
         source = AttrSource(obj.source, name) if obj.source else None
         descr_vt = variables.MemberDescriptorVariable.create(descr, source)
         # member_get does not use the owner, so do not build its VT.
-        result = descr_vt.tp_descr_get_impl(tx, obj, None)
+        try:
+            result = descr_vt.tp_descr_get_impl(tx, obj, None)
+        except ObservedAttributeError:
+            handle_observed_exception(tx)
     # type(), not isinstance: that would realize a lazy VT.
     return None if type(result) is variables.DeletedVariable else result
 
