@@ -35,6 +35,7 @@ from ..exc import (
     TorchDynamoException,
     unimplemented,
 )
+from ..ir import ir
 from ..utils import raise_args_mismatch, tracked_repr, unpack_iterable
 from .base import Method, ValueMutationNew, VariableTracker
 from .constant import ConstantVariable
@@ -937,18 +938,25 @@ class DictViewIterator(IteratorVariable):
     ) -> VariableTracker:
         raise NotImplementedError
 
+    def _next_item(self, tx: "InstructionTranslatorBase") -> VariableTracker | None:
+        for key, value in self._iter:
+            return self.yield_item(tx, key, value)
+        return None
+
     def tp_iternext_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         # dictiter_iternextkey/value/item and setiter_iternext:
         # https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5125-L5578
         try:
-            key, value = next(self._iter)
-        except (RuntimeError, StopIteration) as e:
+            item = ir.call(tx, DictViewIterator._next_item, [self, tx])
+        except RuntimeError as e:
             raise_observed_exception(
                 type(e),
                 tx,
                 args=[VariableTracker.build(tx, a) for a in e.args],
             )
-        return self.yield_item(tx, key, value)
+        if item is None:
+            raise_observed_exception(StopIteration, tx)
+        return item
 
     def dict_view_iter_length_hint(
         self,

@@ -629,6 +629,7 @@ def pyobject_length_hint(
     return ConstantVariable.create(val)
 
 
+@cache.m_cached
 def generic_is_true(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -638,14 +639,6 @@ def generic_is_true(
 
     Resolution order: constants → nb_bool → mp_length/sq_length → truthy.
     """
-    from .constant import ConstantVariable
-
-    if obj.is_python_constant():
-        try:
-            return ConstantVariable.create(bool(obj.as_python_constant()))
-        except Exception as e:
-            raise_observed_exception(type(e), tx, args=[str(e)])
-
     if obj.tp_as_number.nb_bool:
         return obj.nb_bool_impl(tx)
 
@@ -655,16 +648,16 @@ def generic_is_true(
 
         if isinstance(length, SymNodeVariable):
             return SymNodeVariable.create(tx, length.as_proxy() > 0)
-        length_val = length.as_python_constant()
-        if length_val < 0:
+
+        if ir.is_true(tx, ir.lt(tx, length, 0)):
             raise_observed_exception(
                 ValueError, tx, args=["__len__() should return >= 0"]
             )
-        return ConstantVariable.create(length_val > 0)
+        return ir.gt(tx, length, 0)
     except ObservedTypeError:
         handle_observed_exception(tx)
 
-    return ConstantVariable.create(True)
+    return ir.const(tx, True)
 
 
 _repr_running: set[int] = set()
@@ -839,10 +832,10 @@ def _wrap_index(
     """The index for sq_item: PySequence_GetItem adds the length to a negative one."""
     if obj.tp_as_sequence.sq_length is None or not pylong_check(index.python_type()):
         return index
-    if not ir.is_true(tx, ir.call(tx, operator.lt, [ir.unbox(index), 0])):
+    if not ir.is_true(tx, ir.call_native(tx, operator.lt, [index, 0])):
         return index
     length = obj.sq_length_impl(tx)
-    return ir.call(tx, operator.add, [ir.unbox(index), ir.unbox(length)])
+    return ir.call_native(tx, operator.add, [index, length])
 
 
 @cache.m_cached
@@ -1102,7 +1095,7 @@ def pynumber_float(
     # https://github.com/python/cpython/blob/v3.13.0/Objects/abstract.c#L1691
     if issubclass(obj.python_type(), (str, bytes)):
         try:
-            return ConstantVariable.create(float(obj.as_python_constant()))
+            return ir.call_native(tx, float, [obj])
         except ValueError as e:
             raise_observed_exception(ValueError, tx, args=[str(e)])
 
@@ -1230,16 +1223,15 @@ def pynumber_as_ssize_t(
     # PyLong_AsSsize_t: a symbolic int must be specialized to a concrete
     # ssize_t (with guard) to be usable as a C index.
     if not isinstance(value, ConstantVariable):
-        tx.ir_builder.raise_missing("an index that is not a constant")
-        val = specialize_symnode(value).as_python_constant()
-        value = ConstantVariable.create(int.__index__(val))
+        val = ir.call(tx, specialize_symnode, [value])
+        value = ir.call_native(tx, int.__index__, [val])
 
     # The C value: no user __int__ or comparison runs on an int subclass.
-    i = ir.call(tx, int.__index__, [ir.unbox(value)])
-    if ir.is_true(tx, ir.call(tx, range.__contains__, [_SSIZE_T, ir.unbox(i)])):
+    i = ir.call_native(tx, int.__index__, [value])
+    if ir.is_true(tx, ir.call_native(tx, range.__contains__, [_SSIZE_T, i])):
         return i
     if err is None:
-        positive = ir.is_true(tx, ir.call(tx, int.__gt__, [ir.unbox(i), 0]))
+        positive = ir.is_true(tx, ir.call_native(tx, int.__gt__, [i, 0]))
         return ir.const(tx, sys.maxsize if positive else -sys.maxsize - 1)
     raise_observed_exception(
         err,
@@ -1248,6 +1240,7 @@ def pynumber_as_ssize_t(
     )
 
 
+@cache.m_cached
 def _pynumber_index(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -3093,12 +3086,12 @@ def _user_object_hasattr(
 ) -> VariableTracker:
     # The nodes of the read fail when the attribute is missing, and the nodes of
     # the miss fail when it is found.
-    b = tx.ir_builder
     found = _hasattr_dispatch(tx, obj, name)
-    if not found and not b.missing:
-        b.raise_missing("an AttributeError")
-    b.missing = False
-    return b.literal(ConstantVariable.create(found))
+    if not found and not tx.ir_builder.missing:
+        # Traced code raised it.
+        tx.ir_builder.stop()
+    tx.ir_builder.missing = False
+    return tx.ir_builder.literal(ConstantVariable.create(found))
 
 
 def _hasattr_dispatch(

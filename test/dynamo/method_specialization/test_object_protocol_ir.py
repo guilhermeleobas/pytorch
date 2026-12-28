@@ -1214,7 +1214,7 @@ v3 = const(False)
         self.check(fn, make)
 
     def test_missing_without_nodes(self):
-        # An unset slot, or a raise in user code: False is not for all values.
+        # False for an unset slot has a graph, and a raise in user code has none.
         class Raises(Attr):
             @property
             def p(self):
@@ -1236,8 +1236,9 @@ v3 = const(False)
             return SlotAttr(1), b
 
         self.check(fn, make)
-        (graph,) = _attr_graphs(SlotAttr, "unset", op._user_object_hasattr)
-        self.assertIn("const(True)", graph)
+        unset, found = _attr_graphs(SlotAttr, "unset", op._user_object_hasattr)
+        self.assertIn("const(False)", unset)
+        self.assertIn("const(True)", found)
 
     def test_property(self):
         class P(Attr):

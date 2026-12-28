@@ -167,15 +167,18 @@ def m_cached(fn: Callable[..., Any]) -> Any:
         graph."""
         if tx.ir_builder.inlines:
             # An inlined frame records into the graph of its caller, where the
-            # nodes of the args are. fn uses the class of a user object.
+            # nodes of the args are. fn is for the types in its key.
             users = [
                 a
                 for a in args
                 if issubclass(type(a), variables.UserDefinedObjectVariable)
             ]
             tx.ir_builder.check_nodes(users)
-            for a in users:
-                tx.ir_builder.guard_class(a)
+            for a in args:
+                if a in users:
+                    tx.ir_builder.guard_class(a)
+                else:
+                    tx.ir_builder.guard_result(a)
             return fn(tx, *args)
         graphs = cache.get(key, ())
         if any(type(k) is ClassKey and k.tag == 0 for k in key):

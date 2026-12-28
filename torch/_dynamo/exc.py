@@ -611,14 +611,10 @@ def raise_observed_exception(
 
     # CPython here raises an exception. Since there is no python code, we have to manually setup the exception
     # stack and raise the exception.
-    from .ir import builder
-
-    # The slot's raise: no nodes for making the exception (builder.paused).
-    with builder.paused(tx):
-        exception_vt = SourcelessBuilder.create(tx, exc_type).call_function(
-            tx, args_, kwargs or {}
-        )
-        tx.do_raise(exception_vt, None)
+    exception_vt = SourcelessBuilder.create(tx, exc_type).call_function(
+        tx, args_, kwargs or {}
+    )
+    tx.do_raise(exception_vt, None)
 
 
 def raise_attribute_error(tx: InstructionTranslatorBase, msg: str) -> NoReturn:

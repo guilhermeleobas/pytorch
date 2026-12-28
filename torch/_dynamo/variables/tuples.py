@@ -146,7 +146,7 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         return list(self.items)
 
     def sq_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
-        return ir.call(tx, len, [ir.unbox(self)])
+        return ir.call_native(tx, len, [self])
 
     mp_length_impl = sq_length_impl
 
@@ -169,7 +169,7 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
             return self.getitem_const(tx, key)
         if pyindex_check(maybe_get_python_type(key)):
             i = pynumber_as_ssize_t(tx, key)
-            return ir.call(tx, tuple.__getitem__, [ir.unbox(self), ir.unbox(i)])
+            return ir.call_native(tx, tuple.__getitem__, [self, i])
         if pyslice_check(key):
             s = _slice_operand(tx, key)
             items = ir.call(tx, tuple.__getitem__, [ir.unbox(self), s])
@@ -185,9 +185,9 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker:
         # tupleitem: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L421-L430
         # tuple.__getitem__ takes an index from the end, which tupleitem does not.
-        if ir.is_true(tx, ir.call(tx, operator.lt, [ir.unbox(key), 0])):
+        if ir.is_true(tx, ir.call_native(tx, operator.lt, [key, 0])):
             raise_observed_exception(IndexError, tx, args=["tuple index out of range"])
-        return ir.call(tx, tuple.__getitem__, [ir.unbox(self), ir.unbox(key)])
+        return ir.call_native(tx, tuple.__getitem__, [self, key])
 
     def sq_repeat_impl(
         self, tx: "InstructionTranslatorBase", count: VariableTracker
@@ -203,11 +203,11 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
             except (MemoryError, OverflowError) as e:
                 raise_observed_exception(type(e), tx, args=list(e.args))
             return self._new_tuple(new_items)
-        if ir.is_true(tx, ir.call(tx, int.__eq__, [ir.unbox(count), 1])):
+        if ir.is_true(tx, ir.call_native(tx, int.__eq__, [count, 1])):
             return self
         if not ir.is_true(tx, ir.unbox(self)):
             return self
-        items = ir.call(tx, tuple.__mul__, [ir.unbox(self), ir.unbox(count)])
+        items = ir.call_native(tx, tuple.__mul__, [self, count])
         return TupleVariable(items)
 
     def tuple_index(
