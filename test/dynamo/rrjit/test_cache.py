@@ -70,7 +70,7 @@ def calls_leaf(tx, a):
 
 
 @unittest.skipIf(not cache.SUPPORTED, "slot graphs need Python 3.13")
-@config.patch(enable_slot_graphs=True)
+@config.patch(enable_method_specialization=True)
 class CacheTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 

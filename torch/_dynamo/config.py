@@ -604,7 +604,9 @@ enable_cpp_framelocals_guard_eval = True
 
 # Record the slots of object_protocol.py as graphs and replay them, see rrjit.
 # Python 3.13 only.
-enable_slot_graphs = os.environ.get("TORCH_DYNAMO_ENABLE_SLOT_GRAPHS", "0") == "1"
+enable_method_specialization = (
+    os.environ.get("TORCH_DYNAMO_ENABLE_METHOD_SPECIALIZATION", "0") == "1"
+)
 
 # Whether to automatically find and replace identical graph
 # regions with a call to invoke_subgraph

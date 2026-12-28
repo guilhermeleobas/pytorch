@@ -150,7 +150,7 @@ class DictTests(torch._dynamo.test_case.TestCase):
 
     def setUp(self):
         super().setUp()
-        patch = config.patch(enable_slot_graphs=True)
+        patch = config.patch(enable_method_specialization=True)
         patch.__enter__()
         self.addCleanup(patch.__exit__, None, None, None)
 

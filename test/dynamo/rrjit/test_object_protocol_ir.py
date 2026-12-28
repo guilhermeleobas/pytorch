@@ -982,7 +982,7 @@ v8 = call(getitem, v7, v4) in try
         with self.assertRaisesRegex(CannotTrace, "an exception caught"):
             trace(op.generic_getitem, (1, 2, 3), 5)
 
-    @torch._dynamo.config.patch(enable_slot_graphs=True)
+    @torch._dynamo.config.patch(enable_method_specialization=True)
     def test_list_reads_replay(self):
         # One graph per key serves lists of other lengths and indexes; a list
         # read that is not an op (x in lst) stores no graph.
@@ -996,7 +996,7 @@ v8 = call(getitem, v7, v4) in try
             self.assertEqual(opt(x, lst, i), fn(x, lst, i))
         self.assertGreater(counters["slot_graph"]["hit"], 0)
 
-    @torch._dynamo.config.patch(enable_slot_graphs=True)
+    @torch._dynamo.config.patch(enable_method_specialization=True)
     def test_list_writes_replay(self):
         # A stored write graph reports the mutation and changes the list on
         # each replay.
@@ -1019,7 +1019,7 @@ v8 = call(getitem, v7, v4) in try
             self.assertEqual(a, b)
         self.assertGreater(counters["slot_graph"]["hit"], 0)
 
-    @torch._dynamo.config.patch(enable_slot_graphs=True)
+    @torch._dynamo.config.patch(enable_method_specialization=True)
     def test_ordered_dict_and_list_iadd(self):
         # The list += is a write: it runs every time.
         def fn(x):
@@ -1045,7 +1045,7 @@ v8 = call(getitem, v7, v4) in try
         with self.assertRaises(NotImplementedError):
             variables.UserDefinedObjectVariable(object()).unbox()
 
-    @torch._dynamo.config.patch(enable_slot_graphs=True)
+    @torch._dynamo.config.patch(enable_method_specialization=True)
     def test_tuple_getitem_overflow_is_observed(self):
         # The op raises a plain IndexError: user code must be able to catch it.
         t = (1, 2, 3)
@@ -1248,7 +1248,7 @@ class CachedIRTests(torch._dynamo.test_case.TestCase):
         graph = trace(op.generic_getitem, (1, 2, 3), slice(0, 2))
         self.assertEqual(replay(graph, (4, 5, 6), slice(1, None)), (5, 6))
 
-    @torch._dynamo.config.patch(enable_slot_graphs=True)
+    @torch._dynamo.config.patch(enable_method_specialization=True)
     def test_hit_matches_eager(self):
         t = (3, 4, 5)
 
@@ -1325,7 +1325,7 @@ class Block(torch.nn.Module):
         return x if self.sub is None else self.sub(x)
 
 
-@torch._dynamo.config.patch(enable_slot_graphs=True)
+@torch._dynamo.config.patch(enable_method_specialization=True)
 class GetattrTests(torch._dynamo.test_case.TestCase):
     """A read of an attribute has no graph yet. These tests check that Dynamo
     gives what eager gives with the flag on."""
@@ -1701,7 +1701,7 @@ class GetattrTests(torch._dynamo.test_case.TestCase):
         # nn.Module.__getattr__ is not recorded.
         # sub is None: it is in the instance __dict__.
         torch._dynamo.reset()
-        with torch._dynamo.config.patch(enable_slot_graphs=False):
+        with torch._dynamo.config.patch(enable_method_specialization=False):
             self.assertEqual(got, self._compile_module(make, x))
         self.assertEqual(got[0], make()(x))
 

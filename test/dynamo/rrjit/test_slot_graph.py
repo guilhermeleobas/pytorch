@@ -182,7 +182,7 @@ v8 = box(v7)
             return x, a, b, a - b, a < b
 
         x = torch.ones(1)
-        with config.patch(enable_slot_graphs=True):
+        with config.patch(enable_method_specialization=True):
             got = torch.compile(fn, backend="eager", fullgraph=True)(x)
         self.assertEqual(got, fn(x))
         self.assertGreater(counters["slot_graph"]["hit"], 0)
@@ -195,7 +195,7 @@ v8 = box(v7)
 
         x = torch.ones(1)
         a, b = [1, 2, 3], [1, 2, 3]
-        with config.patch(enable_slot_graphs=True):
+        with config.patch(enable_method_specialization=True):
             got = torch.compile(fn, backend="eager", fullgraph=True)(x, a)
         self.assertEqual(got, fn(x, b))
         self.assertEqual(a, b)
@@ -212,7 +212,7 @@ v8 = box(v7)
             return x, out
 
         x = torch.ones(1)
-        with config.patch(enable_slot_graphs=True):
+        with config.patch(enable_method_specialization=True):
             got = torch.compile(fn, backend="eager", fullgraph=True)(x)
         self.assertEqual(got, fn(x))
 

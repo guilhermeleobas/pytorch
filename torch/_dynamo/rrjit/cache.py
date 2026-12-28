@@ -43,7 +43,7 @@ def clear_all() -> None:
 
 def is_enabled() -> bool:
     """The config flag, for a new frame."""
-    if not SUPPORTED or not config.enable_slot_graphs:
+    if not SUPPORTED or not config.enable_method_specialization:
         return False
     if not _vt_classes:
         _vt_classes.update(_cacheable())

@@ -21,7 +21,7 @@ from common import CONFIG, git, ROOT
 
 
 WORK = ROOT / "work"
-FLAG = "TORCH_DYNAMO_ENABLE_SLOT_GRAPHS"
+FLAG = "TORCH_DYNAMO_ENABLE_METHOD_SPECIALIZATION"
 
 
 def python_of(repo: pathlib.Path) -> str:

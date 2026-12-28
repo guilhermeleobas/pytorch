@@ -1,7 +1,7 @@
 # Slot graph microbenchmarks
 
 How long Dynamo takes to trace one bytecode, with the slot graphs
-(`torch._dynamo.config.enable_slot_graphs`) off and on, and how that compares
+(`torch._dynamo.config.enable_method_specialization`) off and on, and how that compares
 with CPython.
 
 ```bash

@@ -643,7 +643,7 @@ def setup(case: str, cache: str) -> None:
 
 def time_bytecode(case: str, cache: str) -> None:
     """One compile of case, with the slot graphs off or on."""
-    with torch._dynamo.config.patch(enable_slot_graphs=cache == "on"):
+    with torch._dynamo.config.patch(enable_method_specialization=cache == "on"):
         _runner(case)()
 
 

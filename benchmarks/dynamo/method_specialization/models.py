@@ -112,7 +112,7 @@ def main() -> None:
             cache.clear_all()
         counters.clear()
         tracing.seconds = 0.0
-        with config.patch(enable_slot_graphs=on):
+        with config.patch(enable_method_specialization=on):
             got = torch.compile(model, backend="eager")(**kwargs)[0]
         if not torch.allclose(got, want, atol=1e-4):
             raise AssertionError("the output is different from eager")
