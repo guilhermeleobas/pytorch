@@ -10,12 +10,13 @@ function, the graph is copied into the outer graph (IRBuilder.splice).
 
 counters["m_cache"] counts each call: m_cache_hit (replayed), m_cache_miss
 (recorded and stored), m_cache_unsupported (a class with no version tag: fn
-runs, nothing is recorded), m_cache_bypass (recorded, not
-stored: the path raised,
-has no nodes, or its output is not a node) and m_cache_replay_error (the
-replay raised, fn ran). With TORCH_LOGS=+dynamo_ir, each stored graph is
-logged. config.method_specialization_mode reports a bypass, or makes it an
-error.
+runs, nothing is recorded), m_cache_bypass (recorded, not stored) and
+m_cache_replay_error (the replay raised, fn ran). With TORCH_LOGS=+dynamo_ir,
+each stored graph is logged.
+
+A recording that cannot be stored because an ir.call is missing raises
+MethodSpecializationError. An exception of the traced code, an FX node, a result
+of None and a graph with no C++ version are bypasses.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from typing import Any, NamedTuple, TYPE_CHECKING
 import torch._logging
 from torch._C._dynamo import ir as cir
 
-from .. import config, variables
+from .. import variables
 from ..exc import MethodSpecializationError
 from ..utils import counters
 from ..variables import constant
@@ -44,7 +45,6 @@ if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
     from torch._dynamo.variables import VariableTracker
 
-log = logging.getLogger(__name__)
 dynamo_ir_log = torch._logging.getArtifactLogger(__name__, "dynamo_ir")
 
 _caches: list[dict[tuple[Any, ...], Any]] = []
@@ -154,17 +154,9 @@ def m_cached(fn: Callable[..., Any]) -> Any:
         that is not the reason. fx_nodes: the FX nodes before the recording."""
         counters["m_cache"]["m_cache_bypass"] += 1
         # The IR has no FX nodes yet: a recording that adds one is not a gap.
-        if (
-            missing is not None
-            and config.method_specialization_mode != "default"
-            and FX_NODE not in missing
-            and _num_fx_nodes(tx) == fx_nodes
-        ):
-            gap = f"{_signature(fn, key)}: {missing}"
-            if config.method_specialization_mode == "strict":
-                raise MethodSpecializationError(f"{gap}\n{graph}")
-            counters["m_cache_missing"][gap] += 1
-            log.warning("%s\n%s", gap, graph)
+        fx = _num_fx_nodes(tx) != fx_nodes
+        if missing is not None and FX_NODE not in missing and not fx:
+            raise MethodSpecializationError(f"{_signature(fn, key)}: {missing}\n{graph}")
         if tx.ir_builder.enabled:
             # The outer recording fails too and runs fn again: count it once.
             return
@@ -239,9 +231,8 @@ def m_cached(fn: Callable[..., Any]) -> Any:
                 dynamo_ir_log.debug("%s\n%s\n", _signature(fn, key), graph)
         else:
             missing = graph.missing
-            if missing is None and not (
-                isinstance(last, Output) and isinstance(last.x, Node)
-            ):
+            # An out of None (an attribute that is not there) has no Output.
+            if missing is None and isinstance(last, Output) and last.x is out:
                 missing = f"the output {format_literal(out)} has no node"
             bypass(tx, key, graph, missing, fx_nodes)
         return tx.ir_builder.splice(graph, args, out) if tx.ir_builder.enabled else out
