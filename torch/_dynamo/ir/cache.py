@@ -35,7 +35,7 @@ from ..variables import constant
 from ..variables.lazy import GraphResultCache
 from . import builder
 from .instruction import GuardFalse, GuardTrue, Output
-from .node import format_literal, FX_NODE, MissingNodes, Node
+from .node import format_literal, MissingNodes, Node
 from .recordgraph import RecordGraph
 
 
@@ -135,6 +135,12 @@ def _signature(fn: Callable[..., Any], key: tuple[Any, ...]) -> str:
     return f"{fn.__qualname__} ({types})"
 
 
+def _gap(
+    fn: Callable[..., Any], key: tuple[Any, ...], missing: str, graph: RecordGraph
+) -> MethodSpecializationError:
+    return MethodSpecializationError(f"{_signature(fn, key)}: {missing}\n{graph}")
+
+
 def m_cached(fn: Callable[..., Any]) -> Any:
     # key -> its graphs, tried in order. A last _BYPASS stops more recordings.
     cache: dict[tuple[Any, ...], list[Any]] = {}
@@ -143,22 +149,11 @@ def m_cached(fn: Callable[..., Any]) -> Any:
     _caches.append(cache)
     _caches.append(bypasses)
 
-    def bypass(
-        tx: InstructionTranslatorBase,
-        key: tuple[Any, ...],
-        graph: RecordGraph,
-        missing: str | None,
-        fx_nodes: int,
-    ) -> None:
-        """The recording is not stored. missing: what has no ir.call, or None if
-        that is not the reason. fx_nodes: the FX nodes before the recording."""
+    def bypass(tx: InstructionTranslatorBase, key: tuple[Any, ...]) -> None:
+        """The recording is not stored, and no ir.call is missing."""
         counters["m_cache"]["m_cache_bypass"] += 1
-        # The IR has no FX nodes yet: a recording that adds one is not a gap.
-        fx = _num_fx_nodes(tx) != fx_nodes
-        if missing is not None and FX_NODE not in missing and not fx:
-            raise MethodSpecializationError(f"{_signature(fn, key)}: {missing}\n{graph}")
         if tx.ir_builder.enabled:
-            # The outer recording fails too and runs fn again: count it once.
+            # The nodes go into the outer recording.
             return
         n = bypasses.get(key, 0) + 1
         bypasses[key] = n
@@ -178,9 +173,9 @@ def m_cached(fn: Callable[..., Any]) -> Any:
                 for a in args
                 if issubclass(type(a), variables.UserDefinedObjectVariable)
             ]
-            if tx.ir_builder.has_nodes(users):
-                for a in users:
-                    tx.ir_builder.guard_class(a)
+            tx.ir_builder.check_nodes(users)
+            for a in users:
+                tx.ir_builder.guard_class(a)
             return fn(tx, *args)
         graphs = cache.get(key, ())
         if any(type(k) is ClassKey and k.tag == 0 for k in key):
@@ -204,8 +199,7 @@ def m_cached(fn: Callable[..., Any]) -> Any:
         try:
             out = builder.record(tx, list(args), lambda: fn(tx, *args), graph)
         except MissingNodes as e:
-            bypass(tx, key, graph, str(e), fx_nodes)
-            return fn(tx, *args)
+            raise _gap(fn, key, str(e), graph) from e
         except MethodSpecializationError:
             raise
         except BaseException:
@@ -214,11 +208,11 @@ def m_cached(fn: Callable[..., Any]) -> Any:
                 tx.ir_builder.splice(graph, args)
             raise
         last = graph.nodes[-1] if graph.nodes else None
-        stored = (
-            isinstance(last, Output)
-            and isinstance(last.x, Node)
-            and _num_fx_nodes(tx) == fx_nodes
-        )
+        # A result of None (an attribute that is not there) has no Output.
+        stored = isinstance(last, Output) and _num_fx_nodes(tx) == fx_nodes
+        if stored and not isinstance(last.x, Node):
+            missing = f"the output {format_literal(out)} has no node"
+            raise _gap(fn, key, missing, graph)
         # A graph with a node that has no C++ lowering is not stored.
         if stored:
             graph.program = graph.compile()
@@ -230,11 +224,7 @@ def m_cached(fn: Callable[..., Any]) -> Any:
             if dynamo_ir_log.isEnabledFor(logging.DEBUG):
                 dynamo_ir_log.debug("%s\n%s\n", _signature(fn, key), graph)
         else:
-            missing = graph.missing
-            # An out of None (an attribute that is not there) has no Output.
-            if missing is None and isinstance(last, Output) and last.x is out:
-                missing = f"the output {format_literal(out)} has no node"
-            bypass(tx, key, graph, missing, fx_nodes)
+            bypass(tx, key)
         return tx.ir_builder.splice(graph, args, out) if tx.ir_builder.enabled else out
 
     return functools.wraps(fn)(cir.CachedFn(fn, record, cache))

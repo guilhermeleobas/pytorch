@@ -15,9 +15,8 @@ namespace torch::dynamo::ir {
 
 namespace py = pybind11;
 
-// The exceptions the nodes raise, made by init_exceptions().
+// The exception the guards raise, made by init_exceptions().
 extern PyObject* guard_failure;
-extern PyObject* missing_nodes;
 
 struct Node {
   virtual ~Node() = default;

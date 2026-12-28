@@ -3162,7 +3162,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # NOTE: Dynamo does not IMPLEMENT the vectorcall protocol, but we keep
         # the name for consistency with CPython's typeobject.c
         if not tx.ir_builder.inlines:
-            # Before user code: with no nodes, the caller of the slot runs again.
             tx.ir_builder.raise_missing(f"a user {name}")
         m = self._lookup_method(tx, name)
         return m.call_function(tx, args, kwargs)
