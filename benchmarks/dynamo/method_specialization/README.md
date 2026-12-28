@@ -21,12 +21,11 @@ benchmarks/dynamo/method_specialization/run.sh --filter 'COMPARE_OP|tuple'   # c
   and the `floor` line, over N), grouped by opcode, and the `m_cache`
   counters of one compile with the cache on.
 
-## Find missing `ir.call`s
+## Missing `ir.call`s
 
-With the method specialization on, `TORCH_DYNAMO_METHOD_SPECIALIZATION_MODE`
-says what to do with a function whose graph cannot be stored because an
-`ir.call` is missing: `report` logs it and counts it in
-`counters["m_cache_missing"]`, `strict` raises `MethodSpecializationError`.
+With the method specialization on, a function whose graph cannot be stored
+because an `ir.call` is missing raises `MethodSpecializationError`. It names the
+function, the reason and the graph so far.
 
 ## Call stack viewer
 
