@@ -48,6 +48,7 @@ from ..exc import (
     unimplemented,
 )
 from ..guards import GuardBuilder, install_guard
+from ..rrjit import slot_cached
 from ..source import (
     AttrSource,
     DictGetItemSource,
@@ -552,6 +553,7 @@ def pymapping_size(
     raise_type_error(tx, f"object of type '{obj.python_type_name()}' has no len()")
 
 
+@slot_cached
 def generic_size(
     tx: "InstructionTranslatorBase", obj: "VariableTracker"
 ) -> "VariableTracker":
@@ -780,6 +782,7 @@ def pyobject_format(
     return result
 
 
+@slot_cached
 def generic_getitem(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
@@ -823,6 +826,7 @@ def generic_getitem(
     raise_type_error(tx, f"'{obj_type.__name__}' object is not subscriptable")
 
 
+@slot_cached
 def pysequence_getitem(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
@@ -881,6 +885,7 @@ def pysequence_setitem(
     )
 
 
+@slot_cached
 def generic_setitem(
     tx: "InstructionTranslatorBase",
     o: VariableTracker,
@@ -969,6 +974,7 @@ def pylong_copy(obj: VariableTracker) -> VariableTracker:
     return ConstantVariable.create(int.__int__(obj.as_python_constant()))
 
 
+@slot_cached
 def pynumber_int(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1045,6 +1051,7 @@ def pylong_from_base(
         raise_observed_exception(ValueError, tx, args=list(e.args))
 
 
+@slot_cached
 def pynumber_float(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1193,6 +1200,7 @@ def pylong_as_ssize_t(tx: "InstructionTranslatorBase", obj: VariableTracker) -> 
     return val
 
 
+@slot_cached
 def pynumber_as_ssize_t(
     tx: "InstructionTranslatorBase",
     item: VariableTracker,
@@ -1265,6 +1273,7 @@ def _pynumber_index(
     return result
 
 
+@slot_cached
 def pynumber_index(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1329,6 +1338,7 @@ def pyiter_next_or_none(
         return None
 
 
+@slot_cached
 def pynumber_negative(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1351,6 +1361,7 @@ def pynumber_negative(
     )
 
 
+@slot_cached
 def pynumber_positive(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1373,6 +1384,7 @@ def pynumber_positive(
     )
 
 
+@slot_cached
 def pynumber_absolute(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1401,6 +1413,7 @@ def vt_is_iterable(obj: VariableTracker) -> bool:
     return obj.tp_iter is not None or pysequence_check(T)
 
 
+@slot_cached
 def pynumber_invert(
     tx: "InstructionTranslatorBase", obj: VariableTracker
 ) -> VariableTracker:
@@ -1606,6 +1619,7 @@ def binary_op1(
     return ConstantVariable.create(NotImplemented)
 
 
+@slot_cached
 def binary_op(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -1762,6 +1776,7 @@ def binary_iop(
 
 
 # add / inplace add needs special handling
+@slot_cached
 def pynumber_add(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -1853,6 +1868,7 @@ def pysequence_inplace_repeat(
     return seq.sq_inplace_repeat_impl(tx, count)
 
 
+@slot_cached
 def pynumber_multiply(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
@@ -2205,6 +2221,7 @@ _OP_STR: dict[str, str] = {
 }
 
 
+@slot_cached
 def generic_richcompare(
     tx: "InstructionTranslatorBase",
     v: VariableTracker,
