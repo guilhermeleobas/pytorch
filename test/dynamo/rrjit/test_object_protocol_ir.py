@@ -7,12 +7,10 @@ guards on the values that it decided on. The functions are plain Python.
 
 import collections
 import operator
-import unittest
 
 import torch._dynamo.test_case
 from torch._dynamo import variables
 from torch._dynamo.rrjit.ir import GuardFailure
-from torch._dynamo.rrjit.trace import CannotTrace
 from torch._dynamo.testing import replay_values as replay, trace_protocol_ir as trace
 from torch._dynamo.utils import counters
 from torch._dynamo.variables import ConstantVariable, object_protocol as op
@@ -88,15 +86,17 @@ v9 = unbox(v8)
 v10 = tuple(NotImplemented)
 v11 = call(contains, v10, v9)
      guard_true(v11)
-v12 = call(binop_type_error, v0, v1, v2, '+')""",
+v12 = call(raise_type_error, v0, "unsupported operand type(s) for +: '...)
+     raised""",
         )
         with self.assertRaises(TypeError):
             replay(rg, 3, "a")
 
     def test_int_floordiv_zero(self):
-        # The slot catches the ZeroDivisionError.
-        with self.assertRaisesRegex(CannotTrace, "an exception caught"):
-            trace(op.binary_op, 3, 0, extra=("nb_floor_divide", "//"))
+        # The function that catches the ZeroDivisionError is one call.
+        rg = trace(op.binary_op, 3, 0, extra=("nb_floor_divide", "//"))
+        with self.assertRaises(ZeroDivisionError):
+            replay(rg, 5, 0)
 
     def test_int_negative(self):
         rg = trace(op.pynumber_negative, 3)
@@ -978,9 +978,10 @@ v8 = call(getitem, v7, v4) in try
         self.assertEqual(replay(rg, (1, 2, 3), -1), 3)
 
     def test_tuple_getitem_out_of_range(self):
-        # The slot catches the IndexError.
-        with self.assertRaisesRegex(CannotTrace, "an exception caught"):
-            trace(op.generic_getitem, (1, 2, 3), 5)
+        # The function that catches the IndexError is one call.
+        rg = trace(op.generic_getitem, (1, 2, 3), 5)
+        with self.assertRaises(IndexError):
+            replay(rg, (1, 2), 3)
 
     @torch._dynamo.config.patch(enable_method_specialization=True)
     def test_list_reads_replay(self):
@@ -1204,7 +1205,8 @@ v0 = input(tx)
 v1 = input(a0)
 v2 = input(a1)
 v3 = input(a2)
-v4 = call(raise_type_error, v0, "'tuple' object does not support item...)""",
+v4 = call(raise_type_error, v0, "'tuple' object does not support item...)
+     raised""",
         )
         with self.assertRaises(TypeError):
             replay(rg, (1, 2), 0, 5)
@@ -1242,8 +1244,6 @@ class CachedIRTests(torch._dynamo.test_case.TestCase):
                 for args in (values, other):
                     self.assertEqual(replay(graph, *args), python(*args))
 
-    # The slot loops over the start, stop and step to check them.
-    @unittest.expectedFailure
     def test_tuple_slice(self):
         graph = trace(op.generic_getitem, (1, 2, 3), slice(0, 2))
         self.assertEqual(replay(graph, (4, 5, 6), slice(1, None)), (5, 6))

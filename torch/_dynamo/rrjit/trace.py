@@ -10,7 +10,7 @@ import inspect
 import operator
 import sys
 import types
-from typing import Any, cast, TYPE_CHECKING
+from typing import Any, cast, NamedTuple, TYPE_CHECKING
 
 from torch._C._dynamo.ir import CachedFn, UnboxField
 
@@ -98,6 +98,7 @@ _IMMUTABLE = (
 )
 # Computed while tracing if all the operands are immutable constants.
 _FOLDED = {
+    hasattr,
     *BINARY.values(),
     *COMPARE.values(),
     bool,
@@ -117,7 +118,46 @@ _FOLDED = {
     str,
     type,
 }
-_PURE = _FOLDED | {call_ex, dict, frozenset, iter, list, repr, set, slice, tuple}
+# C functions that only read. If one runs Python code, _only_reads checks that too.
+_PURE = _FOLDED | {
+    all,
+    any,
+    call_ex,
+    callable,
+    hash,
+    id,
+    iter,
+    max,
+    min,
+    repr,
+    slice,
+    sorted,
+}
+_READ_METHODS = {
+    "__contains__",
+    "__get__",
+    "__getitem__",
+    "__hash__",
+    "__instancecheck__",
+    "__len__",
+    "copy",
+    "count",
+    "get",
+    "index",
+    "items",
+    "keys",
+    "values",
+}
+_WRITES = {
+    "DELETE_ATTR",
+    "DELETE_GLOBAL",
+    "DELETE_SUBSCR",
+    "STORE_ATTR",
+    "STORE_DEREF",
+    "STORE_GLOBAL",
+    "STORE_SLICE",
+    "STORE_SUBSCR",
+}
 # The same operands give the same value until something is written.
 _REUSED = {
     bool,
@@ -145,9 +185,33 @@ _VALUE_TYPES = (
     slice,
     type(None),
 )
-_CONTAINERS = (list, tuple, slice)
+CONTAINERS = (list, tuple, slice, dict, set, frozenset, range)
 _CONVERT = {1: str, 2: repr, 3: ascii}
 _NEGATED = {"true": "false", "false": "true"}
+
+
+class _Decoded(NamedTuple):
+    instructions: list[dis.Instruction]
+    # offset -> the index of its instruction
+    position: dict[int, int]
+    tries: list[tuple[int, int]]
+
+
+@functools.cache
+def _decode(code: types.CodeType) -> _Decoded:
+    instructions = list(dis.get_instructions(code))
+    index = {inst.offset: i for i, inst in enumerate(instructions)}
+    is_generator = code.co_flags & inspect.CO_GENERATOR
+    bytecode: Any = dis.Bytecode(code)
+    entries = () if is_generator else bytecode.exception_entries
+    return _Decoded(instructions, index, [(e.start, e.end) for e in entries])
+
+
+@functools.cache
+def _has_write(code: types.CodeType) -> bool:
+    writes = {inst.opname for inst in _decode(code).instructions} & _WRITES
+    # An __init__ sets the attributes of a new object.
+    return bool(writes - {"STORE_ATTR"} if code.co_name == "__init__" else writes)
 
 
 class Rules:
@@ -155,21 +219,26 @@ class Rules:
 
     def __init__(
         self,
-        inline: Callable[[types.FunctionType], bool],
+        inline: Callable[[types.CodeType], bool],
         writes_nothing: set[Any],
-        raises: Callable[[Any], bool],
         python_type: Callable[[type], type | None],
         type_only: set[Any],
         build: Any,
         box: Any,
         num_items: dict[type, int],
+        is_lazy: Callable[[Any], bool],
     ) -> None:
-        # Walk into the function. Any other function is one node.
+        # Walk into the function. Any other function is one node, and so is one
+        # that has something the tracer cannot follow.
         self.inline = inline
-        # Has no effect, so a guard can come after it.
+        # Has no effect that matters if the slot runs again, so a guard can come
+        # after it.
         self.writes_nothing = writes_nothing
-        # Always raises.
-        self.raises = raises
+        self.reading_code = {
+            code
+            for fn in writes_nothing
+            if (code := getattr(inspect.unwrap(fn), "__code__", None)) is not None
+        }
         # The Python type of a VariableTracker class, or None if it is not fixed.
         self.python_type = python_type
         # The classes of the arguments fix the result.
@@ -181,6 +250,13 @@ class Rules:
         self.box = box
         # The number of .items of a VariableTracker class, if it is fixed.
         self.num_items = num_items
+        # Its class says nothing about the value.
+        self.is_lazy = is_lazy
+
+    def skip(self, code: types.CodeType) -> bool:
+        """What the function runs is not needed: it is one node, and it is known if
+        it writes."""
+        return code in self.reading_code or _has_write(code) and not self.inline(code)
 
 
 def _is_wrapper(fn: Any) -> bool:
@@ -188,12 +264,24 @@ def _is_wrapper(fn: Any) -> bool:
 
 
 class Tracer:
-    def __init__(self, rules: Rules, names: list[str], values: list[Any]) -> None:
+    def __init__(
+        self,
+        rules: Rules,
+        names: list[str],
+        values: list[Any],
+        opaque: set[types.CodeType],
+    ) -> None:
         self.rules = rules
+        # The functions that are one node, because the tracer cannot follow them.
+        self.opaque = opaque
         self.names = names
-        self.inputs = [Ref(i, v) for i, v in enumerate(values)]
+        self.inputs = [
+            Ref(i, None if rules.is_lazy(v) else v) for i, v in enumerate(values)
+        ]
         self.nodes: list[Node] = []
-        self.written_by: str | None = None
+        self.written = False
+        # What learn_class learned: (ref, attribute, old value).
+        self.learned: list[tuple[Ref, str, Any]] = []
         self.reused: dict[Any, Ref] = {}
         self.guards: set[Any] = set()
         self.built: list[Build] = []
@@ -210,18 +298,12 @@ class Tracer:
         key = self._key((Const(fn), *args)) if pure and fn in _REUSED else None
         if key is not None and key in self.reused:
             return self.reused[key]
-        if in_try and self.written_by:
-            raise CannotTrace(f"a try block after {self.written_by}, which may write")
-        if in_try and not pure and fn is not operator.setitem:
-            raise CannotTrace(
-                f"{getattr(fn, '__qualname__', fn)}, which may write, in a try block"
-            )
         for a in args:
             self.use(a)
-        self.nodes.append(Node(fn, args, in_try))
+        self.written = self.written or not pure
+        self.nodes.append(Node(fn, args, in_try, self.written))
         ref = Ref(len(self.names) + len(self.nodes) - 1)
         if not pure:
-            self.written_by = self.written_by or getattr(fn, "__qualname__", repr(fn))
             self.reused.clear()
         if key is not None:
             self.reused[key] = ref
@@ -270,11 +352,11 @@ class Tracer:
         if fn is getattr and isinstance(first.value, types.ModuleType):
             return self._module_attr(first.value, args[1].value)
         try:
-            return Const(
-                fn(*(a.value for a in args)), frozen=fn is getattr and first.frozen
-            )
+            value = fn(*(a.value for a in args))
         except Exception:
             return None
+        frozen = fn in (getattr, operator.getitem) and first.frozen
+        return Const(value, frozen) if frozen or isinstance(value, _IMMUTABLE) else None
 
     def _fold_typed(
         self, fn: Any, value_type: type, others: tuple[Any, ...]
@@ -303,8 +385,10 @@ class Tracer:
         node = self.nodes[x.i - len(self.names)]
         if (
             node.fn is getattr
-            and node.args[1].value == "items"
+            and isinstance(node.args[0], Ref)
             and node.args[0].vt is not None
+            and isinstance(node.args[1], Const)
+            and node.args[1].value == "items"
         ):
             return self.rules.num_items.get(type(node.args[0].vt))
         return None
@@ -323,56 +407,85 @@ class Tracer:
         if fn is call_ex:
             return isinstance(args[0], Const) and self._is_pure(args[0].value)
         if isinstance(fn, (types.WrapperDescriptorType, types.MethodDescriptorType)):
-            return fn.__objclass__ in _VALUE_TYPES or fn in (
-                list.__getitem__,
-                list.__len__,
-            )
+            return fn.__objclass__ in _VALUE_TYPES or fn.__name__ in _READ_METHODS
+        if isinstance(fn, (types.MethodWrapperType, types.BuiltinMethodType)):
+            if type(fn.__self__) in _VALUE_TYPES or fn.__name__ in _READ_METHODS:
+                return True
+            if fn == object.__init__.__get__(fn.__self__):
+                return True
+        if isinstance(fn, functools._lru_cache_wrapper):
+            return True
         try:
-            return fn in _PURE or fn in self.rules.writes_nothing
+            return (
+                fn in _PURE
+                or fn in self.rules.writes_nothing
+                or fn in self.rules.type_only
+            )
         except TypeError:
             return False
+
+    def _only_reads(self, events: list[Event]) -> bool:
+        """The Python code that the call ran has no write, and the C functions that
+        it called only read."""
+        for e in events:
+            if e.kind == "frame":
+                if e.data.code in self.rules.reading_code:
+                    continue
+                if _has_write(e.data.code) or not self._only_reads(e.data.events):
+                    return False
+            elif e.kind == "call":
+                func = e.data[0]
+                # The path has the frame of a Python function or an __init__.
+                has_frame = isinstance(func, (types.FunctionType, type))
+                if not has_frame and not self._is_pure(func):
+                    return False
+        return True
 
     def guard(self, kind: str, x: Any, want: Any = None) -> None:
         while kind in _NEGATED and isinstance(x, Ref) and x.i >= len(self.names):
             node = self.nodes[x.i - len(self.names)]
-            if node.fn not in (bool, operator.not_):
+            if node.fn not in (bool, operator.not_) or type(node.args[0]) is not Ref:
                 break
             kind = _NEGATED[kind] if node.fn is operator.not_ else kind
             x = node.args[0]
         key = (kind, x.i, want)
         if key in self.guards:
             return
-        if self.written_by:
-            raise CannotTrace(f"an if after {self.written_by}, which may write")
         self.guards.add(key)
-        self.nodes.append(Node(kind, (x,) if want is None else (x, Const(want))))
+        args = (x,) if want is None else (x, Const(want))
+        self.nodes.append(Node(kind, args, written=self.written))
 
     def learn_class(self, x: Ref, vt: Any) -> None:
         """Make x a VariableTracker of the class of vt, with a guard."""
-        node = self.nodes[x.i - len(self.names)]
+        node = self.nodes[x.i - len(self.names)] if x.i >= len(self.names) else None
         python_type = self.rules.python_type(type(vt))
         # Both make a constant of a value: build(tx, value) and create(value).
-        if (
+        if node is not None and (
             node.fn is self.rules.box
             and len(node.args) == 1
             or node.fn is self.rules.build
         ):
             value = node.args[-1]
             if isinstance(value, Const):
-                x.boxed = value
+                self.learn(x, "boxed", value)
             elif (
                 python_type is not None
-                and python_type not in _CONTAINERS
+                and python_type not in CONTAINERS
                 and isinstance(value, Ref)
             ):
                 # The type of the value decides the class of its box.
                 if value.value_type is None:
                     self.guard("type", value, python_type)
-                    value.value_type = python_type
-                x.boxed = value
+                    self.learn(value, "value_type", python_type)
+                self.learn(x, "boxed", value)
         if x.boxed is None:
             self.guard("type", x, type(vt))
-        x.vt = vt
+        if not self.rules.is_lazy(vt):
+            self.learn(x, "vt", vt)
+
+    def learn(self, ref: Ref, name: str, value: Any) -> None:
+        self.learned.append((ref, name, getattr(ref, name)))
+        setattr(ref, name, value)
 
     # Attributes and calls
 
@@ -393,12 +506,17 @@ class Tracer:
         if isinstance(attr, classmethod):
             return BoundMethod(attr.__func__, Const(cls))
         getter: Any = attr.fget if isinstance(attr, property) else None
-        if getter is not None and self.rules.inline(getter):
-            return self.inline(getter, events, [x], {}, in_try)
-        if isinstance(attr, _IMMUTABLE) and name not in vars(vt):
+        if getter is not None and self.can_inline(getter):
+            saved = self.save()
+            try:
+                return self.inline(getter, events, [x], {}, in_try)
+            except CannotTrace:
+                self.restore(saved, getter)
+        # Another instance can have its own value of any other class attribute.
+        if isinstance(attr, type) and name not in vars(vt):
             return Const(attr)
         ref = self.node(getattr, x, Const(name), in_try=in_try, pure=True)
-        if name == "value" and self.rules.python_type(cls) not in (*_CONTAINERS, None):
+        if name == "value" and self.rules.python_type(cls) not in (*CONTAINERS, None):
             ref.value_type = self.rules.python_type(cls)
         return ref
 
@@ -421,26 +539,31 @@ class Tracer:
         if isinstance(fn, Const):
             return self._call_constant(fn.value, args, kwargs, events, in_try)
         node = self.nodes[fn.i - len(self.names)] if fn.i >= len(self.names) else None
-        if node is not None and node.fn is getattr and isinstance(node.args[0], Ref):
+        if (
+            node is not None
+            and node.fn is getattr
+            and isinstance(node.args[0], Ref)
+            and isinstance(node.args[1], Const)
+        ):
             func, receiver = next(
                 (e.data for e in events if e.kind == "call"), (None, None)
             )
             x, name = node.args[0], node.args[1].value
-            # A guard on the type of x makes it the same method on a replay.
             if (
                 isinstance(func, types.FunctionType)
                 and inspect.getattr_static(type(receiver), name, None) is func
+                and self.rules.inline(func.__code__)
             ):
-                if self.rules.inline(func) and not self.written_by:
-                    self.learn_class(x, receiver)
-                    return self.call(Const(func), [x, *args], kwargs, events, in_try)
+                # With this guard, it is the same method on a replay.
+                self.learn_class(x, receiver)
+                return self.call(Const(func), [x, *args], kwargs, events, in_try)
         return self.node(
             call_ex,
             fn,
             Build(args),
             Build(kwargs.items(), dict),
             in_try=in_try,
-            pure=False,
+            pure=bool(events) and self._only_reads(events),
         )
 
     def _call_constant(
@@ -498,21 +621,37 @@ class Tracer:
                 if e.kind == "frame" and e.data.code is code
             ]
             return self.inline(fn.__wrapped__, inner, args, kwargs, in_try)
-        if self.rules.raises(fn):
-            self._add_call(fn, args, kwargs, False, pure=False)
-            raise _Raised
         if (
             isinstance(fn, types.FunctionType)
             and not self._is_pure(fn)
-            and self.rules.inline(fn)
+            and self.can_inline(fn)
         ):
-            return self.inline(fn, events, args, kwargs, in_try)
-        pure = self._is_pure(fn) and not (
-            fn is self.rules.build and (kwargs or len(args) > 2)
-        )
+            saved = self.save()
+            try:
+                return self.inline(fn, events, args, kwargs, in_try)
+            except CannotTrace:
+                self.restore(saved, fn)
+        pure = self._is_pure(fn) or bool(events) and self._only_reads(events)
         if fn in (int, float) and len(args) == 1 and isinstance(args[0], Ref):
             pure = args[0].value_type in _VALUE_TYPES
         return self._add_call(fn, args, kwargs, in_try, pure)
+
+    def save(self) -> tuple[Any, ...]:
+        copies = (dict(self.reused), set(self.guards), list(self.built))
+        return len(self.nodes), len(self.learned), self.written, copies
+
+    def can_inline(self, fn: types.FunctionType) -> bool:
+        return fn.__code__ not in self.opaque and self.rules.inline(fn.__code__)
+
+    def restore(self, saved: tuple[Any, ...], fn: types.FunctionType) -> None:
+        """Forget what came after save(), and make fn one node."""
+        self.opaque.add(fn.__code__)
+        nodes, learned, self.written, copies = saved
+        self.reused, self.guards, self.built = copies
+        del self.nodes[nodes:]
+        while len(self.learned) > learned:
+            ref, name, value = self.learned.pop()
+            setattr(ref, name, value)
 
     def _is_needless_cycle_check(self, fn: Any, args: list[Any]) -> bool:
         """VariableTracker._add_call_once_guard, on a value that is not a container."""
@@ -520,7 +659,7 @@ class Tracer:
             return False
         vt = args[0].vt if isinstance(args[0], Ref) else None
         return vt is not None and self.rules.python_type(type(vt)) not in (
-            *_CONTAINERS,
+            *CONTAINERS,
             None,
         )
 
@@ -545,7 +684,7 @@ class Tracer:
                 Build(args),
                 Build((), dict),
                 in_try=in_try,
-                pure=False,
+                pure=pure,
             )
         return self.node(fn, *args, in_try=in_try, pure=pure)
 
@@ -661,12 +800,7 @@ class _Walk:
         self.stack: list[Any] = []
         self.yielded: list[Any] = []
         self.result: Any = None
-        self.instructions = list(dis.get_instructions(code))
-        self.index = {inst.offset: i for i, inst in enumerate(self.instructions)}
-        is_generator = code.co_flags & inspect.CO_GENERATOR
-        bytecode: Any = dis.Bytecode(code)
-        entries = () if is_generator else bytecode.exception_entries
-        self.tries = [(e.start, e.end) for e in entries]
+        self.instructions, self.index, self.tries = _decode(code)
 
     def run(self) -> Any:
         position = 0
@@ -755,8 +889,10 @@ class _Walk:
             and not callable(value)
             and not isinstance(value, types.ModuleType)
         ):
-            raise CannotTrace(f"the global {name}, which can change, in {self.name}")
-        self.stack.append(Const(value, frozen))
+            # It can change, so a replay reads it.
+            self.push_node(operator.getitem, Const(self.globals), Const(name))
+        else:
+            self.stack.append(Const(value, frozen))
         if inst.arg & 1:
             self.stack.append(_NULL)
 
@@ -794,6 +930,10 @@ class _Walk:
         )
         if inst.arg & 1:
             self.stack.append(_NULL)
+
+    def STORE_ATTR(self, inst: Any) -> None:
+        value, x = self.pop(2)
+        self.tracer.node(setattr, x, Const(inst.argval), value, in_try=self.in_try)
 
     def TO_BOOL(self, inst: Any) -> None:
         x = self.stack.pop()
@@ -1057,20 +1197,23 @@ def trace(
     args: tuple[Any, ...],
     num_inputs: int,
     raised: bool,
+    opaque: set[types.CodeType],
 ) -> Graph:
     """The graph of a call fn(*args) with the path frame. The first num_inputs args
-    after the tx are inputs, and the others are constants."""
+    after the tx are inputs, and the others are constants. Functions that it cannot
+    follow are added to opaque."""
     names = ["tx", *(f"a{i}" for i in range(len(args) - 1))]
     # The class of the tx is not in the key.
-    tracer = Tracer(rules, names, [None, *args[1:]])
+    tracer = Tracer(rules, names, [None, *args[1:]], opaque)
     symbols = [*tracer.inputs[: num_inputs + 1], *map(Const, args[num_inputs + 1 :])]
     try:
         output = tracer.walk(fn, frame, symbols, {})
         tracer.use(output)
     except _Raised:
         output = None
+    for ref in (*tracer.inputs, *(ref for ref, _, _ in tracer.learned)):
+        if ref.vt is not None:
+            ref.vt_class, ref.vt = type(ref.vt), None
     if raised != (output is None):
         raise CannotTrace("the exception was lost")
-    if output is None and tracer.written_by and not rules.raises(tracer.nodes[-1].fn):
-        raise CannotTrace(f"an exception after {tracer.written_by}, which may write")
     return Graph(names, tracer.nodes, output, rules.box)

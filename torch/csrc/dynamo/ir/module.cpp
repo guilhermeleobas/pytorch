@@ -46,13 +46,14 @@ PyObject* torch_c_dynamo_ir_init() {
   auto py_m = py::handle(m).cast<py::module>();
   init_exceptions(py_m);
   py::class_<Node, NodePtr>(py_m, "Node")
-      .def_readwrite("in_try", &Node::in_try);
+      .def_readwrite("in_try", &Node::in_try)
+      .def_readwrite("written", &Node::written)
+      .def_readwrite("on_fail", &Node::on_fail);
   py::class_<Program> program_cls(py_m, "Program");
   program_cls.def(py::init([](size_t num_inputs,
                               size_t num_slots,
-                              int output,
                               std::vector<NodePtr> nodes) {
-    return Program{num_inputs, num_slots, output, std::move(nodes)};
+    return Program{num_inputs, num_slots, std::move(nodes)};
   }));
   program_cls.attr("__call__") = py::reinterpret_steal<py::object>(
       PyDescr_NewMethod((PyTypeObject*)program_cls.ptr(), &program_call_def));
@@ -63,6 +64,7 @@ PyObject* torch_c_dynamo_ir_init() {
            const py::list&,
            py::object,
            py::tuple>());
+  py::class_<End, Node, std::shared_ptr<End>>(py_m, "End").def(py::init<int>());
   init_instructions(py_m);
   init_cache(py_m);
   return m;

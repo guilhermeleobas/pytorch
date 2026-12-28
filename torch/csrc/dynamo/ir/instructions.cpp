@@ -157,7 +157,7 @@ struct Guard : Node {
   virtual const char* name() const = 0;
   bool run(PyObject** slots) override {
     int r = check(slots);
-    if (r == 0) {
+    if (r == 0 && on_fail < 0) {
       PyErr_SetString(guard_failure, name());
     }
     return r == 1;

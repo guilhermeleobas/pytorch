@@ -30,6 +30,8 @@ if TYPE_CHECKING:
 
 # A replay raises it if the graph does not apply. It has written nothing then.
 GuardFailure = cir.GuardFailure
+# The same, after a node that may write: the slot cannot run again.
+LateGuardFailure = cir.LateGuardFailure
 
 
 def _format(a: object, names: dict[Node, str]) -> str:
@@ -49,6 +51,10 @@ class Node:
     has_value: ClassVar[bool] = True
     # The slot catches an exception of this node: the graph does not apply then.
     in_try: bool = False
+    # This node, or one before it, may write.
+    written: bool = False
+    # Where a guard that fails goes on: the first node of another path.
+    on_fail: Node | None = None
 
     def __init__(self, *args: object) -> None:
         self.args = args
@@ -183,9 +189,26 @@ class Output(Node):
     def format(self, names: dict[Node, str]) -> str:
         return f"output({self.operands(names)})"
 
+    def lower(self, slots: dict[Node, int], out: int) -> cir.Node:
+        return cir.End(slots[self.args[0]])  # type: ignore[index]
+
+
+class Raised(Node):
+    """The end of a path whose last node raises. A replay that gets here does not
+    follow the path."""
+
+    has_value = False
+
+    def format(self, names: dict[Node, str]) -> str:
+        return "raised"
+
+    def lower(self, slots: dict[Node, int], out: int) -> cir.Node:
+        return cir.End(-1)
+
 
 class RecordGraph:
-    """The nodes of a slot, in the order they run."""
+    """The nodes of a slot. They run in order up to an output, and a guard that
+    fails goes to its on_fail."""
 
     def __init__(self) -> None:
         self.nodes: list[Node] = []
@@ -197,27 +220,31 @@ class RecordGraph:
     def compile(self) -> cir.Program:
         """program(*inputs) runs the nodes."""
         slots: dict[Node, int] = {}
-        nodes = []
-        output = -1
+        nodes = [n for n in self.nodes if not isinstance(n, Input)]
+        index = {node: i for i, node in enumerate(nodes)}
         for node in self.nodes:
-            if isinstance(node, Output):
-                output = slots[node.args[0]]  # type: ignore[index]
-                break
-            out = len(slots) if node.has_value else -1
-            if not isinstance(node, Input):
-                cpp = node.lower(slots, out)
-                cpp.in_try = node.in_try
-                nodes.append(cpp)
             if node.has_value:
-                slots[node] = out
-        num_inputs = sum(isinstance(n, Input) for n in self.nodes)
-        return cir.Program(num_inputs, len(slots), output, nodes)
+                slots[node] = len(slots)
+        lowered = []
+        for node in nodes:
+            cpp = node.lower(slots, slots.get(node, -1))
+            cpp.in_try = node.in_try
+            cpp.written = node.written
+            cpp.on_fail = -1 if node.on_fail is None else index[node.on_fail]
+            lowered.append(cpp)
+        return cir.Program(len(self.nodes) - len(nodes), len(slots), lowered)
 
     def __str__(self) -> str:
         names: dict[Node, str] = {}
+        targets = [n.on_fail for n in self.nodes if n.on_fail is not None]
+        labels = {node: f"L{i}" for i, node in enumerate(targets, 1)}
         lines = []
         for node in self.nodes:
             text = node.format(names) + (" in try" if node.in_try else "")
+            if node.on_fail is not None:
+                text += f" else {labels[node.on_fail]}"
+            if node in labels:
+                lines.append(f"{labels[node]}:")
             if node.has_value:
                 names[node] = f"v{len(names)}"
                 lines.append(f"{names[node]} = {text}")

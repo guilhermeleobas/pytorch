@@ -31,9 +31,12 @@ class PathUnavailable(Exception):
 
 
 def run(
-    fn: types.FunctionType, args: tuple[Any, ...]
+    fn: types.FunctionType,
+    args: tuple[Any, ...],
+    skip: Callable[[types.CodeType], bool],
 ) -> tuple[Frame, Any, Exception | None]:
-    """Run fn(*args). Gives its frame, and its result or its exception."""
+    """Run fn(*args). Gives its frame, and its result or its exception. A frame of
+    a code that skip accepts has no events."""
     monitoring = sys.monitoring
     events = monitoring.events
     # 0, 1, 2 and 5 are for debuggers, coverage, profilers and optimizers.
@@ -44,21 +47,35 @@ def run(
     thread = threading.get_ident()
     root = Frame(None)
     stack = [root]
+    # The number of frames that run in the skipped frame at the top of the stack.
+    skipped = 0
 
     def start(code: types.CodeType, offset: int, *_: Any) -> None:
+        nonlocal skipped
         if threading.get_ident() != thread:
+            return
+        if skipped:
+            skipped += 1
             return
         caller = sys._getframe(1).f_back
         frame = Frame(code)
         lasti = -1 if caller is None else caller.f_lasti
         stack[-1].events.append(Event("frame", lasti, frame))
         stack.append(frame)
+        skipped = int(skip(code))
 
     def end(code: types.CodeType, offset: int, _: Any) -> None:
+        nonlocal skipped
+        if skipped and threading.get_ident() == thread:
+            skipped -= 1
+            if skipped:
+                return
         if threading.get_ident() == thread and stack[-1].code is code:
             stack.pop()
 
     def call(code: types.CodeType, offset: int, func: Any, arg0: Any) -> None:
+        if skipped:
+            return
         if threading.get_ident() == thread and stack[-1].code is code:
             if isinstance(func, types.MethodType):
                 func, arg0 = func.__func__, func.__self__
@@ -66,6 +83,8 @@ def run(
 
     def on(kind: str) -> Callable[[types.CodeType, int, Any], None]:
         def callback(code: types.CodeType, offset: int, data: Any) -> None:
+            if skipped:
+                return
             if threading.get_ident() == thread and stack[-1].code is code:
                 stack[-1].events.append(Event(kind, offset, data))
 

@@ -91,7 +91,16 @@ class CacheTests(torch._dynamo.test_case.TestCase):
             and cls.__module__ == ir.__name__
         }
         guards = {f"Guard{k}" for k in ("True", "False", "Is", "IsNot", "Type")}
-        others = {"Input", "Const", "Unbox", "Box", "Call", "BuildSequence", "Output"}
+        others = {
+            "Input",
+            "Const",
+            "Unbox",
+            "Box",
+            "Call",
+            "BuildSequence",
+            "Output",
+            "Raised",
+        }
         self.assertEqual(nodes - {"Node", "Guard"}, guards | others)
 
     def test_hit_does_not_call_fn(self):
@@ -137,7 +146,7 @@ class CacheTests(torch._dynamo.test_case.TestCase):
 
     def test_leaf_is_one_call(self):
         self.assertEqual(calls_leaf(self.tx, const(4)).value, 5)
-        ((program,),) = calls_leaf.cache.values()
+        (program,) = calls_leaf.cache.values()
         self.assertEqual(program(self.tx, const(6)).value, 7)
 
     def test_none_result(self):

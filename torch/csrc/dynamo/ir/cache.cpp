@@ -73,9 +73,11 @@ struct CachedFn {
   PyObject* fn;
   // record(key, *args): the result of a call that no graph applies to.
   PyObject* record;
+  // restart(key): raises the exception that traces the frame again.
+  PyObject* restart;
   // The VT classes that can be in a key: a dict, for its fast lookup.
   PyObject* vt_classes;
-  // key -> its programs, tried in order. None in place of a program: run fn.
+  // key -> its program, or None to run fn.
   PyObject* cache;
   PyObject* dict;
 };
@@ -129,18 +131,21 @@ py::object call(
     }
     PyTuple_SET_ITEM(key.ptr(), i - 1, part.release().ptr());
   }
-  auto programs = dict_get(self->cache, key.ptr());
-  for (Py_ssize_t i = 0; programs && i < PyList_GET_SIZE(programs.ptr()); i++) {
-    // Owned: the replay can run code that clears the cache.
-    auto program = steal(PyList_GetItemRef(programs.ptr(), i));
-    if (program.is_none()) {
-      count(str_slot_graph, str_no_graph);
-      return call_fn();
-    }
+  // Owned: the replay can run code that clears the cache.
+  auto program = dict_get(self->cache, key.ptr());
+  if (program && program.is_none()) {
+    count(str_slot_graph, str_no_graph);
+    return call_fn();
+  }
+  if (program) {
     PyObject* r = program.cast<Program&>().run(args, n);
     if (r != nullptr) {
       count(str_slot_graph, str_hit);
       return steal(r);
+    }
+    if (PyErr_ExceptionMatches(late_guard_failure)) {
+      PyErr_Clear();
+      return steal(PyObject_CallOneArg(self->restart, key.ptr()));
     }
     if (!PyErr_ExceptionMatches(guard_failure)) {
       throw py::error_already_set();
@@ -169,13 +174,14 @@ PyObject* cached_fn_vectorcall(
 }
 
 PyObject* cached_fn_new(PyTypeObject* type, PyObject* args, PyObject* kwargs) {
-  PyObject *fn = nullptr, *record = nullptr, *vt_classes = nullptr,
-           *cache = nullptr;
+  PyObject *fn = nullptr, *record = nullptr, *restart = nullptr,
+           *vt_classes = nullptr, *cache = nullptr;
   if (!PyArg_ParseTuple(
           args,
-          "OOO!O!",
+          "OOOO!O!",
           &fn,
           &record,
+          &restart,
           &PyDict_Type,
           &vt_classes,
           &PyDict_Type,
@@ -187,6 +193,7 @@ PyObject* cached_fn_new(PyTypeObject* type, PyObject* args, PyObject* kwargs) {
     self->vectorcall = cached_fn_vectorcall;
     self->fn = Py_NewRef(fn);
     self->record = Py_NewRef(record);
+    self->restart = Py_NewRef(restart);
     self->vt_classes = Py_NewRef(vt_classes);
     self->cache = Py_NewRef(cache);
   }
@@ -197,6 +204,7 @@ int cached_fn_traverse(PyObject* o, visitproc visit, void* arg) {
   auto* self = (CachedFn*)o;
   Py_VISIT(self->fn);
   Py_VISIT(self->record);
+  Py_VISIT(self->restart);
   Py_VISIT(self->vt_classes);
   Py_VISIT(self->cache);
   Py_VISIT(self->dict);
@@ -207,6 +215,7 @@ int cached_fn_clear(PyObject* o) {
   auto* self = (CachedFn*)o;
   Py_CLEAR(self->fn);
   Py_CLEAR(self->record);
+  Py_CLEAR(self->restart);
   Py_CLEAR(self->vt_classes);
   Py_CLEAR(self->cache);
   Py_CLEAR(self->dict);

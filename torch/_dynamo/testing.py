@@ -439,9 +439,11 @@ def trace_protocol_ir(
 
     def record(tx: Any, vts: list[Any]) -> "RecordGraph":
         args = (tx, *vts, *extra)
-        frame, _, error = path.run(fn, args)
         rules = cache._rules()
-        return trace.trace(rules, fn, frame, args, len(vts), error is not None).ir
+        frame, _, error = path.run(fn, args, rules.skip)
+        return trace.trace(
+            rules, fn, frame, args, len(vts), error is not None, set()
+        ).ir
 
     return SlotTrace(_run_in_dynamo(values, record), extra)
 

@@ -17,6 +17,8 @@ namespace py = pybind11;
 
 // The exception the guards raise, made by init_exceptions().
 extern PyObject* guard_failure;
+// The same, after a node that may write: the slot cannot run again.
+extern PyObject* late_guard_failure;
 
 struct Node {
   virtual ~Node() = default;
@@ -27,6 +29,12 @@ struct Node {
   // The slot catches an exception of this node, and the graph does not have
   // that path: the graph does not apply.
   bool in_try = false;
+  // This node, or one before it, may write.
+  bool written = false;
+  // Where a guard that fails goes on, an index in the program, or -1.
+  int on_fail = -1;
+  // The program ends here: see End.
+  bool ends = false;
 };
 
 using NodePtr = std::shared_ptr<Node>;
@@ -98,6 +106,18 @@ struct Call : Node {
             argv.data() + 1,
             n | PY_VECTORCALL_ARGUMENTS_OFFSET,
             names.empty() ? nullptr : names.ptr()));
+  }
+};
+
+// The end of a path. The value of the program is slot out, or -1 if the node
+// before it always raises.
+struct End : Node {
+  explicit End(int out_) {
+    out = out_;
+    ends = true;
+  }
+  bool run(PyObject** slots) override {
+    return true;
   }
 };
 
