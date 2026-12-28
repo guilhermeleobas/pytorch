@@ -6,7 +6,6 @@ import torch._dynamo.test_case
 from torch._dynamo import config
 from torch._dynamo.exc import MethodSpecializationError
 from torch._dynamo.ir import builder, cache, ir
-from torch._dynamo.ir.node import FX_NODE
 from torch._dynamo.utils import counters
 from torch._dynamo.variables.constant import ConstantVariable
 from torch._dynamo.variables.lazy import LazyVariableTracker
@@ -153,16 +152,6 @@ v2 = call(int.__neg__, v1)
         with self.assertRaisesRegex(MethodSpecializationError, "no nodes for a test"):
             missing(self.tx, const(5))
 
-    def test_gap_stopped_after_a_write(self):
-        @cache.m_cached
-        def write(tx, a):
-            tx.ir_builder.wrote = True
-            tx.ir_builder.raise_missing("a test")
-            return a
-
-        with self.assertRaisesRegex(MethodSpecializationError, r"\): a test\n"):
-            write(self.tx, const(5))
-
     def test_exceptions_and_fx_nodes_are_bypassed(self):
         @cache.m_cached
         def key_error(tx, a):
@@ -173,17 +162,41 @@ v2 = call(int.__neg__, v1)
             tx.output.graph.nodes.append(None)
             return const(1)
 
-        @cache.m_cached
-        def stops_before_fx_node(tx, a):
-            tx.ir_builder.raise_missing(FX_NODE)
-            return a
-
         self.tx.output = SimpleNamespace(graph=SimpleNamespace(nodes=[]))
         with self.assertRaises(KeyError):
             key_error(self.tx, const(5))
         adds_fx_node(self.tx, const(5))
-        stops_before_fx_node(self.tx, const(5))
-        self.assertEqual(counters["m_cache"], {"m_cache_bypass": 3})
+        self.assertEqual(counters["m_cache"], {"m_cache_bypass": 2})
+
+    def test_fx_node_stops_the_recording(self):
+        ran = []
+
+        @cache.m_cached
+        def inner(tx, a):
+            ran.append("inner")
+            with builder.paused(tx):
+                tx.ir_builder.stop()
+            tx.ir_builder.raise_missing("a test")
+            return const(1)
+
+        @cache.m_cached
+        def outer(tx, a):
+            ran.append("outer")
+            out = inner(tx, a)
+            tx.ir_builder.raise_missing("a test")
+            return out
+
+        self.assertEqual(outer(self.tx, const(5)).value, 1)
+        self.assertEqual(ran, ["outer", "inner"])
+        self.assertEqual(counters["m_cache"], {"m_cache_bypass": 2})
+
+    def test_fx_node_compiles(self):
+        def fn(x):
+            return abs(x), x > 0
+
+        x = torch.tensor([-1.0, 2.0])
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+        self.assertEqual(counters["m_cache"], {"m_cache_bypass": 2})
 
     def test_none_is_bypassed(self):
         @cache.m_cached

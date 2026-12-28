@@ -1008,7 +1008,6 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         always comes before the write. A write that removes keys sets
         should_reconstruct_all, because replay cannot express removals as
         key updates."""
-        # Before the write, so the slot can run again with no recording.
         tx.ir_builder.raise_missing("a write that is not in a leaf")
         tx.output.side_effects.mutation(self)
         if removes:

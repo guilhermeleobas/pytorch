@@ -136,7 +136,6 @@ from .graph_id_filter import (
 )
 from .graph_region_tracker import GraphRegionTracker
 from .guards import GuardBuilder, install_guard
-from .ir.node import FX_NODE
 from .mutation_guard import is_dynamic_nn_module
 from .resume_execution import ContinueExecutionCache
 from .side_effects import (
@@ -4882,8 +4881,10 @@ class SubgraphTracer(fx.Tracer):
         type_expr: Any | None = None,
     ) -> fx.Node:
         check_pt2_compliant_op(self.output_graph, kind, target, args, kwargs)
-        if kind.startswith("call_"):
-            self.output_graph.current_tx.ir_builder.effect(FX_NODE)
+        tx: InstructionTranslatorBase | None = self.output_graph.current_tx
+        while tx is not None:
+            tx.ir_builder.stop()
+            tx = tx.parent
         if self.parent is not None:
             flat_args = pytree.arg_tree_leaves(*args, **kwargs)
             for arg in flat_args:
