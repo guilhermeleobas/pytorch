@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import functools
+import inspect
 import os
 import sys
 from typing import Any, TYPE_CHECKING
@@ -32,9 +33,10 @@ SUPPORTED = sys.version_info[:2] == (3, 13)
 _MAX_RECORDINGS = 8
 
 _caches: list[dict[tuple[Any, ...], Any]] = []
-# The VariableTracker classes, as a dict for the C++ lookup. Filled at the first
-# frame, because the variables import this module.
-_vt_classes: dict[type, None] = {}
+# VariableTracker class -> the attribute with the user's class that it stands for,
+# which is in the key too, or None. Filled at the first frame, because the variables
+# import this module.
+_vt_classes: dict[type, str | None] = {}
 
 
 def clear_all() -> None:
@@ -47,9 +49,15 @@ def is_enabled() -> bool:
     if not SUPPORTED or not config.enable_method_specialization:
         return False
     if not _vt_classes:
+        from ..variables import UserDefinedClassVariable, UserDefinedObjectVariable
         from ..variables.base import VariableTrackerMeta
 
-        _vt_classes.update(dict.fromkeys(VariableTrackerMeta.all_subclasses))
+        for cls in VariableTrackerMeta.all_subclasses:
+            if issubclass(cls, UserDefinedObjectVariable):
+                _vt_classes[cls] = "value_type"
+            else:
+                is_class = issubclass(cls, UserDefinedClassVariable)
+                _vt_classes[cls] = "value" if is_class else None
     return True
 
 
@@ -114,6 +122,18 @@ def _rules() -> Rules:
             utils.istype,
             utils._unpack_fast_types,
         },
+        class_only={
+            inspect.getattr_static,
+            object_protocol._get_cached_slots,
+            object_protocol.mro_lookup,
+            torch._C._dynamo.utils.is_instancemethod,
+            user_defined.UserDefinedObjectVariable.lookup_class_mro_attr,
+            utils.is_lru_cache_wrapped_function,
+            base.VariableTracker._lookup_tp_table.__func__,
+            base._tp_type,
+        },
+        user_class_attr=lambda vt: _vt_classes.get(type(vt)),
+        is_own_class=_vt_classes.__contains__,
         build=base.VariableTracker.build,
         box=constant.ConstantVariable.create,
         num_items={lists.SliceVariable: 3},
@@ -122,8 +142,12 @@ def _rules() -> Rules:
 
 
 def _signature(fn: types.FunctionType, key: tuple[Any, ...]) -> str:
-    parts = (k.__name__ if isinstance(k, type) else repr(k) for k in key)
-    return f"{fn.__qualname__}({', '.join(parts)})"
+    def part(k: Any) -> str:
+        if isinstance(k, tuple):
+            return f"{k[0].__name__}[{k[1].__name__}]"
+        return k.__name__ if isinstance(k, type) else repr(k)
+
+    return f"{fn.__qualname__}({', '.join(map(part, key))})"
 
 
 def slot_cached(fn: types.FunctionType) -> Any:

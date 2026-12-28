@@ -306,6 +306,43 @@ v8 = box(v7)
             Item.__len__ = lambda self: 5
             self.assertEqual(compiled(x, a), fn(x, a))
 
+    def test_user_class_in_key(self):
+        class Two:
+            def __len__(self):
+                return 2
+
+        class Three:
+            def __len__(self):
+                return 3
+
+        def fn(x, a, b):
+            return x + 10 * len(a) + len(b)
+
+        x = torch.ones(1)
+        with config.patch(enable_method_specialization=True):
+            compiled = torch.compile(fn, backend="eager", fullgraph=True)
+            for args in ((Two(), Three()), (Three(), Two())):
+                self.assertEqual(compiled(x, *args), fn(x, *args))
+
+    def test_base_class_changes(self):
+        class Base:
+            def __len__(self):
+                return 3
+
+        class Item(Base):
+            pass
+
+        def fn(x, a):
+            return x + len(a)
+
+        x, a = torch.ones(1), Item()
+        with config.patch(enable_method_specialization=True):
+            for size in (3, 5):
+                Base.__len__ = lambda self, size=size: size
+                torch._dynamo.reset_code(fn.__code__)
+                compiled = torch.compile(fn, backend="eager", fullgraph=True)
+                self.assertEqual(compiled(x, a), fn(x, a))
+
 
 instantiate_parametrized_tests(SlotGraphTests)
 

@@ -158,6 +158,10 @@ _WRITES = {
     "STORE_SLICE",
     "STORE_SUBSCR",
 }
+# The identity and the type of the operands decide the result.
+_TYPE_CHECKS = {callable, isinstance, operator.is_, operator.is_not, type}
+_OBJECT_CLASS = object.__dict__["__class__"]
+_HEAP_TYPE = 1 << 9  # Py_TPFLAGS_HEAPTYPE
 # The same operands give the same value until something is written.
 _REUSED = {
     bool,
@@ -223,6 +227,9 @@ class Rules:
         writes_nothing: set[Any],
         python_type: Callable[[type], type | None],
         type_only: set[Any],
+        class_only: set[Any],
+        user_class_attr: Callable[[Any], str | None],
+        is_own_class: Callable[[type], bool],
         build: Any,
         box: Any,
         num_items: dict[type, int],
@@ -243,6 +250,12 @@ class Rules:
         self.python_type = python_type
         # The classes of the arguments fix the result.
         self.type_only = type_only
+        # A user's class that is in the key fixes the result, with the constants.
+        self.class_only = class_only
+        # The attribute of a VariableTracker with the user's class that is in the key.
+        self.user_class_attr = user_class_attr
+        # A class of Dynamo, which does not change.
+        self.is_own_class = is_own_class
         # VariableTracker.build(tx, value). With a source, it adds guards to the
         # frame.
         self.build = build
@@ -278,6 +291,9 @@ class Tracer:
         self.inputs = [
             Ref(i, None if rules.is_lazy(v) else v) for i, v in enumerate(values)
         ]
+        for ref in self.inputs:
+            if ref.vt is not None and (attr := rules.user_class_attr(ref.vt)):
+                ref.user_class = getattr(ref.vt, attr)
         self.nodes: list[Node] = []
         self.written = False
         # What learn_class learned: (ref, attribute, old value).
@@ -332,13 +348,17 @@ class Tracer:
     def _fold(self, fn: Any, args: tuple[Any, ...]) -> Any:
         first = cast(Any, args[0] if args else None)
         if (
-            fn in (contains, not_contains)
+            fn in (contains, not_contains, isinstance, issubclass)
             and isinstance(args[1], Build)
             and all(isinstance(x, Const) for x in args[1].items)
         ):
             args = (first, Const(tuple(x.value for x in args[1].items)))
         if isinstance(first, Ref) and first.value_type is not None:
             return self._fold_typed(fn, first.value_type, args[1:])
+        if isinstance(first, Ref) and first.user_class and first.vt is None:
+            return self._fold_user_value(fn, first.user_class, args[1:])
+        if fn in _TYPE_CHECKS and all(isinstance(a, Const) for a in args):
+            return Const(fn(*(a.value for a in args)))
         if isinstance(first, Ref) and first.vt is not None:
             if fn is type and len(args) == 1:
                 return Const(type(first.vt))
@@ -357,6 +377,21 @@ class Tracer:
             return None
         frozen = fn in (getattr, operator.getitem) and first.frozen
         return Const(value, frozen) if frozen or isinstance(value, _IMMUTABLE) else None
+
+    def _fold_user_value(
+        self, fn: Any, cls: type, others: tuple[Any, ...]
+    ) -> Const | None:
+        if fn is type and not others:
+            return Const(cls)
+        if fn is isinstance and isinstance(others[0], Const):
+            # Without code of a metaclass, or a __class__ of the object.
+            plain = inspect.getattr_static(cls, "__class__") is _OBJECT_CLASS
+            if plain and type(others[0].value) is type:
+                return Const(issubclass(cls, others[0].value))
+        if fn in (operator.is_, operator.is_not) and isinstance(others[0], Const):
+            if type(others[0].value) is not cls:
+                return Const(fn is operator.is_not)
+        return None
 
     def _fold_typed(
         self, fn: Any, value_type: type, others: tuple[Any, ...]
@@ -448,6 +483,15 @@ class Tracer:
                 break
             kind = _NEGATED[kind] if node.fn is operator.not_ else kind
             x = node.args[0]
+        if kind in _NEGATED and x.i >= len(self.names):
+            node = self.nodes[x.i - len(self.names)]
+            if node.fn in (operator.is_, operator.is_not) and (
+                isinstance(node.args[0], Ref)
+                and isinstance(node.args[1], Const)
+                and node.args[1].value is None
+            ):
+                is_none = (node.fn is operator.is_) == (kind == "true")
+                kind, x = "none" if is_none else "not none", node.args[0]
         key = (kind, x.i, want)
         if key in self.guards:
             return
@@ -490,6 +534,10 @@ class Tracer:
     # Attributes and calls
 
     def getattr(self, x: Any, name: str, events: list[Event], in_try: bool) -> Any:
+        if isinstance(x, Const) and self._is_fixed(x) and isinstance(x.value, type):
+            attr = inspect.getattr_static(x.value, name, None)
+            if isinstance(attr, classmethod):
+                return BoundMethod(attr.__func__, x)
         if not isinstance(x, Ref) or x.vt is None:
             return self.node(getattr, x, Const(name), in_try=in_try, pure=True)
         if name == "value" and x.boxed is not None:
@@ -498,6 +546,9 @@ class Tracer:
         cls = type(vt)
         if name.startswith("tp_as_") and self.rules.python_type(cls) is not None:
             return Const(getattr(vt, name), frozen=True)
+        user_class_attr = self.rules.user_class_attr(vt)
+        if x.user_class is not None and name == user_class_attr:
+            return Const(x.user_class)
         attr = inspect.getattr_static(cls, name, None)
         if isinstance(attr, (types.FunctionType, UnboxField)) or _is_wrapper(attr):
             return BoundMethod(attr, x)
@@ -518,6 +569,8 @@ class Tracer:
         ref = self.node(getattr, x, Const(name), in_try=in_try, pure=True)
         if name == "value" and self.rules.python_type(cls) not in (*CONTAINERS, None):
             ref.value_type = self.rules.python_type(cls)
+        if name == "value":
+            ref.user_class = x.user_class
         return ref
 
     def call(
@@ -600,8 +653,12 @@ class Tracer:
                 return Const(python_type)
         try:
             type_only = fn in self.rules.type_only
+            class_only = fn in self.rules.class_only
         except TypeError:
-            type_only = False
+            type_only = class_only = False
+        if class_only and not kwargs and all(map(self._is_fixed, args)):
+            values = [a.vt if isinstance(a, Ref) else a.value for a in args]
+            return Const(fn(*values))
         if type_only and not any(
             isinstance(a, Ref) and a.vt is None for a in (*args, *kwargs.values())
         ):
@@ -635,6 +692,18 @@ class Tracer:
         if fn in (int, float) and len(args) == 1 and isinstance(args[0], Ref):
             pure = args[0].value_type in _VALUE_TYPES
         return self._add_call(fn, args, kwargs, in_try, pure)
+
+    def _is_fixed(self, x: Any) -> bool:
+        """x is a VariableTracker or a constant. If it is a class, or stands for one,
+        the class cannot change in the life of the graph."""
+        if isinstance(x, Ref):
+            return x.vt is not None and x.user_class is not None
+        if not isinstance(x, Const) or not isinstance(x.value, type):
+            return isinstance(x, Const) and isinstance(x.value, _IMMUTABLE)
+        if self.rules.is_own_class(x.value) or not x.value.__flags__ & _HEAP_TYPE:
+            return True
+        users = (ref.user_class for ref in self.inputs if ref.user_class is not None)
+        return any(x.value in cls.__mro__ for cls in users)
 
     def save(self) -> tuple[Any, ...]:
         copies = (dict(self.reused), set(self.guards), list(self.built))

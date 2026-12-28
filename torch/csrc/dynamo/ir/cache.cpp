@@ -75,29 +75,47 @@ struct CachedFn {
   PyObject* record;
   // restart(key): raises the exception that traces the frame again.
   PyObject* restart;
-  // The VT classes that can be in a key: a dict, for its fast lookup.
+  // The VT classes that can be in a key -> the attribute with the user's class
+  // that such a VT stands for, or None.
   PyObject* vt_classes;
   // key -> its program, or None to run fn.
   PyObject* cache;
   PyObject* dict;
 };
 
-// The part of the key for an argument: the class of a VT, or the argument
-// itself, since the graph has it as a constant. Null if it cannot be in a key.
+// (VT class, cls, cls.tp_version_tag). CPython changes the tag when cls or a base
+// changes, so the graph has what it reads from cls as constants. Null if cls is
+// not a class, or has no tag: a change would not be seen.
+py::object user_class_part(PyObject* vt_class, const py::object& cls) {
+  if (!PyType_Check(cls.ptr())) {
+    return py::object();
+  }
+  auto* type = (PyTypeObject*)cls.ptr();
+#if PY_VERSION_HEX >= 0x030C0000
+  // Before 3.12, the attribute lookups of the class assign the tag.
+  PyUnstable_Type_AssignVersionTag(type);
+#endif
+  if (type->tp_version_tag == 0) {
+    return py::object();
+  }
+  auto tag = steal(PyLong_FromUnsignedLong(type->tp_version_tag));
+  return steal(PyTuple_Pack(3, vt_class, cls.ptr(), tag.ptr()));
+}
+
+// The part of the key for an argument: the class of a VT, with the user's class if
+// it stands for one, or the argument itself, since the graph has it as a constant.
+// Null if it cannot be in a key.
 py::object key_part(PyObject* vt_classes, PyObject* a) {
   PyObject* t = (PyObject*)Py_TYPE(a);
-  int found = PyDict_Contains(vt_classes, t);
-  if (found == 0 &&
-      (a == Py_None || PyUnicode_CheckExact(a) || PyType_CheckExact(a))) {
-    t = a;
-    // Not the class of a VT, which is the part for a VT of that class.
-    found = PyType_CheckExact(a) ? PyDict_Contains(vt_classes, a) : 0;
-    found = found < 0 ? found : !found;
+  if (auto attr = dict_get(vt_classes, t)) {
+    return attr.is_none()
+        ? py::reinterpret_borrow<py::object>(t)
+        : user_class_part(t, steal(PyObject_GetAttr(a, attr.ptr())));
   }
-  if (found < 0) {
-    throw py::error_already_set();
-  }
-  return py::reinterpret_borrow<py::object>(found ? t : nullptr);
+  // Not the class of a VT, which is the part for a VT of that class.
+  bool constant = a == Py_None || PyUnicode_CheckExact(a) ||
+      (PyType_CheckExact(a) && !dict_get(vt_classes, a));
+  return py::reinterpret_borrow<py::object>(constant ? a : nullptr);
 }
 
 // tx.rrjit_graphs, the config flag at the start of the frame.

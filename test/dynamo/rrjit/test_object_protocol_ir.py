@@ -1137,26 +1137,23 @@ v1 = input(a0)
 v2 = input(a1)
 v3 = input(a2)
 v4 = call(getattr, v1, 'mutation_type')
-v5 = call(is_, v4, None)
-     guard_false(v5)
-v6 = unbox(v2)
-v7 = call(int.__index__, v6) in try
-     guard_type(v7, int)
-v8 = call(le, 0, v7)
-     guard_true(v8)
-v9 = unbox(v1)
-v10 = call(len, v9)
-v11 = call(lt, v7, v10)
-     guard_true(v11)
-v12 = call(setitem, v9, v7, v3) in try
-v13 = call(getattr, v0, 'output')
-v14 = call(getattr, v13, 'side_effects')
-v15 = call(getattr, v14, 'mutation')
-v16 = tuple(v1)
-v17 = call(make_dict, ())
-v18 = call(call_ex, v15, v16, v17)
-v19 = box(None)
-     output(v19)""",
+     guard_is_not(v4, None)
+v5 = unbox(v2)
+v6 = call(int.__index__, v5) in try
+     guard_type(v6, int)
+v7 = call(le, 0, v6)
+     guard_true(v7)
+v8 = unbox(v1)
+v9 = call(len, v8)
+v10 = call(lt, v6, v9)
+     guard_true(v10)
+v11 = call(setitem, v8, v6, v3) in try
+v12 = call(getattr, v0, 'output')
+v13 = call(getattr, v12, 'side_effects')
+v14 = call(getattr, v13, 'mutation')
+v15 = call(call, v14, v1)
+v16 = box(None)
+     output(v16)""",
         )
 
     def test_tuple_multiply(self):

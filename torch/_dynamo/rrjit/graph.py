@@ -37,6 +37,9 @@ class Ref:
         # The class of vt in a finished graph, which does not keep vt alive.
         self.vt_class: type | None = None
         self.value_type = value_type
+        # The user's class of this value, or of the value that vt stands for. The key
+        # has it, with its version.
+        self.user_class: type | None = None
         self.boxed: Any = None
 
 
@@ -294,12 +297,13 @@ class Graph:
             if fn is contains:
                 x, items = map(operand, args)
                 return ir.Call(operator.contains, items, x)
-            if fn is call_ex and isinstance(args[0], Const):
-                _, a, k = args
-                if isinstance(a, Build) and isinstance(k, Build):
-                    names = tuple(name for name, _ in k.items)
-                    operands = map(operand, (*a.items, *(v for _, v in k.items)))
-                    return ir.Call(args[0].value, *operands, names=names)
+            if fn is call_ex and all(isinstance(a, Build) for a in args[1:]):
+                f, a, k = args
+                names = tuple(name for name, _ in k.items)
+                operands = map(operand, (*a.items, *(value for _, value in k.items)))
+                if isinstance(f, Const):
+                    return ir.Call(f.value, *operands, names=names)
+                return ir.Call(operator.call, operand(f), *operands, names=names)
             return ir.Call(fn, *map(operand, args))  # type: ignore[arg-type]
 
         first = len(self.inputs) + branch.start

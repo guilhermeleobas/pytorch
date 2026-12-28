@@ -61,7 +61,7 @@ class CachedFn:
         fn: Callable[..., Any],
         record: Callable[..., Any],
         restart: Callable[[tuple[Any, ...]], None],
-        vt_classes: dict[type, None],
+        vt_classes: dict[type, str | None],
         cache: dict[tuple[Any, ...], Program | None],
     ) -> None: ...
     def __call__(self, *args: Any, **kwargs: Any) -> Any: ...
