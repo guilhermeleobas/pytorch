@@ -465,8 +465,7 @@ class PackageError(TorchDynamoException):
 
 
 class MethodSpecializationError(TorchDynamoException):
-    """@m_cached could not store a recording because an ir.call is missing, with
-    config.method_specialization_mode = "strict"."""
+    """@m_cached could not store a recording because an ir.call is missing."""
 
 
 class ObservedException(TorchDynamoException):
