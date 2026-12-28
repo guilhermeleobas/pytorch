@@ -1299,6 +1299,23 @@ def _return_true() -> bool:
     return True
 
 
+@functools.lru_cache(maxsize=2**14)
+def _source_location(
+    filename: str, positions: dis.Positions | None, starts_line: int | None
+) -> SourceLocation | None:
+    if positions is not None and positions.lineno is not None:
+        return SourceLocation(
+            filename=filename,
+            lineno=positions.lineno,
+            end_lineno=positions.end_lineno,
+            col_offset=positions.col_offset,
+            end_col_offset=positions.end_col_offset,
+        )
+    if starts_line is not None:
+        return SourceLocation(filename, starts_line)
+    return None
+
+
 class InstructionTranslatorBase(
     metaclass=BytecodeDispatchTableMeta,
 ):
@@ -2120,32 +2137,13 @@ class InstructionTranslatorBase(
         if not isinstance(val, VariableTracker):
             raise AssertionError(f"push expects VariableTracker, got {typestr(val)}")
         if val.source_location is None:
-            loc = self._source_location_of(self.current_instruction)
+            inst = self.current_instruction
+            loc = _source_location(
+                self.f_code.co_filename, inst.positions, inst.starts_line
+            )
             if loc is not None:
                 val = val.with_source_location(loc)
         self.stack.append(val)
-
-    def _source_location_of(self, inst: Instruction) -> SourceLocation | None:
-        # The entry keeps the instruction alive so the id cannot be reused.
-        cache = self._source_location_cache
-        entry = cache.get(id(inst))
-        if entry is not None and entry[0] is inst:
-            return entry[1]
-        loc = None
-        if inst.positions is not None and inst.positions.lineno is not None:
-            loc = SourceLocation(
-                filename=self.f_code.co_filename,
-                lineno=inst.positions.lineno,
-                end_lineno=inst.positions.end_lineno,
-                col_offset=inst.positions.col_offset,
-                end_col_offset=inst.positions.end_col_offset,
-            )
-        elif inst.starts_line is not None:
-            loc = SourceLocation(
-                filename=self.f_code.co_filename, lineno=inst.starts_line
-            )
-        cache[id(inst)] = (inst, loc)
-        return loc
 
     def push_many(self, vals: list[VariableTracker]) -> None:
         for val in vals:
@@ -5207,6 +5205,12 @@ class InstructionTranslatorBase(
             **kwargs,
         )
 
+    def frame_summary_key(self) -> tuple[object, ...]:
+        """Equal keys give equal frame summaries."""
+        code = self.f_code
+        positions = self.current_instruction.positions
+        return code.co_filename, code.co_name, self.lineno, positions
+
     def is_co_filename_from_nn_modules(self) -> bool:
         filename = getattr(self.f_code, "co_filename", "<unknown>")
         return "torch/nn/modules" in normalize_path_separator(filename)
@@ -5477,9 +5481,6 @@ class InstructionTranslatorBase(
         self.prefix_insts = []
         self.exn_vt_stack = exn_vt_stack
         self.latest_bytecode_queue = deque(maxlen=20)
-        self._source_location_cache: dict[
-            int, tuple[Instruction, SourceLocation | None]
-        ] = {}
         self._comprehension_depth = 0
         self._comprehension_end_for_ips: set[int] = set()
         # Per-prefix counters for generating fresh pycode-local variable names.
