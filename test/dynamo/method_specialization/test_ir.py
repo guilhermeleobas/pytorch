@@ -3,12 +3,10 @@ import operator
 from unittest import mock
 
 import torch._dynamo.test_case
-from torch._dynamo.ir import builder, instruction, ir, leaves
-from torch._dynamo.ir.node import Node
+from torch._dynamo.ir import builder, instruction, ir
 from torch._dynamo.ir.recordgraph import RecordGraph
 from torch._dynamo.testing import replay_values as replay
-from torch._dynamo.variables import ConstantVariable, ListVariable
-from torch._dynamo.variables.base import ValueMutationNew
+from torch._dynamo.variables import ConstantVariable
 from torch.testing._internal.common_utils import HardwareClassification
 
 
@@ -122,29 +120,6 @@ v4 = call(int.__add__, v2, v3)
             return ir.call(tx, outer, [tx, ir.unbox(x)])
 
         self.assertEqual(str(record(slot, const(4))).count("call("), 1)
-
-    def test_no_nodes_after_a_write(self):
-        # The write must not run again: the recording stops, and is not stored.
-        def early(tx, x):
-            ir.call(tx, leaves.record_write, [tx, x])
-            ir.call(tx, list.append, [ir.unbox(x), x.items[0]])
-            return const(1)
-
-        x = ListVariable([const(1)], mutation_type=ValueMutationNew())
-        with self.assertRaises(builder.MissingNodes):
-            # Before the write: it runs again.
-            record(early, x)
-        self.assertEqual(len(x.items), 1)
-
-        def slot(tx, x, y):
-            ir.call(tx, leaves.record_write, [tx, x])
-            ir.call(tx, list.append, [ir.unbox(x), y])
-            tx.ir_builder.raise_missing("a step")
-            return const(1)
-
-        graph = record(slot, x, const(2))
-        self.assertEqual(len(x.items), 2)
-        self.assertNotIsInstance(graph.nodes[-1].x, Node)
 
 
 if __name__ == "__main__":

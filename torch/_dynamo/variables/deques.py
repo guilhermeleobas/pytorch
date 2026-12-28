@@ -306,7 +306,6 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         """Check that this deque may be written and report the write, then return
         the items to write to. Every write goes through here, so the check
         always comes before the write."""
-        # Before the write, so the slot can run again with no recording.
         tx.ir_builder.raise_missing("a write that is not in a leaf")
         tx.output.side_effects.mutation(self)
         return self.items

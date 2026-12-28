@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import collections
 import contextlib
-import os
 import types
 from types import NoneType
 from typing import Any, TYPE_CHECKING
@@ -71,20 +70,14 @@ class IRBuilder(cir.BuilderFlags):
         self.boxes: dict[Node, Node] = {}
         # Lazy inputs, bound to their VT when the slot realizes them.
         self.lazy: list[tuple[VariableTracker, Node]] = []
-        # Strict: a VT with no node is not turned into a constant, because
-        # code with no node made it from values the graph does not
-        # compute. Only the VTs in literals (IRBuilder.literal) are.
-        self.strict = False
         # Record in the frames that the slot inlines too (a user
         # __getattribute__): they share this builder.
         self.inlines = False
         # The last AttributeError is for a name that the nodes show is missing.
         self.missing = False
-        # A call reported a write. The next call is the write.
-        self.writing = False
-        # A call wrote to a VT: the slot cannot run again.
-        self.wrote = False
+        # Dynamo added an FX node (stop()).
         self.stopped = False
+        # The VTs that are the same for every input value (literal()).
         self.literals: set[int] = set()
         for i, vt in enumerate(inputs):
             source = getattr(vt, "source", None)
@@ -226,8 +219,7 @@ class IRBuilder(cir.BuilderFlags):
             self.graph.append((GuardTrue if value else GuardFalse)(node))
 
     def effect(self, what: str) -> None:
-        """An inlined frame is about to do what has no node. Stop before it: fn
-        runs again."""
+        """An inlined frame is about to do what has no node."""
         if self.inlines:
             self.raise_missing(what)
 
@@ -237,27 +229,19 @@ class IRBuilder(cir.BuilderFlags):
         node = self.lookup(a)
         if node is not None:
             return node
-        if (
-            self.strict
-            and issubclass(type(a), variables.VariableTracker)
-            and id(a) not in self.literals
-        ):
-            raise_missing(f"Dynamo IR: a {type(a).__name__} no call made")
+        self.check_nodes((a,))
         if issubclass(type(a), variables.SliceVariable) and any(
             self.lookup(i) is not None
             for i in a.items  # type: ignore[attr-defined]
         ):
             # A slice literal would fix values the graph computes.
             raise_missing("Dynamo IR: a slice of values with nodes")
-        # A constant VT no call made: its value.
+        # A literal: its value.
         a = plain(a)
         if type(a) in _PRIMITIVES or _is_exception_type(a):
             node = Const(a)
             self.graph.append(node)
             return node
-        if type(a) in (list, tuple):
-            # The items of a tensor_call argument.
-            return type(a)(self.source(i) for i in a)  # type: ignore[attr-defined]
         return a
 
     def _append(self, node: Node, out: Any) -> Any:
@@ -270,20 +254,16 @@ class IRBuilder(cir.BuilderFlags):
         self.graph.append(node)
         return out
 
-    def has_nodes(self, inputs: Sequence[object]) -> bool:
-        """Each VT that a call takes has a node or is a literal. If not, nothing
-        checks its type, also when no node reads it: the recording stops."""
+    def check_nodes(self, inputs: Sequence[object]) -> None:
+        """Each VT that a call takes has a node or is a literal. If not, code with
+        no node made it, and nothing checks its type."""
         for vt in inputs:
             if (
-                self.strict
-                and issubclass(type(vt), variables.VariableTracker)
+                issubclass(type(vt), variables.VariableTracker)
                 and self.lookup(vt) is None
                 and id(vt) not in self.literals
             ):
-                # Not raise_missing(): the call has run, so do not run it again.
-                self.stop(f"a {type(vt).__name__} no call made")
-                return False
-        return True
+                raise_missing(f"a {type(vt).__name__} no call made")
 
     def guard_class(self, vt: VariableTracker) -> None:
         """Guard the class of a user object the graph computes. The class of an
@@ -306,9 +286,7 @@ class IRBuilder(cir.BuilderFlags):
         the copied output. Use the value it gives, not out. The raise node of
         a call that raised is not copied: record() appends it if the exception
         ends the outer recording."""
-        self.wrote |= any(isinstance(n, Call) and n.writes for n in graph.nodes)
-        if not self.has_nodes(inputs):
-            return out
+        self.check_nodes(inputs)
         for vt in inputs:
             # The graph is for the class in its key.
             if issubclass(type(vt), variables.UserDefinedObjectVariable):
@@ -366,26 +344,13 @@ class IRBuilder(cir.BuilderFlags):
         """ir.call: run the leaf fn on args and record it. It can give a VT or
         None, and a Dynamo leaf raises its own exceptions. writes: fn writes to
         a VT and reports it to SideEffects."""
-        from . import leaves
-
         args, names = (*args, *kwargs.values()), tuple(kwargs)
         node = None
         if self.enabled:
-            try:
-                node_args = [TX if a is tx else self.operand(a) for a in args]
-                node = Call(fn, *node_args, names=names, writes=writes)
-            except MissingNodes as e:
-                if not self.wrote:
-                    raise
-                self.stop(str(e))
-        if self.writing:
-            self.wrote = self.enabled
+            node_args = [TX if a is tx else self.operand(a) for a in args]
+            node = Call(fn, *node_args, names=names)
         if writes:
             self.effect(f"a write by {fn.__qualname__}")
-            if fn is leaves.record_write:
-                self.writing = True
-            else:
-                self.wrote = self.enabled
         values = [_argument(a) for a in args]
         try:
             result = leaf(fn, None, names)(tx, *values)
@@ -439,16 +404,13 @@ class IRBuilder(cir.BuilderFlags):
             self.graph.append(g(*operands))
 
     def raise_missing(self, what: str) -> None:
-        """The slot is about to do what has no nodes. It runs again with no
-        recording or, after a write, goes on with none."""
-        if self.wrote:
-            self.stop(what)
-        elif self.enabled:
+        """The slot is about to do what has no nodes."""
+        if self.enabled:
             raise_missing(what)
 
-    def stop(self, what: str) -> None:
-        """Record no more, and do not store the graph: what has no nodes."""
-        self.graph.missing = what
+    def stop(self) -> None:
+        """Dynamo adds an FX node, which the IR has no nodes for yet: the slot goes
+        on with no recording, and the graph is not stored."""
         self.enabled = self.inlines = False
         self.stopped = True
 
@@ -538,14 +500,14 @@ def plain(a: object) -> Any:
 @contextlib.contextmanager
 def paused(tx: InstructionTranslatorBase) -> Iterator[None]:
     """No nodes while Dynamo itself makes and raises an exception for a slot."""
-    outer, tx.ir_builder = tx.ir_builder, IRBuilder()
+    outer = tx.ir_builder
+    builder = tx.ir_builder = IRBuilder()
     try:
         yield
     finally:
         tx.ir_builder = outer
-
-
-_STRICT = os.environ.get("TORCH_DYNAMO_IR_STRICT", "1") == "1"
+        if builder.stopped:
+            outer.stop()
 
 
 def record(
@@ -559,19 +521,12 @@ def record(
     the graph with a raise node, and `graph` is filled when it propagates."""
     outer = tx.ir_builder
     builder = tx.ir_builder = IRBuilder(inputs, graph)
-    builder.strict = _STRICT
     builder.inlines = outer.inlines
     try:
         out = run()
-        if builder.stopped:
-            # An output that no node made: the graph is not stored.
-            graph.append(Output(out))
-        elif out is not None:
+        if out is not None and not builder.stopped:
             builder.output(out)
-    except MissingNodes as e:
-        # The caller runs the slot again, which would write twice.
-        if builder.wrote:
-            raise AssertionError("Dynamo IR: no nodes after a write") from e
+    except MissingNodes:
         raise
     except BaseException as e:
         outer.missing = builder.missing
@@ -579,7 +534,6 @@ def record(
         raise
     finally:
         tx.ir_builder = outer
-        if builder.stopped and outer.enabled:
-            # The graph has not all of the writes.
-            outer.stop(graph.missing or "a nested recording")
+        if builder.stopped:
+            outer.stop()
     return out

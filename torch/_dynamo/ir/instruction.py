@@ -40,19 +40,17 @@ class Input(Node):
 
 class Call(Node):
     """fn(*args), the one instruction that computes. names: the last args are
-    keyword arguments with these names. writes: fn writes to a VT."""
+    keyword arguments with these names."""
 
     def __init__(
         self,
         fn: Callable[..., Any],
         *args: object,
         names: tuple[str, ...] = (),
-        writes: bool = False,
     ) -> None:
         self.fn = fn
         self.args = args
         self.names = names
-        self.writes = writes
 
     def format(self, names: dict[Node, str]) -> str:
         args = [format_operand(a, names) for a in self.args]
@@ -61,8 +59,8 @@ class Call(Node):
         return f"call({', '.join([self.fn.__qualname__, *args])})"
 
     def remap(self, mapping: dict[Node, Any]) -> Node:
-        args = resolve(self.args, mapping)
-        node = Call(self.fn, *args, names=self.names, writes=self.writes)
+        args = [resolve(a, mapping) for a in self.args]
+        node = Call(self.fn, *args, names=self.names)
         node.boxed, node.has_value = self.boxed, self.has_value
         return node
 
@@ -179,7 +177,7 @@ class Guard(Node):
         return f"{self.name}({', '.join(format_operand(a, names) for a in self.args)})"
 
     def remap(self, mapping: dict[Node, Any]) -> Node:
-        return type(self)(*resolve(self.args, mapping))
+        return type(self)(*(resolve(a, mapping) for a in self.args))
 
     def lower(self, slots: dict[Node, int], out: int) -> Any:
         operands = lower_operands(self.args, slots)
