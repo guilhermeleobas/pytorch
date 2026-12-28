@@ -75,6 +75,11 @@ register_artifact(
 )
 register_artifact("verbose_guards", "", off_by_default=True)
 register_artifact(
+    "dynamo_ir",
+    "Prints the Dynamo IR graph that rrjit records for each slot.",
+    off_by_default=True,
+)
+register_artifact(
     "bytecode",
     "Prints the original and modified bytecode from Dynamo. Mostly useful if you're debugging our bytecode generation in Dynamo.",
     off_by_default=True,

@@ -10,7 +10,7 @@ from torch._dynamo import config
 from torch._dynamo.comptime import comptime
 from torch._dynamo.exc import ObservedException
 from torch._dynamo.rrjit import cache, path, trace
-from torch._dynamo.rrjit.graph import MISS
+from torch._dynamo.rrjit.ir import GuardFailure
 from torch._dynamo.utils import counters
 from torch._dynamo.variables import object_protocol as op
 from torch.testing._internal.common_utils import (
@@ -41,6 +41,9 @@ BINARY = {
     "nb_xor": "^",
     "nb_lshift": "<<",
 }
+
+
+MISS = object()
 
 
 def in_dynamo(values, fn):
@@ -82,9 +85,11 @@ def record(slot, values, extra=()):
 def outcome(fn):
     try:
         out = fn()
+    except GuardFailure:
+        return MISS
     except ObservedException as e:
         return type(e).__name__
-    return MISS if out is MISS else (type(out).__name__, out.debug_repr())
+    return type(out).__name__, out.debug_repr()
 
 
 @unittest.skipIf(not cache.SUPPORTED, "slot graphs need Python 3.13")
@@ -95,7 +100,7 @@ class SlotGraphTests(torch._dynamo.test_case.TestCase):
         """A graph recorded on values gives what the slot gives on other values of
         the same types, or it does not apply. Gives the graph."""
         graph = record(slot, values, extra)
-        replay = graph.compile()
+        replay = graph.ir.compile()
         self.assertIsNot(
             in_dynamo(
                 values, lambda tx, vts: outcome(lambda: replay(tx, *vts, *extra))
@@ -123,15 +128,17 @@ class SlotGraphTests(torch._dynamo.test_case.TestCase):
         self.assertExpectedInline(
             str(graph),
             """\
-def replay(tx, a0, a1, a2, a3):
-    v5 = a0.value
-    v6 = a1.value
-    try:
-        v7 = add_0(v5, v6)
-    except Exception: return MISS
-    v8 = create_1(v7)
-    if type(v7) is not int_2: return MISS
-    return v8""",
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__add__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, int)
+     output(v8)""",
         )
 
     @parametrize("slot", list(BINARY))
@@ -160,9 +167,12 @@ def replay(tx, a0, a1, a2, a3):
     def test_sequence_index_guard(self):
         # PySequence_GetItem adds the length to a negative index: another path.
         graph = record(op.pysequence_getitem, ((1, 2, 3), 1))
-        replay = graph.compile()
+        replay = graph.ir.compile()
         self.assertIs(
-            in_dynamo(((1, 2, 3), -1), lambda tx, vts: replay(tx, *vts)), MISS
+            in_dynamo(
+                ((1, 2, 3), -1), lambda tx, vts: outcome(lambda: replay(tx, *vts))
+            ),
+            MISS,
         )
 
     def test_one_graph_for_each_instruction(self):

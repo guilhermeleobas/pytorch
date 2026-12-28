@@ -2,24 +2,26 @@
 
 from __future__ import annotations
 
+import collections
 import functools
-import logging
 import sys
 from typing import Any, TYPE_CHECKING
 
+import torch._logging
+from torch._C._dynamo import ir as cir
+
 from .. import config
 from ..utils import counters
-from .graph import MISS
 from .path import PathUnavailable, run
 from .trace import CannotTrace, Rules, trace
 
 
 if TYPE_CHECKING:
     import types
-    from collections.abc import Callable
 
 
-log = logging.getLogger(__name__)
+# TORCH_LOGS=+dynamo_ir
+log = torch._logging.getArtifactLogger(__name__, "dynamo_ir")
 
 # trace.py knows the bytecode of these versions.
 SUPPORTED = sys.version_info[:2] == (3, 13)
@@ -28,13 +30,24 @@ _MAX_GRAPHS = 4
 # A slot runs as usual after this many recordings with no graph.
 _MAX_FAILURES = 3
 
-_recording = False
-_all_entries: list[dict[tuple[Any, ...], _Entry]] = []
+_caches: list[dict[tuple[Any, ...], Any]] = []
+# _cacheable(), for the lookup. Filled at the first frame, because the variables
+# import this module.
+_vt_classes: dict[type, type] = {}
 
 
 def clear_all() -> None:
-    for entries in _all_entries:
-        entries.clear()
+    for cache in _caches:
+        cache.clear()
+
+
+def is_enabled() -> bool:
+    """The config flag, for a new frame."""
+    if not SUPPORTED or not config.enable_slot_graphs:
+        return False
+    if not _vt_classes:
+        _vt_classes.update(_cacheable())
+    return True
 
 
 @functools.cache
@@ -91,86 +104,46 @@ def _rules() -> Rules:
     )
 
 
-class _Entry:
-    """The graphs of one key."""
-
-    def __init__(self) -> None:
-        self.replays: list[Callable[..., Any]] = []
-        self.graphs: list[Any] = []
-        self.failures = 0
-
-
-def _key(args: tuple[Any, ...]) -> tuple[Any, ...] | None:
-    """The types of the VariableTrackers, then the other args. None if the call
-    has no graph."""
-    cacheable = _cacheable()
-    key: list[Any] = []
-    for a in args:
-        cls = type(a)
-        if cls in cacheable:
-            key.append(cls)
-        elif a is None or cls is str or cls is type:
-            key.append((a,))
-        else:
-            return None
-    return tuple(key)
+def _signature(fn: types.FunctionType, key: tuple[Any, ...]) -> str:
+    parts = (k.__name__ if isinstance(k, type) else repr(k) for k in key)
+    return f"{fn.__qualname__}({', '.join(parts)})"
 
 
 def slot_cached(fn: types.FunctionType) -> Any:
-    entries: dict[tuple[Any, ...], _Entry] = {}
-    _all_entries.append(entries)
-
-    @functools.wraps(fn)
-    def wrapper(tx: Any, *args: Any, **kwargs: Any) -> Any:
-        if _recording or kwargs or not config.enable_slot_graphs:
-            return fn(tx, *args, **kwargs)
-        key = _key(args)
-        if key is None:
-            return fn(tx, *args)
-        entry = entries.get(key)
-        if entry is None:
-            entry = entries[key] = _Entry()
-        for replay in entry.replays:
-            out = replay(tx, *args)
-            if out is not MISS:
-                counters["slot_graph"]["hit"] += 1
-                return out
-        if len(entry.replays) >= _MAX_GRAPHS or entry.failures >= _MAX_FAILURES:
-            counters["slot_graph"]["no graph"] += 1
-            return fn(tx, *args)
-        return _record(fn, key, entry, (tx, *args))
-
-    wrapper._is_slot_cached = True  # type: ignore[attr-defined]
-    wrapper.entries = entries  # type: ignore[attr-defined]
-    return wrapper
-
-
-def _record(
-    fn: types.FunctionType, key: tuple[Any, ...], entry: _Entry, args: tuple[Any, ...]
-) -> Any:
-    global _recording
+    """The lookup and the replay are in C++ (torch/csrc/dynamo/ir/cache.cpp). It
+    calls record for a key with no graph that applies."""
     if not SUPPORTED:
-        return fn(*args)
-    _recording = True
-    try:
-        frame, result, error = run(fn, args)
-    except PathUnavailable as e:
-        log.debug("%s: %s", fn.__qualname__, e)
-        return fn(*args)
-    finally:
-        _recording = False
-    try:
-        num_inputs = sum(isinstance(k, type) for k in key)
-        graph = trace(_rules(), fn, frame, args, num_inputs, error is not None)
-        entry.replays.append(graph.compile())
-        entry.graphs.append(graph)
-        counters["slot_graph"]["recorded"] += 1
-        log.debug("%s%s\n%s", fn.__qualname__, key, graph)
-    except CannotTrace as e:
-        entry.failures += 1
-        counters["slot_graph"]["not traced"] += 1
-        counters["slot_graph_reasons"][f"{fn.__qualname__}: {e}"] += 1
-        log.debug("%s%s: no graph: %s", fn.__qualname__, key, e)
-    if error is not None:
-        raise error
-    return result
+        return fn
+    # key -> its programs. A last None stops more recordings.
+    programs: dict[tuple[Any, ...], list[cir.Program | None]] = {}
+    failures: collections.Counter[tuple[Any, ...]] = collections.Counter()
+    _caches.extend((programs, failures))
+
+    def record(key: tuple[Any, ...], *args: Any) -> Any:
+        cir.set_recording(True)
+        try:
+            frame, result, error = run(fn, args)
+        except PathUnavailable as e:
+            log.debug("%s: %s", fn.__qualname__, e)
+            return fn(*args)
+        finally:
+            cir.set_recording(False)
+        stored = programs.setdefault(key, [])
+        try:
+            num_inputs = sum(type(a) in _cacheable() for a in args)
+            graph = trace(_rules(), fn, frame, args, num_inputs, error is not None)
+            stored.append(graph.ir.compile())
+            counters["slot_graph"]["recorded"] += 1
+            log.debug("%s\n%s\n", _signature(fn, key), graph)
+        except CannotTrace as e:
+            failures[key] += 1
+            counters["slot_graph"]["not traced"] += 1
+            counters["slot_graph_reasons"][f"{fn.__qualname__}: {e}"] += 1
+            log.debug("%s\n     no graph: %s\n", _signature(fn, key), e)
+        if len(stored) >= _MAX_GRAPHS or failures[key] >= _MAX_FAILURES:
+            stored.append(None)
+        if error is not None:
+            raise error
+        return result
+
+    return functools.wraps(fn)(cir.CachedFn(fn, record, _vt_classes, programs))

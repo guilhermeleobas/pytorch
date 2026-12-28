@@ -12,6 +12,8 @@ import sys
 import types
 from typing import Any, cast, TYPE_CHECKING
 
+from torch._C._dynamo.ir import CachedFn, UnboxField
+
 from .graph import (
     BINARY,
     BoundMethod,
@@ -182,7 +184,7 @@ class Rules:
 
 
 def _is_wrapper(fn: Any) -> bool:
-    return getattr(fn, "_is_slot_cached", False)
+    return type(fn) is CachedFn
 
 
 class Tracer:
@@ -384,7 +386,7 @@ class Tracer:
         if name.startswith("tp_as_") and self.rules.python_type(cls) is not None:
             return Const(getattr(vt, name), frozen=True)
         attr = inspect.getattr_static(cls, name, None)
-        if isinstance(attr, types.FunctionType) or _is_wrapper(attr):
+        if isinstance(attr, (types.FunctionType, UnboxField)) or _is_wrapper(attr):
             return BoundMethod(attr, x)
         if isinstance(attr, staticmethod):
             return Const(attr.__func__)
@@ -449,6 +451,8 @@ class Tracer:
         events: list[Event],
         in_try: bool,
     ) -> Any:
+        if isinstance(fn, UnboxField):
+            return self.getattr(args[0], fn.name, events, in_try)
         if isinstance(fn, types.MethodType):
             return self.call(
                 Const(fn.__func__), [Const(fn.__self__), *args], kwargs, events, in_try
@@ -480,7 +484,11 @@ class Tracer:
         ):
             values = [a.vt if isinstance(a, Ref) else a.value for a in args]
             return Const(fn(*values, **{k: a.value for k, a in kwargs.items()}))
-        if _is_wrapper(fn) or self._is_needless_cycle_check(fn, args):
+        if _is_wrapper(fn):
+            code = fn.__wrapped__.__code__
+            events = [e for e in events if e.kind == "frame" and e.data.code is code]
+            return self.inline(fn.__wrapped__, events, args, kwargs, in_try)
+        if self._is_needless_cycle_check(fn, args):
             # The wrapper only runs __wrapped__.
             frame = next((e.data for e in events if e.kind == "frame"), None)
             code = fn.__wrapped__.__code__
@@ -1065,4 +1073,4 @@ def trace(
         raise CannotTrace("the exception was lost")
     if output is None and tracer.written_by and not rules.raises(tracer.nodes[-1].fn):
         raise CannotTrace(f"an exception after {tracer.written_by}, which may write")
-    return Graph(names, tracer.nodes, output, {rules.box})
+    return Graph(names, tracer.nodes, output, rules.box)

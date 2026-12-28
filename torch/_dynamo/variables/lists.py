@@ -21,6 +21,7 @@ from typing import Any, NoReturn, Optional, TYPE_CHECKING
 
 import torch
 import torch.fx
+from torch._C._dynamo.ir import UnboxField
 from torch._guards import ReconstructionStatus
 from torch._subclasses.fake_tensor import maybe_get_fake_constant
 from torch.utils._pytree import SequenceKey
@@ -361,6 +362,8 @@ class BaseListVariable(VariableTracker):
         "_checking_python_constant",
         *VariableTracker._nonvar_fields,
     }
+
+    unbox = UnboxField("items")  # pyrefly: ignore[bad-override]
 
     def __init__(
         self,
@@ -1494,6 +1497,8 @@ class DequeVariable(VariableTracker):  # noqa: RVT001
         *VariableTracker._nonvar_fields,
     }
 
+    unbox = UnboxField("items")  # pyrefly: ignore[bad-override]
+
     def _rotate(
         self,
         tx: "InstructionTranslatorBase",
@@ -2112,6 +2117,8 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         "_checking_python_constant",
         *VariableTracker._nonvar_fields,
     }
+
+    unbox = UnboxField("items")  # pyrefly: ignore[bad-override]
 
     def __init__(
         self,
@@ -3727,6 +3734,9 @@ class SizeVariable(TupleVariable):  # noqa: RVT001
 class SliceVariable(VariableTracker):  # noqa: RVT001
     # PySlice_Type: https://github.com/python/cpython/blob/v3.13.0/Objects/sliceobject.c#L689
     _cpython_type = slice
+
+    def unbox(self) -> slice:
+        return slice(*(item.unbox() for item in self.items))
 
     def __init__(
         self,

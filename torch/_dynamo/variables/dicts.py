@@ -26,6 +26,7 @@ import weakref
 from collections.abc import Callable, Iterator
 from typing import Any, cast, NoReturn, TYPE_CHECKING, Union
 
+from torch._C._dynamo.ir import UnboxField
 from torch._guards import ReconstructionStatus
 from torch.utils._pytree import MappingKey
 
@@ -272,6 +273,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # dicts. Both forms re-enter this same instance's is_python_constant, so
         # a per-instance flag suffices.
         self._checking_python_constant = False
+
+    unbox = UnboxField("items")  # pyrefly: ignore[bad-override]
 
     def as_proxy(self) -> dict[Any, Any]:
         return {k.vt.as_proxy(): v.as_proxy() for k, v in self.items.items()}

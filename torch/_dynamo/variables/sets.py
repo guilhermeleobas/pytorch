@@ -21,6 +21,7 @@ import types
 from collections.abc import Iterable, Iterator
 from typing import Any, TYPE_CHECKING
 
+from torch._C._dynamo.ir import UnboxField
 from torch.utils._ordered_set import OrderedSet
 
 from .. import variables
@@ -147,6 +148,8 @@ class BaseSetVariable(VariableTracker):
         self.original_items = dict.fromkeys(
             hashable_items, BaseSetVariable._default_value()
         )
+
+    unbox = UnboxField("items")  # pyrefly: ignore[bad-override]
 
     @property
     def set_items(self) -> set["HashableTracker"]:

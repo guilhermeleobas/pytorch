@@ -73,6 +73,7 @@ from . import (
     exc,
     graph_break_hints,
     logging as torchdynamo_logging,
+    rrjit,
     trace_rules,
     variables,
 )
@@ -5471,6 +5472,8 @@ class InstructionTranslatorBase(
         self.lineno = -1
         self.kw_names = None
         self.accept_prefix_inst = True
+        # Config reads are slow, and each slot asks. See rrjit.
+        self.rrjit_graphs = rrjit.is_enabled()
         self.prefix_insts = []
         self.exn_vt_stack = exn_vt_stack
         self.latest_bytecode_queue = deque(maxlen=20)

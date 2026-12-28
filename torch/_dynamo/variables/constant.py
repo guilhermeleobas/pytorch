@@ -16,6 +16,7 @@ from typing import Any, cast, Literal, overload, TYPE_CHECKING
 from typing_extensions import TypeIs
 
 import torch
+from torch._C._dynamo.ir import UnboxField
 from torch._dynamo.source import GetItemSource
 from torch._guards import ReconstructionStatus
 
@@ -304,6 +305,8 @@ class ConstantVariable(VariableTracker):
             self.value = value.item()
         else:
             self.value = value
+
+    unbox = UnboxField("value")  # pyrefly: ignore[bad-override]
 
     def as_proxy(self) -> Any:
         return self.value

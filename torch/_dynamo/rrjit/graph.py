@@ -1,18 +1,19 @@
-"""The graph of a slot, and the Python function that replays it."""
+"""The symbols of trace.py, and their Dynamo IR (ir.py)."""
 
 from __future__ import annotations
 
+import inspect
 import operator
 import types
 from typing import Any, TYPE_CHECKING
 
+from torch._C._dynamo.ir import UnboxField
+
+from . import ir
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-
-# A replay gives MISS if a guard fails. It has written nothing then.
-MISS = object()
 
 
 class Const:
@@ -47,7 +48,7 @@ class Build:
 
 
 class BoundMethod:
-    def __init__(self, func: types.FunctionType, receiver: Any) -> None:
+    def __init__(self, func: Any, receiver: Any) -> None:
         self.func = func
         self.receiver = receiver
 
@@ -76,6 +77,10 @@ def not_contains(x: Any, items: Any) -> bool:
     return x not in items
 
 
+def make_dict(keys: tuple[Any, ...], *values: Any) -> dict[Any, Any]:
+    return dict(zip(keys, values))
+
+
 def call_ex(fn: Any, args: Any, kwargs: Any) -> Any:
     return fn(*args, **kwargs)
 
@@ -102,23 +107,21 @@ COMPARE = {
     ">": operator.gt,
     ">=": operator.ge,
 }
-_SYMBOL = {fn: s for table in (BINARY, COMPARE) for s, fn in table.items()} | {
-    operator.is_: "is",
-    operator.is_not: "is not",
-    contains: "in",
-    not_contains: "not in",
-}
-# Each line leaves the replay if the guard fails.
-_GUARD = {
-    "true": "if not {0}: return MISS",
-    "false": "if {0}: return MISS",
-    "none": "if {0} is not None: return MISS",
-    "not none": "if {0} is None: return MISS",
-    "type": "if type({0}) is not {1}: return MISS",
+_GUARD: dict[Any, tuple[type[ir.Guard], tuple[Any, ...]]] = {
+    "true": (ir.GuardTrue, ()),
+    "false": (ir.GuardFalse, ()),
+    "none": (ir.GuardIs, (None,)),
+    "not none": (ir.GuardIsNot, (None,)),
+    "type": (ir.GuardType, ()),
 }
 # With no effect if the result is not used.
 _REMOVABLE: set[Any] = {
-    *_SYMBOL,
+    *BINARY.values(),
+    *COMPARE.values(),
+    operator.is_,
+    operator.is_not,
+    contains,
+    not_contains,
     getattr,
     type,
     bool,
@@ -131,16 +134,17 @@ _REMOVABLE: set[Any] = {
 
 class Graph:
     def __init__(
-        self, inputs: list[str], nodes: list[Node], output: Any, removable: set[Any]
+        self, inputs: list[str], nodes: list[Node], output: Any, box: Any
     ) -> None:
-        """output is None for a slot that raises in its last node. The values
+        """box is the function that makes a constant VariableTracker. output is None for a slot that raises in its last node. The values
         of the inputs come first: node i is value len(inputs) + i."""
         self.inputs = inputs
         self.nodes = nodes
         self.output = output
-        self.removable = _REMOVABLE | removable
+        self.box = box
+        self.removable = _REMOVABLE | {box}
         self._remove_unused()
-        self.source, self._constants = self._lower()
+        self.ir = self._lower()
 
     def _remove_unused(self) -> None:
         used: set[int] = set()
@@ -167,83 +171,66 @@ class Graph:
                     use(a)
         self.kept.reverse()
 
-    def _lower(self) -> tuple[str, dict[str, Any]]:
-        constants: dict[str, Any] = {"MISS": MISS}
-        names: dict[int, str] = {}
+    def _lower(self) -> ir.RecordGraph:
+        graph = ir.RecordGraph()
+        values: dict[int, ir.Node] = {
+            i: graph.append(ir.Input(name)) for i, name in enumerate(self.inputs)
+        }
 
-        def constant(value: Any) -> str:
-            if type(value) in (int, str, bool, type(None)):
-                return repr(value)
-            if id(value) not in names:
-                base = getattr(value, "__name__", type(value).__name__).strip("_")
-                base = base if base.isidentifier() else "const"
-                name = f"{base}_{len(names)}"
-                names[id(value)] = name
-                constants[name] = value
-            return names[id(value)]
-
-        def text(x: Any) -> str:
+        def operand(x: Any) -> Any:
             if isinstance(x, Const):
-                return constant(x.value)
+                return x.value
             if isinstance(x, Ref):
-                return self.inputs[x.i] if x.i < len(self.inputs) else f"v{x.i}"
+                return values[x.i]
             if isinstance(x, BoundMethod):
-                return f"{constant(types.MethodType)}({constant(x.func)}, {text(x.receiver)})"
+                receiver = operand(x.receiver)
+                return graph.append(ir.Call(types.MethodType, x.func, receiver))
             if x.kind is dict:
-                return "{" + ", ".join(f"{k!r}: {text(v)}" for k, v in x.items) + "}"
-            items = ", ".join(map(text, x.items))
-            if x.kind is list:
-                return f"[{items}]"
-            return f"({items},)" if items else "()"
+                keys = tuple(k for k, _ in x.items)
+                items = [operand(v) for _, v in x.items]
+                return graph.append(ir.Call(make_dict, keys, *items))
+            return graph.append(ir.BuildSequence(x.kind, *map(operand, x.items)))
 
-        def call(node: Node) -> str:
+        def lower(node: Node) -> ir.Node:
             fn, args = node.fn, node.args
-            if fn is getattr and len(args) == 2 and isinstance(args[1], Const):
-                return f"{text(args[0])}.{args[1].value}"
-            if fn in _SYMBOL:
-                return f"{text(args[0])} {_SYMBOL[fn]} {text(args[1])}"
-            if fn is operator.getitem:
-                return f"{text(args[0])}[{text(args[1])}]"
-            if fn is operator.not_:
-                return f"not {text(args[0])}"
-            if (
-                fn is call_ex
-                and isinstance(args[1], Build)
-                and isinstance(args[2], Build)
-            ):
-                parts = [
-                    *map(text, args[1].items),
-                    *(f"{k}={text(v)}" for k, v in args[2].items),
-                ]
-                return f"{text(args[0])}({', '.join(parts)})"
-            return f"{constant(fn)}({', '.join(map(text, args))})"
-
-        lines = [f"def replay({', '.join(self.inputs)}):"]
-        in_try = False
-        for i in self.kept:
-            node = self.nodes[i]
-            if node.in_try != in_try:
-                # The slot has a handler for this exception. The graph does not.
-                lines.append(
-                    "    try:" if node.in_try else "    except Exception: return MISS"
-                )
-                in_try = node.in_try
-            indent = " " * (8 if in_try else 4)
             if node.is_guard:
-                lines.append(indent + _GUARD[node.fn].format(*map(text, node.args)))
-            else:
-                lines.append(f"{indent}v{len(self.inputs) + i} = {call(node)}")
-        if in_try:
-            lines.append("    except Exception: return MISS")
-        lines.append(
-            f"    return {'MISS' if self.output is None else text(self.output)}"
-        )
-        return "\n".join(lines), constants
+                guard, literals = _GUARD[fn]
+                return guard(*map(operand, args), *literals)
+            if fn is getattr and _is_unbox(args):
+                return ir.Unbox(operand(args[0]))
+            if fn is self.box and len(args) == 1:
+                return ir.Box(self.box, operand(args[0]))
+            if fn is contains:
+                x, items = map(operand, args)
+                return ir.Call(operator.contains, items, x)
+            if fn is call_ex and isinstance(args[0], Const):
+                _, a, k = args
+                if isinstance(a, Build) and isinstance(k, Build):
+                    names = tuple(name for name, _ in k.items)
+                    operands = map(operand, (*a.items, *(v for _, v in k.items)))
+                    return ir.Call(args[0].value, *operands, names=names)
+            return ir.Call(fn, *map(operand, args))  # type: ignore[arg-type]
 
-    def compile(self) -> Callable[..., Any]:
-        namespace = dict(self._constants)
-        exec(compile(self.source, "<slot graph>", "exec"), namespace)
-        return namespace["replay"]
+        for i in self.kept:
+            node = lower(self.nodes[i])
+            node.in_try = self.nodes[i].in_try
+            graph.append(node)
+            values[len(self.inputs) + i] = node
+        if self.output is not None:
+            output = operand(self.output)
+            if not isinstance(output, ir.Node):
+                output = graph.append(ir.Const(output))
+            graph.append(ir.Output(output))
+        return graph
 
     def __str__(self) -> str:
-        return self.source
+        return str(self.ir)
+
+
+def _is_unbox(args: tuple[Any, ...]) -> bool:
+    """getattr(x, name) reads what x.unbox() gives."""
+    x, name = args[0], args[1].value if len(args) == 2 else None
+    if not isinstance(x, Ref) or x.vt is None:
+        return False
+    unbox = inspect.getattr_static(type(x.vt), "unbox", None)
+    return type(unbox) is UnboxField and unbox.name == name
