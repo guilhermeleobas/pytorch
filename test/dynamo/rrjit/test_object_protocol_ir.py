@@ -1,0 +1,1852 @@
+# Owner(s): ["module: dynamo"]
+"""The Dynamo IR that rrjit records for each object_protocol function.
+
+Each test records one protocol function and checks its graph: the calls, and the
+guards on the values that it decided on. The functions are plain Python.
+"""
+
+import collections
+import operator
+import unittest
+
+import torch._dynamo.test_case
+from torch._dynamo import variables
+from torch._dynamo.rrjit.ir import GuardFailure
+from torch._dynamo.rrjit.trace import CannotTrace
+from torch._dynamo.testing import replay_values as replay, trace_protocol_ir as trace
+from torch._dynamo.utils import counters
+from torch._dynamo.variables import ConstantVariable, object_protocol as op
+from torch.testing._internal.common_utils import HardwareClassification
+
+
+class IntIRTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_int_add(self):
+        rg = trace(op.binary_op, 3, 4, extra=("nb_add", "+"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__add__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, int)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 3, 4), 7)
+
+    def test_int_add_float(self):
+        # int's nb_add gives NotImplemented for a float (CHECK_BINOP): a guard on the
+        # types, not an int_add. Then float's nb_add runs.
+        rg = trace(op.binary_op, 3, 4.0, extra=("nb_add", "+"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__add__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v8, ConstantVariable)
+v9 = unbox(v8)
+v10 = tuple(NotImplemented)
+v11 = call(contains, v10, v9)
+     guard_true(v11)
+v12 = call(float.__radd__, v6, v5) in try
+v13 = box(v12)
+     guard_type(v12, float)
+     output(v13)""",
+        )
+        self.assertEqual(replay(rg, 3, 4.0), 7.0)
+
+    def test_int_add_str(self):
+        rg = trace(op.binary_op, 3, "a", extra=("nb_add", "+"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__add__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v8, ConstantVariable)
+v9 = unbox(v8)
+v10 = tuple(NotImplemented)
+v11 = call(contains, v10, v9)
+     guard_true(v11)
+v12 = call(binop_type_error, v0, v1, v2, '+')""",
+        )
+        with self.assertRaises(TypeError):
+            replay(rg, 3, "a")
+
+    def test_int_floordiv_zero(self):
+        # The slot catches the ZeroDivisionError.
+        with self.assertRaisesRegex(CannotTrace, "an exception caught"):
+            trace(op.binary_op, 3, 0, extra=("nb_floor_divide", "//"))
+
+    def test_int_negative(self):
+        rg = trace(op.pynumber_negative, 3)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(int.__neg__, v2) in try
+v4 = box(v3)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, 3), -3)
+
+    def test_int_lt(self):
+        rg = trace(op.generic_richcompare, 1, 2, extra=("__lt__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(int.__lt__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, 1, 2), True)
+
+    def test_int_sub(self):
+        rg = trace(op.binary_op, 7, 2, extra=("nb_subtract", "-"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__sub__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, int)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7, 2), 5)
+
+    def test_int_mul(self):
+        rg = trace(op.binary_op, 7, 2, extra=("nb_multiply", "*"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__mul__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, int)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7, 2), 14)
+
+    def test_int_floordiv(self):
+        rg = trace(op.binary_op, 7, 2, extra=("nb_floor_divide", "//"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__floordiv__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, int)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7, 2), 3)
+
+    def test_int_truediv(self):
+        rg = trace(op.binary_op, 7, 2, extra=("nb_true_divide", "/"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__truediv__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, float)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7, 2), 3.5)
+
+    def test_int_mod(self):
+        rg = trace(op.binary_op, 7, 2, extra=("nb_remainder", "%"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__mod__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, int)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7, 2), 1)
+
+    def test_int_divmod(self):
+        rg = trace(op.binary_op, 7, 2, extra=("nb_divmod", "divmod()"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__divmod__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v8, TupleVariable)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7, 2), (3, 1))
+
+    def test_int_and(self):
+        rg = trace(op.binary_op, 6, 3, extra=("nb_and", "&"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__and__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, int)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 6, 3), 2)
+
+    def test_int_or(self):
+        rg = trace(op.binary_op, 6, 3, extra=("nb_or", "|"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__or__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, int)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 6, 3), 7)
+
+    def test_int_xor(self):
+        rg = trace(op.binary_op, 6, 3, extra=("nb_xor", "^"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__xor__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, int)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 6, 3), 5)
+
+    def test_int_lshift(self):
+        rg = trace(op.binary_op, 7, 2, extra=("nb_lshift", "<<"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__lshift__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, int)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7, 2), 28)
+
+    def test_int_rshift(self):
+        rg = trace(op.binary_op, 7, 2, extra=("nb_rshift", ">>"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__rshift__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, int)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7, 2), 1)
+
+    def test_int_le(self):
+        rg = trace(op.generic_richcompare, 1, 2, extra=("__le__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(int.__le__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, 1, 2), True)
+
+    def test_int_eq(self):
+        rg = trace(op.generic_richcompare, 1, 2, extra=("__eq__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(int.__eq__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, 1, 2), False)
+
+    def test_int_ne(self):
+        rg = trace(op.generic_richcompare, 1, 2, extra=("__ne__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(int.__ne__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, 1, 2), True)
+
+    def test_int_gt(self):
+        rg = trace(op.generic_richcompare, 1, 2, extra=("__gt__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(int.__gt__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, 1, 2), False)
+
+    def test_int_ge(self):
+        rg = trace(op.generic_richcompare, 1, 2, extra=("__ge__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(int.__ge__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, 1, 2), False)
+
+    def test_int_positive(self):
+        rg = trace(op.pynumber_positive, 3)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(int.__pos__, v2) in try
+v4 = box(v3)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, 3), 3)
+
+    def test_int_absolute(self):
+        rg = trace(op.pynumber_absolute, -3)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(int.__abs__, v2) in try
+v4 = box(v3)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, -3), 3)
+
+    def test_int_invert(self):
+        rg = trace(op.pynumber_invert, 3)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(int.__invert__, v2) in try
+v4 = box(v3)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, 3), -4)
+
+    def test_int_float(self):
+        rg = trace(op.pynumber_float, 3)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(int.__float__, v2) in try
+v4 = box(v3)
+     guard_type(v3, float)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, 3), 3.0)
+
+
+class FloatIRTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_float_add(self):
+        rg = trace(op.binary_op, 7.5, 2.0, extra=("nb_add", "+"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(float.__add__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, float)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7.5, 2.0), 9.5)
+
+    def test_float_sub(self):
+        rg = trace(op.binary_op, 7.5, 2.0, extra=("nb_subtract", "-"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(float.__sub__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, float)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7.5, 2.0), 5.5)
+
+    def test_float_mul(self):
+        rg = trace(op.binary_op, 7.5, 2.0, extra=("nb_multiply", "*"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(float.__mul__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, float)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7.5, 2.0), 15.0)
+
+    def test_float_floordiv(self):
+        rg = trace(op.binary_op, 7.5, 2.0, extra=("nb_floor_divide", "//"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(float.__floordiv__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, float)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7.5, 2.0), 3.0)
+
+    def test_float_truediv(self):
+        rg = trace(op.binary_op, 7.5, 2.0, extra=("nb_true_divide", "/"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(float.__truediv__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, float)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7.5, 2.0), 3.75)
+
+    def test_float_mod(self):
+        rg = trace(op.binary_op, 7.5, 2.0, extra=("nb_remainder", "%"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(float.__mod__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, float)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7.5, 2.0), 1.5)
+
+    def test_float_divmod(self):
+        rg = trace(op.binary_op, 7.5, 2.0, extra=("nb_divmod", "divmod()"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(float.__divmod__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v8, TupleVariable)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, 7.5, 2.0), (3.0, 1.5))
+
+    def test_float_lt(self):
+        rg = trace(op.generic_richcompare, 1.5, 2.5, extra=("__lt__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(float.__lt__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, 1.5, 2.5), True)
+
+    def test_float_le(self):
+        rg = trace(op.generic_richcompare, 1.5, 2.5, extra=("__le__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(float.__le__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, 1.5, 2.5), True)
+
+    def test_float_eq(self):
+        rg = trace(op.generic_richcompare, 1.5, 2.5, extra=("__eq__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(float.__eq__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, 1.5, 2.5), False)
+
+    def test_float_ne(self):
+        rg = trace(op.generic_richcompare, 1.5, 2.5, extra=("__ne__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(float.__ne__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, 1.5, 2.5), True)
+
+    def test_float_gt(self):
+        rg = trace(op.generic_richcompare, 1.5, 2.5, extra=("__gt__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(float.__gt__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, 1.5, 2.5), False)
+
+    def test_float_ge(self):
+        rg = trace(op.generic_richcompare, 1.5, 2.5, extra=("__ge__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(float.__ge__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, 1.5, 2.5), False)
+
+    def test_float_negative(self):
+        rg = trace(op.pynumber_negative, 2.5)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(float.__neg__, v2) in try
+v4 = box(v3)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, 2.5), -2.5)
+
+    def test_float_positive(self):
+        rg = trace(op.pynumber_positive, 2.5)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(float.__pos__, v2) in try
+v4 = box(v3)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, 2.5), 2.5)
+
+    def test_float_absolute(self):
+        rg = trace(op.pynumber_absolute, -2.5)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(float.__abs__, v2) in try
+v4 = box(v3)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, -2.5), 2.5)
+
+    def test_float_int(self):
+        rg = trace(op.pynumber_int, 2.5)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(float.__int__, v2) in try
+v4 = box(v3)
+     guard_type(v3, int)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, 2.5), 2)
+
+
+class BoolIRTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_bool_and(self):
+        rg = trace(op.binary_op, True, False, extra=("nb_and", "&"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(bool.__and__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, bool)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, True, False), False)
+
+    def test_bool_or(self):
+        rg = trace(op.binary_op, True, False, extra=("nb_or", "|"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(bool.__or__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, bool)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, True, False), True)
+
+    def test_bool_xor(self):
+        rg = trace(op.binary_op, True, False, extra=("nb_xor", "^"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(bool.__xor__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, bool)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, True, False), True)
+
+    def test_bool_invert(self):
+        rg = trace(op.pynumber_invert, True)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(bool.__invert__, v2) in try
+v4 = box(v3)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, True), -2)
+
+    # bool takes its other slots from int, so they record the int ops.
+    def test_bool_add(self):
+        rg = trace(op.binary_op, True, True, extra=("nb_add", "+"))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = input(a3)
+v5 = unbox(v1)
+v6 = unbox(v2)
+v7 = call(int.__add__, v5, v6) in try
+v8 = box(v7)
+     guard_type(v7, int)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, True, True), 2)
+
+    def test_bool_lt(self):
+        rg = trace(op.generic_richcompare, False, True, extra=("__lt__",))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = unbox(v1)
+v5 = unbox(v2)
+v6 = call(int.__lt__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v6, bool)
+     output(v7)""",
+        )
+        self.assertEqual(replay(rg, False, True), True)
+
+    def test_bool_negative(self):
+        rg = trace(op.pynumber_negative, True)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(int.__neg__, v2) in try
+v4 = box(v3)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, True), -1)
+
+    def test_bool_float(self):
+        rg = trace(op.pynumber_float, True)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(int.__float__, v2) in try
+v4 = box(v3)
+     guard_type(v3, float)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, True), 1.0)
+
+
+class TupleIRTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_tuple_getitem(self):
+        rg = trace(op.generic_getitem, (1, 2, 3), 1)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = unbox(v2)
+v4 = call(int.__index__, v3)
+v5 = call(le, -9223372036854775808, v4)
+     guard_true(v5)
+v6 = call(le, v4, 9223372036854775807)
+     guard_true(v6)
+     guard_type(v4, int)
+v7 = unbox(v1) in try
+v8 = call(getitem, v7, v4) in try
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, (1, 2, 3), 1), 2)
+
+    def test_tuple_getitem_negative(self):
+        # tuplesubscript adds the length to a negative index before tupleitem.
+        rg = trace(op.generic_getitem, (1, 2, 3), -1)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = unbox(v2)
+v4 = call(int.__index__, v3)
+v5 = call(le, -9223372036854775808, v4)
+     guard_true(v5)
+v6 = call(le, v4, 9223372036854775807)
+     guard_true(v6)
+     guard_type(v4, int)
+v7 = unbox(v1) in try
+v8 = call(getitem, v7, v4) in try
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, (1, 2, 3), -1), 3)
+
+    def test_tuple_getitem_out_of_range(self):
+        # The slot catches the IndexError.
+        with self.assertRaisesRegex(CannotTrace, "an exception caught"):
+            trace(op.generic_getitem, (1, 2, 3), 5)
+
+    @torch._dynamo.config.patch(enable_slot_graphs=True)
+    def test_list_reads_replay(self):
+        # One graph per key serves lists of other lengths and indexes; a list
+        # read that is not an op (x in lst) stores no graph.
+        def fn(x, lst, i):
+            n = lst[i] + lst[-1] + len(lst) + len(lst[1:] + lst * 2)
+            return x + n + (3 in lst)
+
+        opt = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        for lst, i in (([1, 2, 3], 0), ([4, 5, 6, 7, 8], 2), ([9, 3], -1)):
+            self.assertEqual(opt(x, lst, i), fn(x, lst, i))
+        self.assertGreater(counters["slot_graph"]["hit"], 0)
+
+    @torch._dynamo.config.patch(enable_slot_graphs=True)
+    def test_list_writes_replay(self):
+        # A stored write graph reports the mutation and changes the list on
+        # each replay.
+        def fn(x, lst, i):
+            for j in range(6):
+                lst[j % 3] = lst[(j + 1) % 3] + j
+            lst[i] = 7
+            lst += [i, i]
+            del lst[0]
+            lst[1:2] = [5, 6]
+            del lst[:1]
+            return x + lst[0] + len(lst)
+
+        x = torch.ones(1)
+        for lst, i in (([1, 2, 3], 1), ([4, 5, 6, 7], -2)):
+            a, b = list(lst), list(lst)
+            self.assertEqual(
+                torch.compile(fn, backend="eager", fullgraph=True)(x, a, i), fn(x, b, i)
+            )
+            self.assertEqual(a, b)
+        self.assertGreater(counters["slot_graph"]["hit"], 0)
+
+    @torch._dynamo.config.patch(enable_slot_graphs=True)
+    def test_ordered_dict_and_list_iadd(self):
+        # The list += is a write: it runs every time.
+        def fn(x):
+            out = [x + 1]
+            d = collections.OrderedDict(k=1)
+            for s in ("a", "b", "c"):
+                out += [s, s]
+                out += [d["k"]]
+            return out
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_unbox(self):
+        one = ConstantVariable.create(1)
+        self.assertEqual(one.unbox(), 1)
+        for vt in (
+            variables.ListVariable([one]),
+            variables.TupleVariable([one]),
+        ):
+            self.assertIs(vt.unbox(), vt.items)
+        self.assertEqual(variables.SliceVariable([one]).unbox(), slice(None, 1, None))
+        with self.assertRaises(NotImplementedError):
+            variables.UserDefinedObjectVariable(object()).unbox()
+
+    @torch._dynamo.config.patch(enable_slot_graphs=True)
+    def test_tuple_getitem_overflow_is_observed(self):
+        # The op raises a plain IndexError: user code must be able to catch it.
+        t = (1, 2, 3)
+
+        def fn(x):
+            try:
+                return x + t[2**70]
+            except IndexError as e:
+                return x - 1, str(e)
+
+        x = torch.ones(1)
+        self.assertEqual(torch.compile(fn, backend="eager", fullgraph=True)(x), fn(x))
+
+    def test_tuple_size(self):
+        rg = trace(op.generic_size, (1, 2))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = unbox(v1)
+v3 = call(len, v2)
+v4 = call(build, v0, v3)
+     output(v4)""",
+        )
+        self.assertEqual(replay(rg, (1, 2)), 2)
+
+    def test_tuple_add(self):
+        rg = trace(op.pynumber_add, (1,), (2,))
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = unbox(v1)
+v4 = call(len, v3)
+v5 = call(eq, v4, 0)
+     guard_false(v5)
+v6 = unbox(v2)
+v7 = call(list, v6)
+     guard_true(v7)
+v8 = call(add, v3, v7)
+v9 = call(ValueMutationNew)
+v10 = call(TupleVariable, v8, mutation_type=v9)
+     output(v10)""",
+        )
+        self.assertEqual(replay(rg, (1,), (2,)), (1, 2))
+
+    def test_tuple_sq_item(self):
+        # tupleitem takes no index from the end: PySequence_GetItem adds the
+        # length first, so -4 of a tuple of 3 stays negative.
+        def sq_item(tx, t, i):
+            return t.sq_item_impl(tx, i)
+
+        rg = trace(sq_item, (1, 2, 3), 1)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = unbox(v2)
+v4 = call(le, 0, v3)
+     guard_true(v4)
+v5 = unbox(v1)
+v6 = call(len, v5)
+v7 = call(lt, v3, v6)
+     guard_true(v7)
+v8 = call(getitem, v5, v3)
+     output(v8)""",
+        )
+        self.assertEqual(replay(rg, (4, 5, 6, 7), 3), 7)
+        with self.assertRaises(GuardFailure):
+            replay(rg, (1, 2, 3), -1)
+
+    def test_list_sq_ass_item(self):
+        # list_ass_item takes no index from the end. The guard on the index is
+        # before the write.
+        def sq_ass_item(tx, x, i, v):
+            return x.sq_ass_item_impl(tx, i, v)
+
+        self.assertExpectedInline(
+            str(trace(sq_ass_item, [5, 5], 1, 5)),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = call(getattr, v1, 'mutation_type')
+v5 = call(is_, v4, None)
+     guard_false(v5)
+v6 = unbox(v2)
+v7 = call(int.__index__, v6) in try
+     guard_type(v7, int)
+v8 = call(le, 0, v7)
+     guard_true(v8)
+v9 = unbox(v1)
+v10 = call(len, v9)
+v11 = call(lt, v7, v10)
+     guard_true(v11)
+v12 = call(setitem, v9, v7, v3) in try
+v13 = call(getattr, v0, 'output')
+v14 = call(getattr, v13, 'side_effects')
+v15 = call(getattr, v14, 'mutation')
+v16 = tuple(v1)
+v17 = call(make_dict, ())
+v18 = call(call_ex, v15, v16, v17)
+v19 = box(None)
+     output(v19)""",
+        )
+
+    def test_tuple_multiply(self):
+        # int's nb_multiply gives NotImplemented for a tuple (CHECK_BINOP): a guard
+        # on the types, not an int_mul. The count is v1, not a const.
+        rg = trace(op.pynumber_multiply, (1, 2), 2)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = call(is_python_constant, v1)
+     guard_true(v3)
+v4 = unbox(v2)
+v5 = call(as_python_constant, v1)
+v6 = call(int.__rmul__, v4, v5) in try
+v7 = box(v6)
+     guard_type(v7, ConstantVariable)
+v8 = unbox(v7)
+v9 = tuple(NotImplemented)
+v10 = call(contains, v9, v8)
+     guard_true(v10)
+v11 = call(int.__index__, v4)
+v12 = call(le, -9223372036854775808, v11)
+     guard_true(v12)
+v13 = call(le, v11, 9223372036854775807)
+     guard_true(v13)
+     guard_type(v11, int)
+v14 = call(eq, v11, 1)
+     guard_false(v14)
+v15 = unbox(v1)
+     guard_true(v15)
+v16 = call(mul, v15, v11) in try
+v17 = call(TupleVariable, v16, mutation_type=None)
+     output(v17)""",
+        )
+        self.assertEqual(replay(rg, (1, 2), 2), (1, 2, 1, 2))
+
+    def test_tuple_setitem(self):
+        rg = trace(op.generic_setitem, (1, 2), 0, 5)
+        self.assertExpectedInline(
+            str(rg),
+            """\
+v0 = input(tx)
+v1 = input(a0)
+v2 = input(a1)
+v3 = input(a2)
+v4 = call(raise_type_error, v0, "'tuple' object does not support item...)""",
+        )
+        with self.assertRaises(TypeError):
+            replay(rg, (1, 2), 0, 5)
+
+
+class CachedIRTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_graph_matches_python(self):
+        # (protocol function, Python operation, values to record, values to replay)
+        cases = [
+            (op.generic_getitem, operator.getitem, ((1, 2, 3), 1), ((4, 5, 6, 7), -1)),
+            (op.generic_size, len, ((1, 2),), ((1, 2, 3),)),
+            (op.pymapping_size, len, ((1, 2),), ((),)),
+            (op.pynumber_inplace_add, operator.iadd, (1, 2), (5, -7)),
+            (op.pynumber_inplace_add, operator.iadd, ((1,), (2,)), ((3, 4), (5,))),
+            (op.pynumber_inplace_multiply, operator.imul, (3, 4), (5, -6)),
+            (op.pynumber_inplace_multiply, operator.imul, ((1, 2), 2), ((3,), 3)),
+            (op.pynumber_add, operator.add, (1, 2), (5, -7)),
+            (op.pynumber_add, operator.add, (1.5, 2), (0.25, 3)),
+            (op.pynumber_add, operator.add, ((1,), (2,)), ((3, 4), (5,))),
+            (op.pynumber_multiply, operator.mul, (3, 4), (5, -6)),
+            (op.pynumber_multiply, operator.mul, ((1, 2), 2), ((3,), 3)),
+            (op.pynumber_multiply, operator.mul, (2, (1, 2)), (0, (3,))),
+            (op.pynumber_negative, operator.neg, (2,), (-7,)),
+            (op.pynumber_positive, operator.pos, (2.5,), (-1.5,)),
+            (op.pynumber_absolute, abs, (-2,), (3,)),
+            (op.pynumber_invert, operator.invert, (True,), (False,)),
+            (op.pynumber_int, int, (2.5,), (-3.75,)),
+            (op.pynumber_float, float, (2,), (-7,)),
+        ]
+        for fn, python, values, other in cases:
+            with self.subTest(fn=fn.__name__, values=values):
+                graph = trace(fn, *values)
+                for args in (values, other):
+                    self.assertEqual(replay(graph, *args), python(*args))
+
+    # The slot loops over the start, stop and step to check them.
+    @unittest.expectedFailure
+    def test_tuple_slice(self):
+        graph = trace(op.generic_getitem, (1, 2, 3), slice(0, 2))
+        self.assertEqual(replay(graph, (4, 5, 6), slice(1, None)), (5, 6))
+
+    @torch._dynamo.config.patch(enable_slot_graphs=True)
+    def test_hit_matches_eager(self):
+        t = (3, 4, 5)
+
+        def fn(x, i, a, b):
+            n = len(t) + t[i] * a - (-b) + abs(a) + ~b
+            return x + n + int(float(a)) + len(t * 2 + t)
+
+        opt = torch.compile(fn, backend="eager", fullgraph=True)
+        x = torch.ones(1)
+        self.assertEqual(opt(x, 1, 2, 3), fn(x, 1, 2, 3))
+        self.assertEqual(opt(x, -1, 7, -2), fn(x, -1, 7, -2))
+        self.assertGreater(counters["slot_graph"]["hit"], 0)
+
+
+class Attr:
+    k = 5
+
+    def __init__(self, x):
+        self.x = x
+
+    def m(self):
+        return self.x
+
+
+class PropertyAttr(Attr):
+    x = property(lambda self: 100, lambda self, v: None)
+
+
+class SlotAttr:
+    __slots__ = ("x", "unset")
+
+    def __init__(self, x):
+        self.x = x
+
+
+class BaseConfig:
+    # Like a Hugging Face config.
+    def __getattribute__(self, key):
+        spec = super().__getattribute__("__dict__").get("_spec")
+        if spec is not None:
+            if key in spec:
+                raise RuntimeError(key)
+        return super().__getattribute__(key)
+
+
+class Config(BaseConfig):
+    names = {"num_layers": "n_layer"}
+    k = 5
+
+    def __init__(self, n):
+        self.n_layer = n
+
+    def __getattribute__(self, key):
+        if key != "names" and key in super().__getattribute__("names"):
+            key = super().__getattribute__("names")[key]
+        return super().__getattribute__(key)
+
+    def m(self):
+        return self.n_layer + 1
+
+
+class Block(torch.nn.Module):
+    def __init__(self, sub=None):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.ones(2))
+        self.register_parameter("bias", None)
+        self.register_buffer("buf", torch.full((2,), 3.0))
+        self.sub = sub
+
+    def forward(self, x):
+        x = x * self.w + self.buf
+        if self.bias is not None:
+            x = x + self.bias
+        return x if self.sub is None else self.sub(x)
+
+
+@torch._dynamo.config.patch(enable_slot_graphs=True)
+class GetattrTests(torch._dynamo.test_case.TestCase):
+    """A read of an attribute has no graph yet. These tests check that Dynamo
+    gives what eager gives with the flag on."""
+
+    hw_classification = HardwareClassification.GENERIC
+
+    def check(self, fn, make):
+        """Compile fn(t, *make()), and compare it with eager."""
+        t = torch.ones(1)
+        got = torch.compile(fn, backend="eager", fullgraph=True)(t, *make())
+        self.assertEqual(got, fn(t, *make()))
+
+    def test_instance(self):
+        def fn(t, a, b):
+            x = a.x
+            y = b.x
+            return t, x, y
+
+        self.check(fn, lambda: (Attr(1), Attr(2)))
+
+    def test_instance_types(self):
+        # One graph is for a value of any type.
+        def fn(t, a, b, c, d, e):
+            return t, a.x, b.x, c.x + [1], d.x, e.x
+
+        make = lambda: (Attr(1), Attr("s"), Attr([2]), Attr(3), Attr({"k": 4}))  # noqa: E731
+        self.check(fn, make)
+
+    def test_instance_none(self):
+        def fn(t, a, b):
+            return t, a.x is None, b.x is None
+
+        self.check(fn, lambda: (Attr(None), Attr(2)))
+
+    def test_pending(self):
+        def fn(t, a, b):
+            a.x = [1, 2]
+            a.x.append(3)
+            y = b.x
+            b.x = True
+            return t, y, a.x, b.x
+
+        self.check(fn, lambda: (Attr(1), Attr(2)))
+
+    def test_deleted(self):
+        def fn(t, a, b):
+            del b.x
+            return t, a.x, hasattr(b, "x"), getattr(b, "x", 7)
+
+        self.check(fn, lambda: (Attr(1), Attr(2)))
+
+    def test_replaced_dict(self):
+        def fn(t, a, b):
+            x = a.x
+            b.__dict__ = {"x": 9}
+            return t, x, b.x, hasattr(b, "y")
+
+        self.check(fn, lambda: (Attr(1), Attr(2)))
+
+    def test_missing(self):
+        def fn(t, a, b):
+            return t, hasattr(a, "y"), getattr(b, "y", 3), hasattr(b, "y")
+
+        self.check(fn, lambda: (Attr(1), Attr(2)))
+        # A read that raises has no graph, but hasattr has one.
+
+        # The same graphs with an instance that has the name.
+        def make():
+            b = Attr(2)
+            b.y = 5
+            return Attr(1), b
+
+        torch._dynamo.eval_frame.reset_code(fn.__code__)
+        self.check(fn, make)
+
+    def test_missing_without_nodes(self):
+        # An unset slot, or a raise in user code: False is not for all values.
+        class Raises(Attr):
+            @property
+            def p(self):
+                if self.x > 1:
+                    raise AttributeError("p")
+                return self.x
+
+        def fn(t, a, b):
+            return t, hasattr(a, "p"), hasattr(b, "p"), hasattr(a, "p")
+
+        self.check(fn, lambda: (Raises(2), Raises(1)))
+
+        def fn(t, a, b):
+            return t, hasattr(a, "unset"), hasattr(b, "unset"), hasattr(a, "unset")
+
+        def make():
+            b = SlotAttr(2)
+            b.unset = 3
+            return SlotAttr(1), b
+
+        self.check(fn, make)
+
+    def test_property(self):
+        class P(Attr):
+            @property
+            def p(self):
+                return self.x
+
+            @property
+            def const(self):
+                return 5
+
+            @property
+            def is_none(self):
+                return self.x is None
+
+            @property
+            def choose(self):
+                if self.x:
+                    return self.k
+                return getattr(self, "zz", "none")
+
+            @property
+            def nested(self):
+                return self.p if hasattr(self, "p") else None
+
+        def fn(t, a, b):
+            r = [a.p, b.p, a.const, b.const, a.is_none, b.is_none]
+            r += [a.choose, b.choose, a.nested, b.nested, hasattr(b, "p")]
+            b.x = 9
+            return t, r, a.p, b.p, a.choose, b.choose, b.is_none
+
+        for x in (1, 0, None, "s", "", 2.5, [1], []):
+            for y in (2, 0, None, []):
+                with self.subTest(x=x, y=y):
+                    self.check_all(fn, lambda: (P(x), P(y)))
+
+    def test_missing_then_found(self):
+        def fn(t, a, b):
+            b.y = 4
+            return t, getattr(a, "y", 3), b.y, getattr(a, "y", 3), b.y
+
+        self.check(fn, lambda: (Attr(1), Attr(2)))
+
+    def test_method(self):
+        def fn(t, a, b):
+            c = Attr(7)
+            return t, a.m(), b.m(), c.m()
+
+        self.check(fn, lambda: (Attr(1), Attr(2)))
+        # c has no source: the graph is for it too.
+
+    def test_input_guards(self):
+        # A change to the class or to the instance __dict__ is seen.
+        class A(Attr):
+            k = 1
+
+            def m(self):
+                return 2
+
+        def fn(t, a, b):
+            return t + a.k + b.k + a.m() + b.m()
+
+        opt = torch.compile(fn, backend="eager", fullgraph=True)
+        t, a, b = torch.ones(1), A(1), A(2)
+        self.assertEqual(opt(t, a, b), fn(t, a, b))
+        A.k = 10
+        self.assertEqual(opt(t, a, b), fn(t, a, b))
+        A.m = lambda self: 20
+        self.assertEqual(opt(t, a, b), fn(t, a, b))
+        # b hides them.
+        b.k = 100
+        self.assertEqual(opt(t, a, b), fn(t, a, b))
+        b.m = lambda: 200
+        self.assertEqual(opt(t, a, b), fn(t, a, b))
+
+    def test_class_attr(self):
+        # b.k = 10 hides the class attribute.
+        def fn(t):
+            a, b, c = Attr(7), Attr(8), Attr(9)
+            b.k = 10
+            return t, a.k, c.k, a.k, b.k, c.k
+
+        self.check(fn, lambda: ())
+
+    def test_slot(self):
+        def fn(t, a, b):
+            x = a.x
+            y = b.x
+            b.x = 6
+            return t, x, y, b.x, hasattr(a, "unset"), hasattr(b, "unset")
+
+        self.check(fn, lambda: (SlotAttr(1), SlotAttr(2)))
+
+    def test_class_change(self):
+        # The class has a new version tag, so the old graph is not used.
+        class A(Attr):
+            pass
+
+        def fn(t, a):
+            return t, a.x
+
+        self.check(fn, lambda: (A(1),))
+        A.x = property(lambda self: 100, lambda self, v: None)
+        torch._dynamo.eval_frame.reset_code(fn.__code__)
+        self.check(fn, lambda: (A(1),))
+
+    def test_user_code(self):
+        # Each getter runs once per read, and no graph is stored.
+        class P:
+            def __init__(self):
+                self.n = 0
+
+            @property
+            def x(self):
+                self.n += 1
+                return self.n
+
+            def __getattr__(self, name):
+                self.n += 10
+                return self.n
+
+        def fn(t, p):
+            return t, p.x, p.x, p.x, p.x, p.y, p.y, p.n
+
+        self.check(fn, lambda: (P(),))
+
+    def check_all(self, fn, *make):
+        """check() for each input in make: the graphs of one are for the next."""
+        for m in make:
+            torch._dynamo.eval_frame.reset_code(fn.__code__)
+            self.check(fn, m)
+
+    def test_getattr_builtin(self):
+        def fn(t, a, b):
+            x, y = getattr(a, "x"), getattr(b, "x")  # noqa: B009
+            return t, x, y, a.x, b.x, getattr(a, "k"), getattr(b, "m")()  # noqa: B009
+
+        self.check_all(fn, lambda: (Attr(1), Attr(2)), lambda: (Attr("s"), Attr(3)))
+        # The graph of the slot is the graph of the whole call.
+
+    def test_getattr_self_reference(self):
+        def fn(t, a, b, c):
+            a.me = a
+            b.me = c
+            c.me = b
+            return t, getattr(a, "me").x, getattr(b, "me").x, c.me.x, a.me.x  # noqa: B009
+
+        self.check(fn, lambda: (Attr(1), Attr(2), Attr(3)))
+
+    def test_getattr_hooks(self):
+        # No graph skips a user __getattribute__ or __getattr__, and each runs once.
+        class Hook:
+            def __init__(self):
+                self.n = 0
+
+            def __getattribute__(self, name):
+                if name != "y":
+                    return object.__getattribute__(self, name)
+                self.n += 1
+                return object.__getattribute__(self, "n")
+
+        class Fallback:
+            k = 5
+
+            def __init__(self):
+                self.n = 0
+
+            def __getattr__(self, name):
+                self.n += 1
+                return self.n
+
+        def fn(t, h, f):
+            r = [h.y, h.y, h.y, h.y, getattr(h, "y"), f.y, f.y, f.y, f.y]  # noqa: B009
+            f.y = 100
+            return t, r, f.y, getattr(f, "y"), f.k, h.n, f.n  # noqa: B009
+
+        self.check(fn, lambda: (Hook(), Fallback()))
+
+    def test_getattr_missing(self):
+        def read(a):
+            try:
+                return a.y
+            except AttributeError as e:
+                return str(e)
+
+        def fn(t, a, b):
+            r = [read(a), read(a), read(a), read(a), hasattr(a, "y")]
+            b.y = 1
+            return t, r, read(b), hasattr(b, "y"), getattr(a, "y", 3)
+
+        self.check(fn, lambda: (Attr(1), Attr(2)))
+
+    def test_hasattr(self):
+        def fn(t, a, b):
+            r = [hasattr(a, "x"), hasattr(a, "k"), hasattr(a, "m"), hasattr(b, "x")]
+            r += [hasattr(a, "zz"), hasattr(b, "zz")]
+            del b.x
+            r += [hasattr(b, "x"), hasattr(a, "x")]
+            b.x = 1
+            b.zz = 1
+            return t, r, hasattr(b, "x"), hasattr(b, "zz"), hasattr(a, "zz")
+
+        self.check_all(fn, lambda: (Attr(1), Attr(2)), lambda: (Attr("s"), Attr(3)))
+
+    def test_hasattr_graph(self):
+        # getattr with a default is hasattr, then the read.
+        def fn(t, a, b):
+            r = hasattr(a, "x"), hasattr(b, "x")
+            return t, r, getattr(a, "x", 3), getattr(b, "x", 3)
+
+        self.check(fn, lambda: (Attr(1), Attr("s")))
+
+    def test_module_none_submodule(self):
+        def fn(t, a, b, c):
+            return t, a.opt.w, b.opt is None, c.opt.w
+
+        def make(sub):
+            m = Block()
+            m.register_module("opt", sub)
+            return m
+
+        self.check(fn, lambda: (make(Block()), make(None), make(Block())))
+
+    def test_getattr_default(self):
+        def fn(t, a, b):
+            r = [getattr(a, "x", 7), getattr(b, "x", 8), getattr(a, "k", None)]
+            r += [getattr(a, "zz", 7), getattr(b, "zz", 8), getattr(b, "zz", a.x)]
+            del b.x
+            r += [getattr(b, "x", 9), getattr(a, "x", 9)]
+            b.x = 1
+            b.zz = 2
+            return t, r, getattr(b, "x", 7), getattr(b, "zz", 7), getattr(a, "zz", 5)
+
+        self.check_all(fn, lambda: (Attr(1), Attr(2)), lambda: (Attr("s"), Attr(3)))
+
+    def test_hasattr_hooks(self):
+        # No graph skips a user __getattr__: it runs once per hasattr.
+        class Fallback:
+            k = 5
+
+            def __init__(self):
+                self.n = 0
+
+            def __getattr__(self, name):
+                if name != "y":
+                    raise AttributeError(name)
+                self.n += 1
+                return self.n
+
+        def fn(t, f):
+            r = [hasattr(f, "y"), hasattr(f, "y"), hasattr(f, "y"), hasattr(f, "y")]
+            r += [hasattr(f, "zz"), hasattr(f, "zz"), hasattr(f, "k")]
+            return t, r, getattr(f, "zz", 3), getattr(f, "k", 3), f.n
+
+        self.check(fn, lambda: (Fallback(),))
+
+    def _compile_module(self, make, x):
+        counters.clear()
+        backend = torch._dynamo.testing.EagerAndRecordGraphs()
+        out = torch.compile(make(), backend=backend, fullgraph=True)(x)
+        (gm,) = backend.graphs
+        stacks = [n.meta.get("nn_module_stack", {}).values() for n in gm.graph.nodes]
+        return out, gm.code, [str(list(s)) for s in stacks]
+
+    def test_module_attrs(self):
+        # The same FX graph and nn_module_stack as with no IR.
+        def make():
+            linear = torch.nn.Linear(2, 2, bias=False)
+            torch.nn.init.ones_(linear.weight)
+            blocks = [Block(), Block(Block()), Block(torch.nn.Linear(2, 2)), Block()]
+            return torch.nn.Sequential(*blocks[:2], linear, blocks[3])
+
+        x = torch.ones(3, 2)
+        got = self._compile_module(make, x)
+        # nn.Module.__getattr__ is not recorded.
+        # sub is None: it is in the instance __dict__.
+        torch._dynamo.reset()
+        with torch._dynamo.config.patch(enable_slot_graphs=False):
+            self.assertEqual(got, self._compile_module(make, x))
+        self.assertEqual(got[0], make()(x))
+
+    def test_module_attr_writes(self):
+        def fn(t, a, b):
+            r = [a.buf, b.buf, a.w, b.w]
+            b._buffers.update(buf=t)
+            r += [a.buf, b.buf, b.w]
+            b._buffers.pop("buf")
+            return r, hasattr(a, "buf"), hasattr(b, "buf"), hasattr(b, "w"), a.bias
+
+        self.check(fn, lambda: (Block(), Block()))
+
+    def test_module_same_object(self):
+        def fn(t, a, b):
+            same = a.sub is b.sub, a.sub is a.sub, a.w is a.w, a.w is b.w
+            return t, same, a.sub.w, a.opt is None, b.opt is None, b.opt.w
+
+        def make():
+            sub = Block()
+            a, b = Block(sub), Block(sub)
+            a.register_module("opt", None)
+            b.register_module("opt", sub)
+            return a, b
+
+        self.check(fn, make)
+
+    def test_getattribute(self):
+        def fn(t, a, b):
+            r = [a.n_layer, b.n_layer, a.num_layers, b.num_layers, a.k, b.k, b.m()]
+            return t, r, hasattr(a, "zz"), getattr(b, "zz", 3), hasattr(b, "n_layer")
+
+        self.check_all(fn, lambda: (Config(1), Config(2)))
+        # A name that is in names is read under its other name.
+
+    def test_getattribute_writes(self):
+        def fn(t, a, b):
+            r = [a.n_layer, b.n_layer, a.num_layers, b.num_layers]
+            b.n_layer = 7
+            r += [a.num_layers, b.num_layers, b.n_layer]
+            b.names = {"num_layers": "other"}
+            b.other = 9
+            r += [a.num_layers, b.num_layers]
+            return t, r
+
+        self.check(fn, lambda: (Config(1), Config(2)))
+
+    def test_getattribute_instance_state(self):
+        # b has a _spec, or its own names.
+        def fn(t, a, b):
+            return t, a.n_layer, b.n_layer, a.num_layers, b.num_layers
+
+        def make(**attrs):
+            b = Config(2)
+            vars(b).update(attrs)
+            return Config(1), b
+
+        self.check(fn, lambda: make(_spec=None))
+        self.check(fn, lambda: make(_spec=["other"]))
+        self.check(fn, lambda: make(names={"n_layer": "z", "num_layers": "z"}, z=8))
+
+    def test_getattribute_not_recorded(self):
+        # A write, a loop, a caught exception, an FX node, a call of a value
+        # or a jump on one.
+        class Log:
+            def __init__(self):
+                vars(self).update(log=[], x=1, xs=[1, 2])
+
+        class Append(Log):
+            def __getattribute__(self, k):
+                if k == "x":
+                    super().__getattribute__("log").append(k)
+                return super().__getattribute__(k)
+
+        class Store(Log):
+            def __getattribute__(self, k):
+                if k == "x":
+                    self.count = len(k)
+                return super().__getattribute__(k)
+
+        class Loop(Log):
+            def __getattribute__(self, k):
+                n = 0
+                if k == "x":
+                    for _ in super().__getattribute__("xs"):
+                        n += 1
+                    return n
+                return super().__getattribute__(k)
+
+        class Catch(Log):
+            def __getattribute__(self, k):
+                try:
+                    return super().__getattribute__(k + "s")
+                except AttributeError:
+                    return super().__getattribute__(k)
+
+        class Jump(Log):
+            def __getattribute__(self, k):
+                if k == "x" and super().__getattribute__("x") > 1:
+                    return "large"
+                return super().__getattribute__(k)
+
+        class Tensor(Log):
+            def __getattribute__(self, k):
+                if k == "x":
+                    return torch.ones(2) + len(super().__getattribute__("xs"))
+                return super().__getattribute__(k)
+
+        class Call(Log):
+            def __init__(self, f=abs):
+                super().__init__()
+                vars(self).update(f=f)
+
+            def __getattribute__(self, k):
+                if k == "x":
+                    return super().__getattribute__("f")(-3)
+                return super().__getattribute__(k)
+
+        def fn(t, a, b):
+            return t, a.x, b.x, a.x, a.log, b.log
+
+        for cls in (Append, Store, Loop, Catch, Jump, Tensor, Call):
+            with self.subTest(cls=cls.__name__):
+
+                def make():
+                    b = cls()
+                    vars(b).update(x=5, xs=[1, 2, 3])
+                    if cls is Call:
+                        vars(b).update(f=float)
+                    return cls(), b
+
+                self.check_all(fn, make)
+
+    def test_module_missing(self):
+        def fn(t, a):
+            try:
+                a.zz
+            except AttributeError:
+                t = t + 1
+            return t, hasattr(a, "zz"), getattr(a, "zz", 3), hasattr(a, "w")
+
+        self.check(fn, lambda: (Block(),))
+
+
+if __name__ == "__main__":
+    from torch._dynamo.test_case import run_tests
+
+    run_tests()

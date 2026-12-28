@@ -16,6 +16,7 @@ consistent testing patterns and proper test isolation.
 import contextlib
 import dis
 import functools
+import inspect
 import logging
 import os.path
 import random
@@ -24,7 +25,7 @@ import sys
 import types
 import unittest
 from collections.abc import Callable, Generator, Sequence
-from typing import Any, overload, TypeVar
+from typing import Any, overload, TYPE_CHECKING, TypeVar
 from typing_extensions import ParamSpec
 from unittest.mock import patch
 
@@ -44,6 +45,10 @@ from .bytecode_transformation import (
 from .guards import CheckFunctionManager, GuardedCode
 from .types import ConvertFrameReturn, DynamoFrameType, wrap_guarded_code
 from .utils import CompileCounterInt, same
+
+
+if TYPE_CHECKING:
+    from .rrjit.ir import RecordGraph
 
 
 np: types.ModuleType | None = None
@@ -384,6 +389,86 @@ def empty_line_normalizer(code: str) -> str:
     """
     normal_code = re.sub(r"[\r\n]+", "\n", code)
     return normal_code
+
+
+class SlotTrace:
+    """The graph of a slot, and the args of the slot that are not inputs."""
+
+    def __init__(self, graph: "RecordGraph", extra: tuple[Any, ...]) -> None:
+        self.graph = graph
+        self.extra = extra
+
+    def __str__(self) -> str:
+        return str(self.graph)
+
+
+def _run_in_dynamo(values: Sequence[Any], fn: Callable[[Any, list[Any]], Any]) -> Any:
+    """fn(tx, vts) while Dynamo traces a frame that has values as locals."""
+    from .comptime import comptime
+
+    names = [f"a{i}" for i in range(len(values))]
+    body = "".join(f"    {n} = {v!r}\n" for n, v in zip(names, values))
+    results: list[tuple[Any, Exception | None]] = []
+
+    def callback(ctx: Any) -> None:
+        tx = ctx._ComptimeContext__tx
+        try:
+            results.append((fn(tx, [tx.symbolic_locals[n] for n in names]), None))
+        except Exception as e:
+            results.append((None, e))
+
+    namespace: dict[str, Any] = {"comptime": comptime, "callback": callback}
+    source = f"def f():\n{body}    comptime(lambda ctx: callback(ctx))\n"
+    exec(source, namespace)
+    reset()
+    torch.compile(namespace["f"], backend="eager", fullgraph=True)()
+    ((result, error),) = results
+    if error is not None:
+        raise error
+    return result
+
+
+def trace_protocol_ir(
+    proto: Callable[..., Any], *values: Any, extra: tuple[Any, ...] = ()
+) -> SlotTrace:
+    """The graph that rrjit records for proto(tx, *vts, *extra) on the VTs of
+    values. Raises CannotTrace if it has none."""
+    from .rrjit import cache, path, trace
+
+    fn: Any = inspect.unwrap(proto)
+
+    def record(tx: Any, vts: list[Any]) -> "RecordGraph":
+        args = (tx, *vts, *extra)
+        frame, _, error = path.run(fn, args)
+        rules = cache._rules()
+        return trace.trace(rules, fn, frame, args, len(vts), error is not None).ir
+
+    return SlotTrace(_run_in_dynamo(values, record), extra)
+
+
+def replay_values(slot: SlotTrace, *values: Any) -> Any:
+    """The C++ program of the graph on the VTs of values. Gives the result as a
+    value, or raises the exception that user code sees."""
+    from .exc import observed_exception_map, ObservedException
+    from .variables import ConstantVariable, TupleVariable
+
+    def value(r: Any) -> Any:
+        if isinstance(r, ConstantVariable):
+            return r.value
+        if isinstance(r, TupleVariable):
+            return tuple(map(value, r.items))
+        return r
+
+    program = slot.graph.compile()
+    try:
+        return _run_in_dynamo(
+            values, lambda tx, vts: value(program(tx, *vts, *slot.extra))
+        )
+    except ObservedException as e:
+        for python, observed in observed_exception_map.items():
+            if type(e) is observed:
+                raise python from e
+        raise
 
 
 def standard_test(
