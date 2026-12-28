@@ -20,6 +20,8 @@ python benchmarks/dynamo/method_specialization/run.py --filter 'COMPARE_OP|tuple
 - `measure.py`: measures a commit in a checkout that is already built, with
   `bytecodes.py`, `models.py` and the tests of `config.toml`. The results go to
   `slot-graph-bench/` in the main `.git` folder.
+- `page.py`: writes those results to `dashboard/data.js`. Open
+  `dashboard/index.html` to see them; it needs no server.
 
 | | |
 |---|---|

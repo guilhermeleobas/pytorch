@@ -11,7 +11,7 @@ transformers = "5.27.1"
 
 # Paths are relative to the PyTorch checkout. own_tests set the flag themselves;
 # flag_on_tests run with TORCH_DYNAMO_ENABLE_SLOT_GRAPHS=1.
-own_tests = ["test/dynamo/rrjit/test_slot_graph.py"]
+own_tests = ["test/dynamo/rrjit"]
 flag_on_tests = [
     "test/dynamo/test_list.py",
     "test/dynamo/test_dicts.py",
