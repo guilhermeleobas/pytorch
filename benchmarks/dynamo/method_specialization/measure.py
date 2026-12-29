@@ -17,6 +17,7 @@ import time
 import xml.etree.ElementTree as ET
 
 import common
+import page
 from common import CONFIG, git, ROOT
 
 
@@ -168,6 +169,24 @@ def run_tests(repo: pathlib.Path, python: str, paths: list[str], flag: bool) -> 
     return {"passed": passed, "failed": len(failed), "failures": sorted(failed)}
 
 
+def refuse_changes(repo: pathlib.Path) -> None:
+    """Files that git does not track are allowed."""
+    if git(
+        repo,
+        "status",
+        "--porcelain",
+        "--untracked-files=no",
+        "--ignore-submodules",
+        "--",
+        ":/",
+        ":(top,exclude)benchmarks",
+    ):
+        raise SystemExit(
+            "The checkout has changes that are not committed, so the numbers would\n"
+            "not belong to the commit. Commit them first."
+        )
+
+
 def measure(
     repo: pathlib.Path,
     python: str | None = None,
@@ -181,23 +200,12 @@ def measure(
     if not force and (r := common.load(key)):
         print(f"This code already has numbers: {common.result_path(key)}")
         return r
-    if git(
-        repo,
-        "status",
-        "--porcelain",
-        "--untracked-files=no",
-        "--ignore-submodules",
-        "--",
-        ":/",
-        ":(top,exclude)benchmarks",
-    ):
-        raise SystemExit(
-            "The checkout has changes that are not committed, so the numbers would\n"
-            "not belong to the commit. Commit them, or measure in a clean worktree."
-        )
     WORK.mkdir(exist_ok=True)
-    with open(WORK / "lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)  # two runs at once would disturb each other
+    common.RESULTS.mkdir(exist_ok=True)
+    # All worktrees share this lock: two runs at once would disturb each other.
+    with open(common.RESULTS / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        refuse_changes(repo)
         python = python or python_of(repo)
         env = check_build(repo, python, build_check)
         load = wait_until_quiet()
@@ -234,6 +242,7 @@ def measure(
         step("done")
     if common.code_key(repo) != key:
         raise SystemExit("HEAD changed during the measurement. Nothing was saved.")
+    refuse_changes(repo)  # someone may have edited a file during the measurement
     result = {
         "key": key,
         "commit": git(repo, "rev-parse", "HEAD"),
@@ -250,6 +259,7 @@ def measure(
         "summary": common.summarize(cases, models),
     }
     common.save(common.result_path(key), result)
+    page.build()
     print(f"Saved {common.result_path(key)}")
     return result
 

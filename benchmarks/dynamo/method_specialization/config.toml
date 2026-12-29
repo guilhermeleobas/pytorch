@@ -2,9 +2,6 @@
 branch = "dynamo-ir-inline-cache"
 # Commits written before this time pass the check without numbers.
 enforce_after = "2026-12-24T00:00:00+00:00"
-# The worker builds and measures here. Nothing else may use this worktree.
-worktree = "~/git/pytorch313-worktrees/m-cache-bench"
-build = "pixi run -e pytorch313 pip install -e . -v --no-build-isolation"
 # Remotes that hold PyTorch's own commits.
 upstream_remotes = ["upstream"]
 

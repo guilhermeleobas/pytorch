@@ -59,7 +59,6 @@ details { margin-top: 12px; } summary { cursor: pointer; color: var(--muted); }
   <h1>Method specialization vs CPython</h1>
   <p>How slow Dynamo's symbolic execution is, compared with CPython running the same Python code.</p>
   <div class="bar" id="controls"></div>
-  <div id="status"></div>
   <div id="app"></div>
 </main>
 <div id="tip" hidden></div>
@@ -276,9 +275,6 @@ function render() {
   [chart1, chart2, chart3].forEach((c) => c.draw());
   if (focus && document.getElementById(focus)) document.getElementById(focus).focus();
 }
-const STATUS = window.STATUS || { waiting: [], failed: [] };
-for (const [title, items] of [["Being measured or waiting", STATUS.waiting], ["Build or measurement failed", STATUS.failed]])
-  if (items.length) $("#status").append(el("details", { style: "margin:0 0 12px" }, el("summary", {}, `${title}: ${items.length}`), ...items.map((t) => el("p", {}, t))));
 render();
 let timer; addEventListener("resize", () => { clearTimeout(timer); timer = setTimeout(render, 150); });
 </script>

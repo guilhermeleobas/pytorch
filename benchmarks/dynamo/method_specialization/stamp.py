@@ -1,6 +1,6 @@
 """Write the numbers of every new commit on the current branch in its message,
 as a trailer, and the data of the page in the newest commit. Does not measure:
-worker.py does. No other file changes, and authors and dates stay the same.
+measure.py does. No other file changes, and authors and dates stay the same.
 
     python stamp.py
 """
@@ -53,10 +53,7 @@ def main() -> None:
     results = {c: common.load(common.code_key(ROOT, c)) for c in new}
     if missing := [c for c in new if results[c] is None]:
         titles = [git(ROOT, "log", "-1", "--format=  %h %s", c) for c in missing]
-        log = f"Progress: {common.RESULTS}/worker.log"
-        raise SystemExit(
-            "\n".join(["These commits are not measured yet:", *titles, "", log])
-        )
+        raise SystemExit("\n".join(["These commits are not measured yet:", *titles]))
 
     page.build()
     page.DATA.write_text(page.data())

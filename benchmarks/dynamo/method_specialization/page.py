@@ -1,6 +1,6 @@
 """The data of the page. dashboard/data.js is in git: stamp.py updates it before
-a push, so a clone shows the numbers. dashboard/live.js is not: the worker
-updates it all the time, and on this machine the page uses it instead.
+a push, so a clone shows the numbers. dashboard/live.js is not:
+measure.py updates it, and on this machine the page uses it instead.
 
     python page.py    # update live.js
 """
@@ -8,7 +8,7 @@ updates it all the time, and on this machine the page uses it instead.
 import json
 
 import common
-from common import git, ROOT
+from common import ROOT
 
 
 DATA = ROOT / "dashboard/data.js"
@@ -46,17 +46,8 @@ def data() -> str:
     return f"window.RUNS=[\n{lines}\n];\n".replace("</", "<\\/")
 
 
-def build(todo: list[str] = ()) -> None:
-    """todo: the commits that still wait for a measurement."""
-    status = {
-        "waiting": [git(ROOT, "log", "-1", "--format=%h %s", c) for c in todo],
-        "failed": [
-            p.read_text().splitlines()[0]
-            for p in sorted(common.RESULTS.glob("failed/*.txt"))
-        ],
-    }
-    text = data() + f"window.STATUS={json.dumps(status)};\n".replace("</", "<\\/")
-    (ROOT / "dashboard/live.js").write_text(text)
+def build() -> None:
+    (ROOT / "dashboard/live.js").write_text(data())
 
 
 if __name__ == "__main__":

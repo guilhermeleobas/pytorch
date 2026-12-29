@@ -53,10 +53,18 @@ How slow is Dynamo's symbolic execution compared with CPython, with method
 specialization (`enable_method_specialization`) off and on? Each new commit on
 the branch in `config.toml` carries its own numbers.
 
-1. Commit. The post-commit hook starts `worker.py` in the background. It builds
-   and measures every new commit that has no numbers, oldest first, in the
-   worktree of `config.toml`, and updates the page, `dashboard/index.html`. Each
-   commit takes about 8 minutes, plus the build.
+1. Commit, build, and measure in the worktree where you work:
+
+   ```bash
+   pixi run -e pytorch313 pip install -e . -v --no-build-isolation
+   pixi run -e pytorch313 python benchmarks/dynamo/method_specialization/measure.py
+   ```
+
+   It takes about 8 minutes and measures HEAD. Do not edit, build or check out
+   anything in that worktree until it ends. It refuses to start, or to save, if
+   a tracked file outside `benchmarks/` has changes that are not committed, and
+   it refuses a build older than the C++ files. At the end it updates the page,
+   `dashboard/index.html`.
 2. Before a push, write the numbers in the commits:
 
    ```bash
@@ -70,34 +78,14 @@ the branch in `config.toml` carries its own numbers.
 3. Push. The pre-push hook (`check.py`) refuses a commit with no numbers, and a
    newest commit whose code changed after the measurement. `--no-verify` skips it.
 
-The full results are in `m-cache-bench/` in the main `.git` folder, with the log
-of the worker: all worktrees share them, and no commit has them. They stay valid
-if you change the message of a commit or a file in `benchmarks/`. After any other
-change, such as a rebase, the worker measures the commit again at the next commit.
-A commit whose build or measurement fails is not tried again: to retry, delete
-its file in `m-cache-bench/failed/`.
+The full results are in `m-cache-bench/` in the main `.git` folder: all worktrees
+share them, and no commit has them. They stay valid if you change the message of a
+commit or a file in `benchmarks/`, or squash commits into the same code. After any
+other change, such as a rebase onto new code, measure again.
 
-`measure.py` measures HEAD of a checkout that is already built.
+### The hook
 
-### The hooks
-
-Save these as executable files in `hooks/` in the main `.git` folder.
-
-`post-commit`:
-
-```sh
-#!/bin/sh
-# Measure each new commit on dynamo-ir-inline-cache in the background, for the
-# numbers that pre-push requires. Log: .git/m-cache-bench/worker.log
-branch=$(git symbolic-ref --quiet HEAD) || exit 0
-case $(git rev-parse --abbrev-ref '@{upstream}' 2>/dev/null) in */dynamo-ir-inline-cache) ;; *) exit 0 ;; esac
-worker="$(git rev-parse --show-toplevel)/benchmarks/dynamo/method_specialization/worker.py"
-log="$(git rev-parse --git-common-dir)/m-cache-bench/worker.log"
-[ -f "$worker" ] || exit 0
-unset $(git rev-parse --local-env-vars)
-mkdir -p "$(dirname "$log")"
-setsid nohup python3 "$worker" "$branch" >>"$log" 2>&1 </dev/null &
-```
+Save this as an executable file in `hooks/` in the main `.git` folder.
 
 `pre-push`:
 
