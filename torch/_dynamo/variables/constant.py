@@ -130,7 +130,7 @@ class ConstantVariable(VariableTracker):
         if config.enable_method_specialization and all(
             ConstantVariable.is_constant_vt(a.realize()) for a in args
         ):
-            result = ir.call(tx, slot, [*map(ir.unbox, args)])
+            result = ir.call_native(tx, slot, args)
             return VariableTracker.build(tx, result)
         # A user subclass (an IntEnum member) has no node for its value.
         try:

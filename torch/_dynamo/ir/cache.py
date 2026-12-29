@@ -165,7 +165,7 @@ def m_cached(fn: Callable[..., Any]) -> Any:
     ) -> Any:
         """Run fn for a call that no graph of the key applies to, and store its
         graph."""
-        if tx.ir_builder.inlines:
+        if tx.ir_builder.inlines and tx.ir_builder.enabled:
             # An inlined frame records into the graph of its caller, where the
             # nodes of the args are. fn is for the types in its key.
             users = [

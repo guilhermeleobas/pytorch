@@ -2287,10 +2287,10 @@ def generic_richcompare(
 
     # Step 4: fallback
     if op in ("__eq__", "__ne__"):
-        identity = vt_identity_compare(v, w)
+        identity = ir.call(tx, vt_identity_compare, [v, w], box=False)
         if identity is not None:
             if op == "__ne__":
-                return ConstantVariable.create(not identity.as_python_constant())
+                return ir.call_native(tx, operator.not_, [identity])
             return identity
         unimplemented(
             gb_type="richcompare identity fallback undetermined",

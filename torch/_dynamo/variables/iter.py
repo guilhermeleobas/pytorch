@@ -947,7 +947,7 @@ class DictViewIterator(IteratorVariable):
         # dictiter_iternextkey/value/item and setiter_iternext:
         # https://github.com/python/cpython/blob/v3.13.3/Objects/dictobject.c#L5125-L5578
         try:
-            item = ir.call(tx, DictViewIterator._next_item, [self, tx])
+            item = ir.call(tx, DictViewIterator._next_item, [self, tx], box=False)
         except RuntimeError as e:
             raise_observed_exception(
                 type(e),

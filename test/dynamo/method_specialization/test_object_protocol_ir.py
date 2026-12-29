@@ -926,10 +926,11 @@ v3 = unbox(v0)
 v4 = const(0)
 v5 = call(lt, v3, v4)
      guard_false(v5)
-     call(record_write, tx, v2)
-v6 = unbox(v2)
-v7 = call(list.__setitem__, v6, v3, v1)
-     output(v7)""",
+v6 = call(record_write, tx, v2)
+v7 = unbox(v2)
+v8 = call(list.__setitem__, v7, v3, v1)
+v9 = const(None)
+     output(v9)""",
         )
 
     def test_tuple_multiply(self):
@@ -945,13 +946,9 @@ v2 = unbox(v1)
 v3 = call(int.__index__, v2)
 v4 = call(range.__contains__, range(-9223372036854775808, 922337203..., v3)
      guard_true(v4)
-v5 = const(1)
-v6 = call(int.__eq__, v3, v5)
-     guard_false(v6)
-v7 = unbox(v0)
-     guard_true(v7)
-v8 = call(tuple.__mul__, v7, v3)
-     output(v8)""",
+v5 = box(v3)
+v6 = call(TupleVariable.sq_repeat_impl, v0, tx, v5)
+     output(v6)""",
         )
         self.assertEqual(replay(rg, (1, 2), 2), (1, 2, 1, 2))
 

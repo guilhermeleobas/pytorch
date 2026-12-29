@@ -822,8 +822,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # dict_subscript: https://github.com/python/cpython/blob/62a6e898e01/Objects/dictobject.c#L3673-L3706
         # Unhashable key check happens inside HashableTracker (tp_hash_impl -> TypeError).
         ir.call(tx, _guard_nan_key, [key])
-        hashed = ir.call(tx, HashableTracker, [key])
-        value = ir.call(tx, type(self.unbox()).get, [ir.unbox(self), hashed])
+        hashed = ir.call(tx, HashableTracker, [key], box=False)
+        value = ir.call(tx, type(self.unbox()).get, [ir.unbox(self), hashed], box=False)
         if value is not None:
             return value
         if hasattr(self.python_type(), "__missing__"):
@@ -849,7 +849,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
     ) -> VariableTracker:
         # ref: https://github.com/python/cpython/blob/v3.13.0/Objects/dictobject.c#L4657-L4668
         ir.call(tx, _guard_nan_key, [item])
-        key = ir.call(tx, HashableTracker, [item])
+        key = ir.call(tx, HashableTracker, [item], box=False)
         found = ir.call(tx, operator.contains, [ir.unbox(self), key])
         ir.call(
             tx,
@@ -934,7 +934,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         ir.call(tx, type(self).install_dict_keys_match_guard, [self])
-        items = ir.call_native(tx, type(self.unbox()).copy, [self])
+        items = ir.call_native(tx, type(self.unbox()).copy, [self], box=False)
         return ir.call(tx, type(self)._new_dict, [self, items])
 
     def dict_get(
@@ -946,8 +946,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         check_positional(tx, "get", len(args), 1, 2)
         default = len(args) == 2
         ir.call(tx, _guard_nan_key, [args[0]])
-        key = ir.call(tx, HashableTracker, [args[0]])
-        value = ir.call(tx, type(self.unbox()).get, [ir.unbox(self), key])
+        key = ir.call(tx, HashableTracker, [args[0]], box=False)
+        value = ir.call_native(tx, type(self.unbox()).get, [self, key], box=False)
         if value is not None:
             # Key guarding - Nothing to do.
             return value
@@ -977,7 +977,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
                 raise_observed_exception(KeyError, tx, args=[args[0]])
             return default
         ir.call(tx, _guard_nan_key, [args[0]])
-        key = ir.call(tx, HashableTracker, [args[0]])
+        key = ir.call(tx, HashableTracker, [args[0]], box=False)
         if not ir.is_true(tx, ir.call(tx, operator.contains, [ir.unbox(self), key])):
             ir.call(
                 tx,
@@ -1023,7 +1023,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             return None
         # dict.popitem() takes no args (arity enforced by MethodFlags NOARGS).
         # OrderedDict.popitem(last=) is handled by OrderedDictVariable.call_method.
-        if not ir.is_true(tx, ir.unbox(self)):
+        return self._popitem(tx)
+
+    @ir.opaque
+    def _popitem(self, tx: "InstructionTranslatorBase") -> VariableTracker:
+        if not self.items:
             raise_observed_exception(
                 KeyError, tx, args=["popitem(): dictionary is empty"]
             )
@@ -1125,7 +1129,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         ir.call(tx, type(self).install_dict_keys_match_guard, [self])
         default = len(args) == 2
         ir.call(tx, _guard_nan_key, [args[0]])
-        key = ir.call(tx, HashableTracker, [args[0]])
+        key = ir.call(tx, HashableTracker, [args[0]], box=False)
         x = args[1] if default else ir.const(tx, None)
         if not isinstance(self, OrderedDictVariable):
             ir.call(tx, leaves.check_write, [tx, self, key, False])
@@ -1138,11 +1142,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             when = {"when": ir.unbox(inserted)}
             ir.call(tx, leaves.record_write, [tx, self], when)
             return value
-        value = ir.call(tx, type(self.unbox()).get, [ir.unbox(self), key])
+        value = ir.call(tx, type(self.unbox()).get, [ir.unbox(self), key], box=False)
         if value is not None:
             return value
         # OrderedDict.setdefault looks up, then hashes again to insert.
-        key = ir.call(tx, HashableTracker, [args[0]])
+        key = ir.call(tx, HashableTracker, [args[0]], box=False)
         ir.call(tx, leaves.record_write, [tx, self])
         ir.call(tx, operator.setitem, [ir.unbox(self), key, x])
         return x
@@ -1250,7 +1254,7 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
 
         ir.call(tx, type(self).install_dict_keys_match_guard, [self])
         ir.call(tx, _guard_nan_key, [key])
-        hkey = ir.call(tx, HashableTracker, [key])
+        hkey = ir.call(tx, HashableTracker, [key], box=False)
         # value=None signals delete (CPython NULL sentinel).
         if value is not None:
             ir.call(tx, leaves.record_write, [tx, self])

@@ -166,7 +166,7 @@ from .tensor import (
     TensorVariable,
     UnspecializedPythonVariable,
 )
-from .tuples import TupleIteratorVariable, TupleVariable
+from .tuples import tuple_new, TupleIteratorVariable, TupleVariable
 from .user_defined import (
     _CONSTANT_BASE_TYPES,
     is_data_descriptor,
@@ -1310,7 +1310,7 @@ class BuiltinVariable(TypeVariable):
                     left: VariableTracker,
                     right: VariableTracker,
                 ) -> VariableTracker | None:
-                    result = ir.call(tx, vt_identity_compare, [left, right])
+                    result = ir.call(tx, vt_identity_compare, [left, right], box=False)
                     if result is None or op.__name__ == "is_":
                         return result
                     return ir.call_native(tx, operator.not_, [result])
@@ -1531,7 +1531,8 @@ class BuiltinVariable(TypeVariable):
                 args: list[VariableTracker],
                 kwargs: dict[str, VariableTracker],
             ) -> VariableTracker | None:
-                if not kwargs:
+                # The lazy result is computed with no ir.call, so it has no node.
+                if not kwargs and not tx.ir_builder.enabled:
                     result = _try_computed_lazy_constant(fn, args)
                     if result is not None:
                         return result
@@ -4120,15 +4121,14 @@ class TupleBuiltinVariable(TypeVariable):
         no_keywords(tx, "tuple", kwargs)
         check_positional(tx, "tuple", len(args), 0, 1)
         if len(args) == 0:
-            return TupleVariable([], mutation_type=ValueMutationNew())
+            return tuple_new(tx)
 
         obj = args[0]
         if isinstance(obj, TupleVariable) and obj.python_type() is tuple:
             # CPython: tuple(exact_tuple) returns the same object, no copy.
             return obj
 
-        items = unpack_iterable(tx, args[0])
-        return TupleVariable(items, mutation_type=ValueMutationNew())
+        return tuple_new(tx, args[0])
 
     def call_method(
         self,
@@ -4139,10 +4139,7 @@ class TupleBuiltinVariable(TypeVariable):
     ) -> VariableTracker:
         if name == "__new__" and len(args) == 2 and not kwargs:
             if isinstance(args[0], TupleBuiltinVariable):
-                init_args = unpack_iterable(tx, args[1])
-                return variables.TupleVariable(
-                    init_args, mutation_type=ValueMutationNew()
-                )
+                return tuple_new(tx, args[1])
             return tx.output.side_effects.track_new_user_defined_object(
                 self, args[0], args[1:], tx=tx
             )

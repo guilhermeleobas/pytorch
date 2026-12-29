@@ -16,7 +16,7 @@ def _raise_plain(exc_type, tx, *, args):
 
 # A FakeTx has no output graph to make an observed exception: a call raises the
 # plain exception.
-plain_errors = mock.patch.object(builder, "raise_observed_exception", _raise_plain)
+plain_errors = mock.patch.object(ir, "raise_observed_exception", _raise_plain)
 const = ConstantVariable.create
 
 
@@ -100,7 +100,7 @@ v4 = call(int.__add__, v2, v3)
     def test_leaf_that_finds_nothing(self):
         # The slot goes another way on None: the graph is only for that way.
         def slot(tx, x):
-            found = ir.call(tx, half, [tx, ir.unbox(x)])
+            found = ir.call(tx, half, [tx, ir.unbox(x)], box=False)
             return add(tx, x, x) if found is None else found
 
         found, nothing = record(slot, const(4)), record(slot, const(5))
