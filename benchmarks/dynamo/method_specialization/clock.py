@@ -1,4 +1,4 @@
-"""Timing helpers shared by the workers."""
+"""Timing helpers shared by the timed scripts."""
 
 import contextlib
 import gc
