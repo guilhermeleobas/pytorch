@@ -419,7 +419,7 @@ def init_cellvars(
     side_effects = parent.output.side_effects
 
     for name in code.co_cellvars:
-        new_cell = parent.ir_builder.literal(side_effects.track_cell_new())
+        new_cell = parent.ir_builder.new_cell(side_effects.track_cell_new())
         if name in result:
             # This handles when a function argument is a cell (e.g., captured by
             # a nested func). See `MAKE_CELL` bytecode for more info.

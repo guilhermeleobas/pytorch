@@ -532,7 +532,8 @@ class ListVariable(VariableTracker):  # noqa: RVT001
             return None
         (item,) = args
         ir.call(tx, leaves.record_write, [tx, self])
-        return ir.call(tx, list.append, [ir.unbox(self), item])
+        ir.call(tx, list.append, [ir.unbox(self), item])
+        return ir.const(tx, None)
 
     def list_extend(
         self,
@@ -908,8 +909,10 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         ir.call(tx, leaves.record_write, [tx, self])
         # value=None signals delete (CPython NULL sentinel).
         if value is None:
-            return ir.call_native(tx, list.__delitem__, [self, key])
-        return ir.call(tx, list.__setitem__, [ir.unbox(self), ir.unbox(key), value])
+            ir.call_native(tx, list.__delitem__, [self, key])
+            return ir.const(tx, None)
+        ir.call(tx, list.__setitem__, [ir.unbox(self), ir.unbox(key), value])
+        return ir.const(tx, None)
 
     def mp_ass_subscript_impl(
         self,
@@ -941,8 +944,10 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         ir.call(tx, leaves.record_write, [tx, self])
         # value=None signals delete (CPython NULL sentinel).
         if value is None:
-            return ir.call(tx, list.__delitem__, [ir.unbox(self), i])
-        return ir.call(tx, list.__setitem__, [ir.unbox(self), i, new])
+            ir.call(tx, list.__delitem__, [ir.unbox(self), i])
+            return ir.const(tx, None)
+        ir.call(tx, list.__setitem__, [ir.unbox(self), i, new])
+        return ir.const(tx, None)
 
     def _slice_items(
         self, tx: "InstructionTranslatorBase", s: slice, value: VariableTracker

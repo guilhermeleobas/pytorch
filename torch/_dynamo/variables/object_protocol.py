@@ -2541,8 +2541,8 @@ def generic_issubclass(
 # The base VariableTracker.tp_getattro_impl tries object_generic_getattr()
 # first (MRO walk + descriptor protocol), falling back to const_getattr
 # on _UnhandledDescriptorError.  Callers of object_generic_getattr
-# directly must handle _UnhandledDescriptorError, except for a
-# UserDefinedObjectVariable, which never raises it.
+# directly must handle _UnhandledDescriptorError at every step (2, 4,
+# and 7), not just for unrecognized descriptor types.
 #
 # VTs with custom tp_getattro (TensorVariable, NNModuleVariable,
 # UserDefinedClassVariable, SuperVariable) override tp_getattro_impl.
@@ -2826,152 +2826,103 @@ def _has_custom_call_method(obj: VariableTracker) -> bool:
     return False
 
 
-def _type_attr_get(
-    tx: "InstructionTranslatorBase",
-    obj: VariableTracker,
-    name: str,
-    type_attr: object,
-    source: "Source | None",
-) -> VariableTracker:
-    """tp_descr_get of an attribute found on the type MRO, or the attribute
-    itself when its type has no __get__."""
-    from .user_defined import is_data_descriptor
-
-    if isinstance(obj, variables.UserDefinedObjectVariable):
-        if is_data_descriptor(type_attr):
-            return obj.resolve_data_descriptor(tx, name, type_attr, source)
-        return obj.resolve_type_attr(tx, name, type_attr, source)
-
-    if not hasattr(type(type_attr), "__get__"):
-        return VariableTracker.build(tx, type_attr, source)
-
-    # If the VT dispatches this method through call_method (a hand-written
-    # override or a tp_methods entry), return a CallMethodVariable that
-    # dispatches through call_method instead of inlining the resolved
-    # method directly.  This preserves custom tracing logic (side effects,
-    # graph nodes, suppression) that MRO-based resolution via
-    # UserMethodVariable would bypass.
-    if _is_method_type(type_attr) and (
-        obj.lookup_tp_method(name) is not None or _has_custom_call_method(obj)
-    ):
-        return variables.CallMethodVariable(obj, name, source=source)
-
-    class_vt = VariableTracker.build(tx, obj.python_type())
-    result = _resolve_descriptor_get(tx, type_attr, obj, class_vt, source, name)
-    if result is None:
-        raise _UnhandledDescriptorError(
-            f"unhandled descriptor {type(type_attr)} for {name}"
-        )
-    return result
-
-
-@cache.m_cached
-def object_generic_getattr_suppress(
-    tx: "InstructionTranslatorBase",
-    obj: VariableTracker,
-    name: str,
-) -> VariableTracker | None:
-    """_PyObject_GenericGetAttrWithDict with suppress=1: None on a miss, so that
-    a type with a __getattr__ does not pay for an exception. A descriptor's
-    __get__ can still raise.
-
-    https://github.com/python/cpython/blob/e76aa128fe/Objects/object.c#L1611-L1683
-    """
-    from .user_defined import is_data_descriptor
-
-    source = obj.source and AttrSource(obj.source, name)
-    type_attr = mro_lookup(obj.python_type(), name)
-
-    if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
-        return _type_attr_get(tx, obj, name, type_attr, source)
-
-    obj = obj.realize()
-    result = ir.call(tx, type(obj).lookup_instance_dict, [obj, tx, name])
-    if result is not None:
-        return result
-
-    if type_attr is not NO_SUCH_SUBOBJ:
-        return _type_attr_get(tx, obj, name, type_attr, source)
-
-    return None
-
-
 def object_generic_getattr(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
     name: str,
 ) -> VariableTracker:
-    """PyObject_GenericGetAttr, i.e. object.__getattribute__. It does not call
-    a user __getattr__: that is up to slot_tp_getattr_hook
-    (UserDefinedObjectVariable.tp_getattro_impl)."""
-    result = object_generic_getattr_suppress(tx, obj, name)
-    if result is not None:
-        return result
-    if not isinstance(obj, variables.UserDefinedObjectVariable):
-        # Not a user __getattr__: the hook of a VT that raises its own
-        # AttributeError.
-        result = obj.call_getattr_fallback(tx, name)
+    """Dynamo's PyObject_GenericGetAttr.
+
+    https://github.com/python/cpython/blob/e76aa128fe/Objects/object.c#L1611-L1683
+
+    Implements the standard attribute lookup algorithm using the VT's
+    python_type() for MRO walking, and hooks on the VT for instance dict
+    and __getattr__ fallback.
+
+    Steps:
+      1. MRO walk on python_type() for type_attr
+      2. Data descriptor -> invoke tp_descr_get
+      3. Instance dict -> obj.lookup_instance_dict(tx, name)
+      4. Non-data descriptor -> invoke tp_descr_get
+      5. Plain class variable -> wrap in VT
+      6. __getattr__ fallback -> obj.call_getattr_fallback(tx, name)
+      7. AttributeError
+    """
+    from .user_defined import is_data_descriptor
+
+    py_type = obj.python_type()
+    source = obj.source and AttrSource(obj.source, name)
+
+    # Step 1: MRO walk.
+    type_attr = mro_lookup(py_type, name)
+
+    # Step 2: Data descriptor takes priority over instance dict.
+    if type_attr is not NO_SUCH_SUBOBJ and is_data_descriptor(type_attr):
+        class_vt = VariableTracker.build(tx, py_type)
+        result = _resolve_descriptor_get(tx, type_attr, obj, class_vt, source, name)
         if result is not None:
             return result
-        # Such a VT models no instance __dict__, so the miss is CPython's
-        # AttributeError only with generic tp_getattro, no instance __dict__
-        # and no __getattr__; otherwise signal the caller to fall back.
-        from .user_defined import _safe_c_slots
+        raise _UnhandledDescriptorError(
+            f"object_generic_getattr: unhandled data descriptor "
+            f"{type(type_attr)} for {name}"
+        )
 
-        py_type = obj.python_type()
-        if (
-            type_has_instance_dict(py_type)
-            or py_type.__getattribute__ not in _safe_c_slots()
-            or mro_lookup(py_type, "__getattr__") is not NO_SUCH_SUBOBJ
+    # Step 3: Instance dict (tp_dictoffset).
+    instance_result = obj.lookup_instance_dict(tx, name)
+    if instance_result is not None:
+        return instance_result
+
+    # Step 4: Non-data descriptor with __get__.
+    if type_attr is not NO_SUCH_SUBOBJ and hasattr(type(type_attr), "__get__"):
+        # If the VT dispatches this method through call_method (a hand-written
+        # override or a tp_methods entry), return a CallMethodVariable that
+        # dispatches through call_method instead of inlining the resolved
+        # method directly.  This preserves custom tracing logic (side effects,
+        # graph nodes, suppression) that MRO-based resolution via
+        # UserMethodVariable would bypass.
+        if _is_method_type(type_attr) and (
+            obj.lookup_tp_method(name) is not None or _has_custom_call_method(obj)
         ):
-            raise _UnhandledDescriptorError(
-                f"object_generic_getattr: '{py_type.__name__}' has no attribute '{name}'"
-            )
-    tx.ir_builder.missing = isinstance(obj, variables.UserDefinedObjectVariable)
-    raise_observed_exception(
-        AttributeError,
-        tx,
-        args=[f"'{obj.python_type_name()}' object has no attribute '{name}'"],
-        kwargs={"name": ConstantVariable.create(name), "obj": obj},
-    )
+            return variables.CallMethodVariable(obj, name, source=source)
 
-
-def has_generic_getattro(obj: VariableTracker) -> bool:
-    """obj is a user object, of a VT class whose tp_getattro_impl records IR
-    nodes, or says what it cannot record."""
-    return type(obj).tp_getattro_impl in (
-        variables.UserDefinedObjectVariable.tp_getattro_impl,
-        variables.UnspecializedNNModuleVariable.tp_getattro_impl,
-    )
-
-
-def _getattr_dispatch(
-    tx: "InstructionTranslatorBase", obj: VariableTracker, name: str
-) -> VariableTracker:
-    # tp_getset/tp_members are data descriptors: resolve ahead of the VT's
-    # tp_getattro so a tp_getattro_impl override need not repeat the consult.
-    getset = obj.lookup_tp_getset_member(name)
-    if getset is not None and getset.getter is not None:
-        if has_generic_getattro(obj):
-            tx.ir_builder.raise_missing("a getset of the VT")
-        result = getset.getter(obj, tx)
+        class_vt = VariableTracker.build(tx, py_type)
+        result = _resolve_descriptor_get(tx, type_attr, obj, class_vt, source, name)
         if result is not None:
             return result
+        raise _UnhandledDescriptorError(
+            f"object_generic_getattr: unhandled non-data descriptor "
+            f"{type(type_attr)} for {name}"
+        )
 
-    # Core dispatch: call the VT's tp_getattro_impl (tp_getattro).
-    try:
-        return obj.tp_getattro_impl(tx, name)
-    except AsPythonConstantNotImplementedError:
-        raise
-    except NotImplementedError:
-        source = obj.source and AttrSource(obj.source, name)
-        return variables.GetAttrVariable(obj, name, source=source)
+    # Step 5: Plain class variable (no __get__).
+    if type_attr is not NO_SUCH_SUBOBJ:
+        return VariableTracker.build(tx, type_attr, source)
+
+    # Step 6: __getattr__ fallback.
+    getattr_result = obj.call_getattr_fallback(tx, name)
+    if getattr_result is not None:
+        return getattr_result
+
+    # Step 7: Attribute not found. With generic tp_getattro, no instance
+    # __dict__ and no __getattr__, the MRO walk was the whole lookup, so this
+    # is CPython's AttributeError; otherwise signal the caller to fall back.
+    from .user_defined import _safe_c_slots
+
+    if (
+        py_type.__dictoffset__ == 0
+        and py_type.__getattribute__ in _safe_c_slots()
+        and mro_lookup(py_type, "__getattr__") is NO_SUCH_SUBOBJ
+    ):
+        raise_attribute_error(
+            tx,
+            f"'{py_type.__name__}' object has no attribute '{name}'",
+        )
+    raise _UnhandledDescriptorError(
+        f"object_generic_getattr: '{py_type.__name__}' has no attribute '{name}'"
+    )
 
 
-_user_object_getattr = cache.m_cached(_getattr_dispatch)
-
-
-def generic_getattr(
+def _generic_getattr(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
     name: str,
@@ -2987,37 +2938,78 @@ def generic_getattr(
     if obj.is_tensor() and name == "_grad":
         name = "grad"
 
-    # Side effects: check for pending attribute mutations. A user object checks
-    # them itself, after its __getattribute__ and the type MRO.
-    if not isinstance(
-        obj, variables.UserDefinedObjectVariable
-    ) and tx.output.side_effects.has_pending_mutation_of_attr(obj, name):
-        is_module = isinstance(obj, variables.PythonModuleVariable)
-        value = tx.output.side_effects.load_attr(obj, name, deleted_ok=is_module)
-        if isinstance(value, variables.DeletedVariable):
-            if default is _NO_DEFAULT:
-                raise_observed_exception(AttributeError, tx)
-            return default  # type: ignore[return-value]
-        # A pending store of a descriptor onto a class lands in cls.__dict__,
-        # so reading it back has to run tp_descr_get the way type_getattro
-        # does -- otherwise `C.h = staticmethod(f); type(C.h)` reports
-        # staticmethod instead of function.
-        if isinstance(
-            value, (variables.StaticMethodVariable, variables.ClassMethodVariable)
+    # Side effects: check for pending attribute mutations.
+    if tx.output.side_effects.has_pending_mutation_of_attr(obj, name):
+        if not isinstance(obj, variables.UserDefinedObjectVariable):
+            is_module = isinstance(obj, variables.PythonModuleVariable)
+            value = tx.output.side_effects.load_attr(obj, name, deleted_ok=is_module)
+            if isinstance(value, variables.DeletedVariable):
+                if default is _NO_DEFAULT:
+                    raise_observed_exception(AttributeError, tx)
+                return default  # type: ignore[return-value]
+            # A pending store of a descriptor onto a class lands in cls.__dict__,
+            # so reading it back has to run tp_descr_get the way type_getattro
+            # does -- otherwise `C.h = staticmethod(f); type(C.h)` reports
+            # staticmethod instead of function.
+            if isinstance(
+                value, (variables.StaticMethodVariable, variables.ClassMethodVariable)
+            ):
+                return value.tp_descr_get_impl(tx, obj, obj)
+            return value
+        if tx.output.side_effects.has_pending_mutation_of_attr(
+            obj, name, AttrMutationKind.INSTANCE_DICT
         ):
-            return value.tp_descr_get_impl(tx, obj, obj)
-        return value
+            from .user_defined import is_data_descriptor
+
+            value = tx.output.side_effects.load_attr(obj, name, deleted_ok=True)
+            type_attr = obj.lookup_class_mro_attr(name)
+            if not isinstance(value, variables.DeletedVariable) and (
+                type_attr is NO_SUCH_SUBOBJ or not is_data_descriptor(type_attr)
+            ):
+                return value
 
     # Handle default for getattr(obj, name, default).
     if default is not _NO_DEFAULT:
         if not generic_hasattr_str(tx, obj, name):
             return default  # type: ignore[return-value]
 
-    if has_generic_getattro(obj):
+    # tp_getset/tp_members are data descriptors: resolve ahead of the VT's
+    # tp_getattro so a tp_getattro_impl override need not repeat the consult.
+    getset = obj.lookup_tp_getset_member(name)
+    if getset is not None and getset.getter is not None:
+        result = getset.getter(obj, tx)
+        if result is not None:
+            return result
+
+    # Core dispatch: call the VT's tp_getattro_impl (tp_getattro).
+    source = obj.source and AttrSource(obj.source, name)
+    try:
+        return obj.tp_getattro_impl(tx, name)
+    except AsPythonConstantNotImplementedError:
+        raise
+    except NotImplementedError:
+        return variables.GetAttrVariable(obj, name, source=source)
+
+
+_user_object_getattr = ir.opaque(_generic_getattr)
+
+
+def generic_getattr(
+    tx: "InstructionTranslatorBase",
+    obj: VariableTracker,
+    name: str,
+    default: "VariableTracker | object" = _NO_DEFAULT,
+) -> VariableTracker:
+    """_generic_getattr. A read of a user object is one node in the Dynamo IR."""
+    if tx.ir_builder.enabled and isinstance(obj, variables.UserDefinedObjectVariable):
+        if default is not _NO_DEFAULT:
+            if ir.is_false(tx, generic_hasattr(tx, obj, ir.const(tx, name))):
+                return default  # type: ignore[return-value]
         return _user_object_getattr(tx, obj, name)
-    return _getattr_dispatch(tx, obj, name)
+    return _generic_getattr(tx, obj, name, default)
 
 
+@ir.opaque
 def generic_hasattr(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
@@ -3032,9 +3024,7 @@ def generic_hasattr(
             tx, f"attribute name must be string, not '{name.python_type_name()}'"
         )
     attr_name = name.as_python_constant()
-    result = ConstantVariable.create(generic_hasattr_str(tx, obj, attr_name))
-    # The nodes of _user_object_hasattr fix the result.
-    return tx.ir_builder.literal(result) if has_generic_getattro(obj) else result
+    return ConstantVariable.create(generic_hasattr_str(tx, obj, attr_name))
 
 
 def generic_hasattr_str(
@@ -3053,28 +3043,7 @@ def generic_hasattr_str(
             return obj.call_obj_hasattr(tx, name).as_python_constant()
         except NotImplementedError:
             pass
-    elif has_generic_getattro(obj):
-        return _user_object_hasattr(tx, obj, name).as_python_constant()
-    return _hasattr_dispatch(tx, obj, name)
 
-
-@cache.m_cached
-def _user_object_hasattr(
-    tx: "InstructionTranslatorBase", obj: VariableTracker, name: str
-) -> VariableTracker:
-    # The nodes of the read fail when the attribute is missing, and the nodes of
-    # the miss fail when it is found.
-    found = _hasattr_dispatch(tx, obj, name)
-    if not found and not tx.ir_builder.missing:
-        # Traced code raised it.
-        tx.ir_builder.stop()
-    tx.ir_builder.missing = False
-    return tx.ir_builder.literal(ConstantVariable.create(found))
-
-
-def _hasattr_dispatch(
-    tx: "InstructionTranslatorBase", obj: VariableTracker, name: str
-) -> bool:
     try:
         # generic_getattr, not tp_getattro_impl, so pending in-frame stores
         # and tp_getset/tp_members resolve the same way getattr() sees them.
