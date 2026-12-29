@@ -92,7 +92,6 @@ class IRCacheTests(torch._dynamo.test_case.TestCase):
 v0 = input(stack[0])
 v1 = const(0)
 v2 = call(_item, tx, v0, v1)
-     guard_is_not(v2, None)
 v3 = const(1)
      guard_type(v2, int)
 v4 = unbox(v2)

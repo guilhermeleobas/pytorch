@@ -46,3 +46,18 @@ def dict_from_items(tx: Any, *items: Any) -> Any:
     """{k: v, ...} for items = k, v, ..."""
     d = dict(zip(items[::2], items[1::2]))
     return variables.VariableTracker.build(tx, d)
+
+
+def pack_args(*args: Any) -> list[Any]:
+    """The args of a call, for ir.track_object."""
+    return list(args)
+
+
+def pack_kwargs(**kwargs: Any) -> dict[str, Any]:
+    """The kwargs of a call, for ir.track_object."""
+    return kwargs
+
+
+def tuple_from_items(*items: Any) -> Any:
+    """(a, b, ...) for items = a, b, ..."""
+    return variables.TupleVariable(list(items))

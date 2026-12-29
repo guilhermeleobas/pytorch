@@ -3,14 +3,13 @@ RecordGraph (recordgraph.py) while the instruction runs."""
 
 from __future__ import annotations
 
-import types
+import contextlib
 from types import NoneType
 from typing import Any, TYPE_CHECKING
 
 from torch._C._dynamo import ir as cir
 
 from .. import config, variables
-from ..exc import raise_observed_exception, TorchDynamoException
 from .instruction import (
     Box,
     Call,
@@ -23,7 +22,6 @@ from .instruction import (
     GuardTrue,
     GuardType,
     Input,
-    leaf,
     Output,
     Raise,
     Unbox,
@@ -33,7 +31,7 @@ from .recordgraph import RecordGraph
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from ..symbolic_convert import InstructionTranslatorBase
     from ..variables.base import VariableTracker
@@ -171,6 +169,8 @@ class IRBuilder(cir.BuilderFlags):
             return self.unbox(self.source(a.a))
         node = self.source(a)
         if not issubclass(type(a), variables.VariableTracker):
+            if not isinstance(node, Node) and _holds_vt(a):
+                raise_missing(f"Dynamo IR: no node for a {type(a).__name__} of VTs")
             return node
         if not isinstance(node, Node):
             raise_missing(f"Dynamo IR: no node for the stored {type(a).__name__}")
@@ -365,52 +365,32 @@ class IRBuilder(cir.BuilderFlags):
                 self.graph.append(copy)
         return out
 
-    def call(
+    def record_call(
         self,
         tx: InstructionTranslatorBase,
         fn: Callable[..., Any],
         args: Sequence[object],
         kwargs: dict[str, object],
+        result: Any,
+        out: Any,
+        box: bool,
     ) -> Any:
-        """ir.call: run the leaf fn on args and record it. It can give a VT or
-        None, and a Dynamo leaf raises its own exceptions."""
+        """Add the node of a call that ir.call ran. result is what fn gave, and out
+        is its VT if it is a plain value. Gives the value to use: a new VT in
+        place of a shared constant VT."""
         args, names = (*args, *kwargs.values()), tuple(kwargs)
-        node = None
-        if self.enabled:
-            node_args = [TX if a is tx else self.operand(a) for a in args]
-            node = Call(fn, *node_args, names=names)
-        values = [_argument(a) for a in args]
-        try:
-            result = leaf(fn, None, names)(tx, *values)
-        except Exception as e:
-            if node is not None:
-                self._append(node, None)
-            # A dict function runs the __eq__ of its keys, which can raise.
-            if (
-                isinstance(fn, types.FunctionType)
-                or fn is variables.hashable.HashableTracker
-                or isinstance(e, TorchDynamoException)
-            ):
-                raise
-            raise_observed_exception(type(e), tx, args=exception_args(e))
-        if node is not None and _returns_none(fn):
-            self._append(node, None)
-            return None
-        finds = isinstance(fn, types.FunctionType)
-        if node is not None and result is None and finds:
-            # fn found nothing (a dict of VTs has no None): the slot goes another
-            # way.
+        node_args = [TX if a is tx else self.operand(a) for a in args]
+        if result is NotImplemented:
+            return out
+        node = Call(fn, *node_args, names=names)
+        node.boxed = issubclass(type(result), variables.VariableTracker)
+        # With no box, the slot tests a result of None itself, and goes another way.
+        if not box and result is None:
             self.graph.append(node)
             self.graph.append(GuardIs(node, None))
             return None
-        is_vt = issubclass(type(result), variables.VariableTracker)
-        is_value = type(result) in VALUES
-        out = variables.VariableTracker.build(tx, result) if is_value else result
-        if node is None or result is NotImplemented:
-            return out
-        node.boxed = is_vt
         out = self._append(node, out)
-        if is_vt and finds:
+        if not box and node.boxed:
             self.graph.append(GuardIsNot(node, None))
         return out
 
@@ -437,6 +417,17 @@ class IRBuilder(cir.BuilderFlags):
         if self.enabled:
             raise_missing(what)
 
+    @contextlib.contextmanager
+    def recording_off(self) -> Iterator[None]:
+        """Record nothing in the with block. Recording stays off after it if the
+        block called stop()."""
+        enabled = self.enabled
+        self.enabled = False
+        try:
+            yield
+        finally:
+            self.enabled = enabled and not self.stopped
+
     def stop(self) -> None:
         """The slot goes on with no recording, and the graph is not stored: Dynamo
         adds an FX node, which the IR has no nodes for yet, or traced code runs that
@@ -447,6 +438,14 @@ class IRBuilder(cir.BuilderFlags):
     def output(self, vt: VariableTracker) -> None:
         node = self.lookup(vt)
         self.graph.append(Output(node if node is not None else vt))
+
+
+def _holds_vt(a: Any) -> bool:
+    if type(a) is dict:
+        a = a.values()
+    elif type(a) not in (list, tuple):
+        return False
+    return any(issubclass(type(x), variables.VariableTracker) for x in a)
 
 
 def _is_exception_type(a: object) -> bool:
@@ -496,26 +495,10 @@ def _unshared(out: Any) -> Any:
     return out
 
 
-def _returns_none(fn: Any) -> bool:
-    """fn is a Dynamo leaf with no result (record_write): None is not a miss."""
-    return isinstance(fn, types.FunctionType) and fn.__annotations__.get(
-        "return", ""
-    ) in (None, "None")
-
-
-# ir.call gives a VT for a result of these types, and any other result as it is.
-VALUES = frozenset((bool, int, float, complex, str, bytes, type(NotImplemented)))
-
-
 def exception_args(e: Exception) -> list[Any]:
     """The args of e, for an observed exception: a KeyError has the hashed key."""
     hashed = variables.hashable.HashableTracker
     return [a.vt if type(a) is hashed else a for a in e.args]
-
-
-def _argument(a: object) -> Any:
-    """The value of a call argument at record time."""
-    return plain(a.a) if type(a) is Unboxed else a
 
 
 def plain(a: object) -> Any:

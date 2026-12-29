@@ -468,7 +468,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
             return ir.call_native(tx, list.__getitem__, [self, i])
         if pyslice_check(key):
             s = _slice_operand(tx, key)
-            items = ir.call(tx, list.__getitem__, [ir.unbox(self), s])
+            items = ir.call_native(tx, list.__getitem__, [self, s], box=False)
             return ListVariable(items, mutation_type=ValueMutationNew())
         raise_type_error(
             tx,
@@ -488,7 +488,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
         self, tx: "InstructionTranslatorBase", count: VariableTracker
     ) -> VariableTracker:
         # list_repeat: https://github.com/python/cpython/blob/v3.13.0/Objects/listobject.c#L775-L816
-        items = ir.call_native(tx, list.__mul__, [self, count])
+        items = ir.call_native(tx, list.__mul__, [self, count], box=False)
         return ListVariable(items, mutation_type=ValueMutationNew())
 
     def list_index(
@@ -975,7 +975,7 @@ class ListVariable(VariableTracker):  # noqa: RVT001
                 f"can only concatenate list (not '{other.python_type_name()}') to list",
             )
         if istype(other.realize(), ListVariable):
-            items = ir.call_native(tx, list.__add__, [self, other])
+            items = ir.call_native(tx, list.__add__, [self, other], box=False)
         else:
             tx.ir_builder.raise_missing("a list subclass")
             items = self.items + unpack_iterable(tx, other)

@@ -104,6 +104,24 @@ class OneBucket(OneField):
     __eq__ = OneField.__eq__
 
 
+class WritesThenBranches(OneField):
+    # A guard on y comes after the write.
+    def __eq__(self, other):
+        self.x.append(self.y)
+        return "big" if self.y > 4 else "small"
+
+    __hash__ = None
+
+
+class ReadsIterator(OneField):
+    # A guard on y comes after the steps of the iterator.
+    def __eq__(self, other):
+        items = tuple(self.x)
+        return ("big" if self.y > 4 else "small"), items
+
+    __hash__ = None
+
+
 class Default:
     def __init__(self, x, y=0):
         self.x = x
@@ -256,6 +274,20 @@ class DictIRTests(torch._dynamo.test_case.TestCase):
                 d.clear()
                 out.append((len(d), d))
             return out
+
+        self.check(fn)
+
+    def test_guard_after_a_write(self):
+        # A guard that fails after the append must not append again.
+        def fn():
+            objs = [WritesThenBranches([], y) for y in (1, 2, 7, 8)]
+            return [(o == 0, o.x) for o in objs]
+
+        self.check(fn)
+
+    def test_guard_after_an_iterator(self):
+        def fn():
+            return [ReadsIterator(iter(range(3)), y) == 0 for y in (1, 2, 7, 8)]
 
         self.check(fn)
 

@@ -3260,7 +3260,8 @@ class InstructionTranslatorBase(
         if not all(isinstance(k, str) for k in kwargsvars):
             exc.raise_type_error(self, "keywords must be strings")
         # pyrefly: ignore [bad-argument-type, unbound-name]
-        self.call_function(fn, list(argsvars.items), kwargsvars)
+        args = ir.track_object(self, list(argsvars.items))
+        self.call_function(fn, args, ir.track_object(self, kwargsvars))
 
     def LOAD_METHOD_SUPER(self, inst: Instruction) -> None:
         self.CALL_FUNCTION(dataclasses.replace(inst, argval=2))
@@ -4006,7 +4007,7 @@ class InstructionTranslatorBase(
 
         item_var = None
         try:
-            if isinstance(obj, (ListVariable, TupleVariable, DequeVariable)):
+            if isinstance(obj, (ListVariable, DequeVariable)):
                 item_var = obj.getitem_const(
                     self,  # pyrefly: ignore [bad-argument-type]
                     key,
@@ -4020,7 +4021,7 @@ class InstructionTranslatorBase(
 
     def BUILD_TUPLE(self, inst: Instruction) -> None:
         items = self.popn(inst.argval)
-        self.push(TupleVariable(items))
+        self.push(ir.track_object(self, TupleVariable(items)))
 
     def BUILD_SLICE(self, inst: Instruction) -> None:
         items = self.popn(inst.argval)
@@ -4736,6 +4737,8 @@ class InstructionTranslatorBase(
             args = args + contents[2:]
             # pyrefly: ignore [implicit-any]
             kwargs = {}
+        args = ir.track_object(self, args)
+        kwargs = ir.track_object(self, kwargs)
 
         try:
             # if call_function fails, need to set kw_names to None, otherwise

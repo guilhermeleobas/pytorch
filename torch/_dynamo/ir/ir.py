@@ -13,7 +13,8 @@ from typing import Any, TYPE_CHECKING
 
 from .. import variables
 from ..exc import raise_observed_exception, TorchDynamoException
-from .builder import exception_args, plain, VALUES
+from . import leaves
+from .builder import exception_args, plain
 from .node import Unboxed
 
 
@@ -33,33 +34,34 @@ def call(
     fn: Callable[..., Any],
     args: list[Any],
     kwargs: dict[str, Any] | None = None,
+    box: bool = True,
 ) -> Any:
     """fn(*args, **kwargs). While tx.ir_builder records, it also adds a call node."""
     kwargs = kwargs or {}
-    if tx.ir_builder.enabled:
-        return tx.ir_builder.call(tx, fn, args, kwargs)
-    # Only the call itself, with no node to make. Dynamo with the cache off runs
-    # this for each step of a slot, so it is short.
     values = [a.a.unbox() if type(a) is Unboxed else a for a in args]
-    if kwargs:
-        kwargs = {
-            k: a.a.unbox() if type(a) is Unboxed else a for k, a in kwargs.items()
-        }
-    if type(fn) is _Function:
-        result = fn(*values, **kwargs)
-    else:
-        try:
-            result = fn(*values, **kwargs)
-        except TorchDynamoException:
-            # A dict function runs the __eq__ of its keys, which can raise.
+    kw = {k: a.a.unbox() if type(a) is Unboxed else a for k, a in kwargs.items()}
+    try:
+        if tx.ir_builder.enabled:
+            # The graph has one node for fn, not its steps (the __eq__ of a dict key).
+            with tx.ir_builder.recording_off():
+                result = fn(*values, **kw)
+        else:
+            result = fn(*values, **kw)
+    except Exception as e:
+        if tx.ir_builder.enabled:
+            tx.ir_builder.record_call(tx, fn, args, kwargs, None, None, True)
+        # A dict function runs the __eq__ of its keys, which can raise.
+        if (
+            type(fn) is _Function
+            or fn is variables.hashable.HashableTracker
+            or isinstance(e, TorchDynamoException)
+        ):
             raise
-        except Exception as e:
-            if fn is variables.hashable.HashableTracker:
-                raise
-            raise_observed_exception(type(e), tx, args=exception_args(e))
-    if type(result) in VALUES:
-        return variables.VariableTracker.build(tx, result)
-    return result
+        raise_observed_exception(type(e), tx, args=exception_args(e))
+    out = variables.VariableTracker.build(tx, result) if box else result
+    if tx.ir_builder.enabled:
+        return tx.ir_builder.record_call(tx, fn, args, kwargs, result, out, box)
+    return out
 
 
 def _unboxed(a: Any) -> Any:
@@ -72,12 +74,34 @@ def call_native(
     fn: Callable[..., Any],
     args: Sequence[Any],
     kwargs: dict[str, Any] | None = None,
+    box: bool = True,
 ) -> Any:
     """call() for a function of CPython that takes only plain values: each VT in
     args and kwargs is unboxed. For one that stores a VT (the item of
     list.append), use call()."""
     kwargs = {k: _unboxed(a) for k, a in kwargs.items()} if kwargs else None
-    return call(tx, fn, [_unboxed(a) for a in args], kwargs)
+    return call(tx, fn, [_unboxed(a) for a in args], kwargs, box=box)
+
+
+def track_object(tx: InstructionTranslatorBase, obj: Any) -> Any:
+    """obj, a container of VTs that Dynamo made outside ir.call, with a node: a
+    replay makes it again from its values. obj is a list, a dict with str keys or
+    a TupleVariable. If an item has no node (the cells of a closure), neither has
+    obj, and a call that takes it raises."""
+    if not tx.ir_builder.enabled or not obj:
+        return obj
+    is_tuple = type(obj) is variables.TupleVariable
+    if is_tuple:
+        items = obj.items
+    else:
+        items = obj.values() if type(obj) is dict else obj
+    if any(tx.ir_builder.lookup(item) is None for item in items):
+        return obj
+    if is_tuple:
+        return call(tx, leaves.tuple_from_items, items)
+    if type(obj) is dict:
+        return call(tx, leaves.pack_kwargs, [], obj, box=False)
+    return call(tx, leaves.pack_args, items, box=False)
 
 
 def opaque(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -86,9 +110,15 @@ def opaque(fn: Callable[..., Any]) -> Callable[..., Any]:
     positional parameter tx: fn(tx, ...) or a slot, fn(self, tx, ...)."""
     tx_at = fn.__code__.co_varnames[: fn.__code__.co_argcount].index("tx")
 
+    # call() turns recording off too, but a replay runs body with no call().
+    @functools.wraps(fn)
+    def body(*args: Any, **kwargs: Any) -> Any:
+        with args[tx_at].ir_builder.recording_off():
+            return fn(*args, **kwargs)
+
     @functools.wraps(fn)
     def run(*args: Any, **kwargs: Any) -> Any:
-        return call(args[tx_at], fn, list(args), kwargs)
+        return call(args[tx_at], body, list(args), kwargs)
 
     return run
 
