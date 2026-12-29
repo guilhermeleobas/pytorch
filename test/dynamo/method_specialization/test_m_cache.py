@@ -34,8 +34,8 @@ def _getitem(tx, t, i):
 
 
 def _first_plus_one(tx, t):
-    item = getitem(tx, t, tx.ir_builder.literal(const(0)))
-    one = tx.ir_builder.literal(const(1))
+    item = getitem(tx, t, tx.ir_builder.register_const(const(0)))
+    one = tx.ir_builder.register_const(const(1))
     return ir.call(tx, int.__add__, [ir.unbox(item), ir.unbox(one)])
 
 
@@ -93,10 +93,10 @@ v0 = input(stack[0])
 v1 = const(0)
 v2 = call(_item, tx, v0, v1)
      guard_is_not(v2, None)
+v3 = const(1)
      guard_type(v2, int)
-v3 = unbox(v2)
-v4 = const(1)
-v5 = call(int.__add__, v3, v4)
+v4 = unbox(v2)
+v5 = call(int.__add__, v4, v3)
      output(v5)""",
             )
 

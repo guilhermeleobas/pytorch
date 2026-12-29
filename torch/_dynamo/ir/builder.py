@@ -3,7 +3,6 @@ RecordGraph (recordgraph.py) while the instruction runs."""
 
 from __future__ import annotations
 
-import collections
 import types
 from types import NoneType
 from typing import Any, TYPE_CHECKING
@@ -74,12 +73,10 @@ class IRBuilder(cir.BuilderFlags):
         # Record in the frames that the slot inlines too (a user
         # __getattribute__): they share this builder.
         self.inlines = False
-        # The last AttributeError is for a name that the nodes show is missing.
-        self.missing = False
         # The graph is not stored (stop()).
         self.stopped = False
-        # The VTs that are the same for every input value (literal()).
-        self.literals: set[int] = set()
+        # The cells of the inlined frames: nothing outside sees a write to them.
+        self.cells: set[int] = set()
         for i, vt in enumerate(inputs):
             source = getattr(vt, "source", None)
             self.input(source.name if source is not None else f"stack[{i}]", vt)
@@ -172,8 +169,6 @@ class IRBuilder(cir.BuilderFlags):
         if type(a) is Unboxed:
             self.guard_result(a.a)
             return self.unbox(self.source(a.a))
-        if id(a) in self.literals and self.lookup(a) is None:
-            return a
         node = self.source(a)
         if not issubclass(type(a), variables.VariableTracker):
             return node
@@ -190,31 +185,19 @@ class IRBuilder(cir.BuilderFlags):
             self.graph.append(box)
         return box
 
-    def literal(self, vt: VariableTracker) -> VariableTracker:
-        """Mark vt, a constant the code makes with the same value for every
-        input value (the 1 of x + 1), as a literal: its node is a const."""
+    def register_const(self, vt: VariableTracker) -> VariableTracker:
+        """Give a const node to vt, a value the code makes that is the same for
+        every input value (the 1 of x + 1)."""
         if self.enabled:
             vt = _unshared(vt)
-            self.literals.add(id(vt))
-            self.keep.append(vt)
+            if self.lookup(vt) is None:
+                is_primitive = isinstance(vt, variables.ConstantVariable) and (
+                    type(vt.value) in _PRIMITIVES
+                )
+                node = Const(vt.value if is_primitive else vt)
+                self.graph.append(node)
+                self._bind(vt, node)
         return vt
-
-    def all_literals(self, args: list[VariableTracker]) -> bool:
-        return self.inlines and all(id(a) in self.literals for a in args)
-
-    def fold(self, args: list[VariableTracker], out: Any) -> Any:
-        """The result of a compare in an inlined frame: a literal if the args
-        are, since it is then the same for every input value."""
-        return self.literal(out) if self.all_literals(args) else out
-
-    def fold_is(self, args: list[VariableTracker], out: Any) -> Any:
-        """fold() for x is y. The type of x decides x is None."""
-        for x, y in (args, args[::-1]):
-            if self.inlines and id(y) in self.literals and y.is_constant_none():
-                if isinstance(self.lookup(x), Call):
-                    self.guard_result(x)
-                    return self.literal(out)
-        return self.fold(args, out)
 
     def guard_result(self, vt: object) -> None:
         """Guard the Python type of vt, the result of a call: the next slot was
@@ -227,15 +210,18 @@ class IRBuilder(cir.BuilderFlags):
 
     def guard_value(self, vt: VariableTracker) -> None:
         """The code uses the value of vt at compile time (an attribute name)."""
-        if not self.inlines or id(vt) in self.literals:
+        if not self.inlines:
             return
-        if self.lookup(vt) is None:
+        node = self.lookup(vt)
+        if node is None:
             return self.raise_missing(f"a {type(vt).__name__} no call made")
+        if isinstance(node, Const):
+            return
         self.guard(GuardEq, vt, plain(vt))
 
     def branch(self, vt: VariableTracker) -> None:
         """An inlined frame jumps on vt."""
-        if not self.inlines or id(vt) in self.literals:
+        if not self.inlines:
             return
         if isinstance(vt, variables.SymNodeVariable):
             # Dynamo adds an FX node or a guard on the symbolic value.
@@ -243,6 +229,8 @@ class IRBuilder(cir.BuilderFlags):
         node = self.lookup(vt)
         if node is None:
             return self.raise_missing(f"a jump on a {type(vt).__name__}")
+        if isinstance(node, Const):
+            return
         self.guard_result(vt)
         node, value = self.unbox(node), plain(vt)
         if type(value) in (list, tuple, dict):
@@ -259,26 +247,24 @@ class IRBuilder(cir.BuilderFlags):
         if isinstance(node, Node):
             self.graph.append((GuardTrue if value else GuardFalse)(node))
 
+    def new_cell(self, cell: VariableTracker) -> VariableTracker:
+        if self.enabled:
+            self.cells.add(id(cell))
+            self.keep.append(cell)
+        return cell
+
     def effect(self, what: str) -> None:
         """An inlined frame is about to do what has no node."""
         if self.inlines:
             self.raise_missing(what)
 
     def source(self, a: object) -> object:
-        """The node of a. A primitive gets a const node; another value no node
-        made is a literal."""
+        """The node of a. A primitive gets a const node; another value that is
+        not a VT is a literal."""
         node = self.lookup(a)
         if node is not None:
             return node
         self.check_nodes((a,))
-        if issubclass(type(a), variables.SliceVariable) and any(
-            self.lookup(i) is not None
-            for i in a.items  # type: ignore[attr-defined]
-        ):
-            # A slice literal would fix values the graph computes.
-            raise_missing("Dynamo IR: a slice of values with nodes")
-        # A literal: its value.
-        a = plain(a)
         if type(a) in _PRIMITIVES or _is_exception_type(a):
             node = Const(a)
             self.graph.append(node)
@@ -292,7 +278,7 @@ class IRBuilder(cir.BuilderFlags):
         if out is not None and type(out) not in _PRIMITIVES:
             out = _unshared(out)
             first = self._alias(out)
-            if first is not None:
+            if first is not None and not isinstance(first, Const):
                 # Two calls gave the same object: replay checks that they do.
                 self.graph.append(node)
                 self._bind_alias(out, node, first)
@@ -302,14 +288,11 @@ class IRBuilder(cir.BuilderFlags):
         return out
 
     def check_nodes(self, inputs: Sequence[object]) -> None:
-        """Each VT that a call takes has a node or is a literal. If not, code with
-        no node made it, and nothing checks its type."""
+        """Each VT that a call takes has a node. If not, code with no node made
+        it, and nothing checks its type."""
         for vt in inputs:
-            if (
-                issubclass(type(vt), variables.VariableTracker)
-                and self.lookup(vt) is None
-                and id(vt) not in self.literals
-            ):
+            is_vt = issubclass(type(vt), variables.VariableTracker)
+            if is_vt and self.lookup(vt) is None:
                 raise_missing(f"a {type(vt).__name__} no call made")
 
     def guard_class(self, vt: VariableTracker) -> None:
@@ -357,12 +340,12 @@ class IRBuilder(cir.BuilderFlags):
                 mapping[node] = self._boxed(mapping[node.x])
             elif isinstance(node, Output):
                 target = mapping.get(node.x)  # type: ignore[arg-type]
-                # An out that is an input (a.me is a): the input's node is not
-                # the result for other values.
+                # An out that is an input (a.me is a) or a constant: its node is
+                # not the result for other values.
                 if out is None or not isinstance(target, Node):
                     continue
                 first = self._alias(out)
-                if isinstance(first, (Input, NoneType)):
+                if isinstance(first, (Const, Input, NoneType)):
                     out = _unshared(out)
                     self._bind(out, target)
                 elif first is not target:
@@ -388,18 +371,14 @@ class IRBuilder(cir.BuilderFlags):
         fn: Callable[..., Any],
         args: Sequence[object],
         kwargs: dict[str, object],
-        writes: bool = False,
     ) -> Any:
         """ir.call: run the leaf fn on args and record it. It can give a VT or
-        None, and a Dynamo leaf raises its own exceptions. writes: fn writes to
-        a VT and reports it to SideEffects."""
+        None, and a Dynamo leaf raises its own exceptions."""
         args, names = (*args, *kwargs.values()), tuple(kwargs)
         node = None
         if self.enabled:
             node_args = [TX if a is tx else self.operand(a) for a in args]
             node = Call(fn, *node_args, names=names)
-        if writes:
-            self.effect(f"a write by {fn.__qualname__}")
         values = [_argument(a) for a in args]
         try:
             result = leaf(fn, None, names)(tx, *values)
@@ -417,7 +396,7 @@ class IRBuilder(cir.BuilderFlags):
         if node is not None and _returns_none(fn):
             self._append(node, None)
             return None
-        finds = isinstance(fn, types.FunctionType) or fn is dict.get
+        finds = isinstance(fn, types.FunctionType)
         if node is not None and result is None and finds:
             # fn found nothing (a dict of VTs has no None): the slot goes another
             # way.
@@ -425,7 +404,8 @@ class IRBuilder(cir.BuilderFlags):
             self.graph.append(GuardIs(node, None))
             return None
         is_vt = issubclass(type(result), variables.VariableTracker)
-        out = as_result(fn, result)
+        is_value = type(result) in VALUES
+        out = variables.VariableTracker.build(tx, result) if is_value else result
         if node is None or result is NotImplemented:
             return out
         node.boxed = is_vt
@@ -440,7 +420,7 @@ class IRBuilder(cir.BuilderFlags):
         # A guard on constants only (values the trace did not make) is not a
         # decision on the input.
         nodes = [self.lookup(a) for a in args]
-        if all(n is None for n in nodes):
+        if all(n is None or isinstance(n, Const) for n in nodes):
             return
         # The value a guard checks against is fixed at compile time: it is a
         # literal, not a const node.
@@ -466,8 +446,6 @@ class IRBuilder(cir.BuilderFlags):
 
     def output(self, vt: VariableTracker) -> None:
         node = self.lookup(vt)
-        if node is None and id(vt) in self.literals:
-            node = self.source(vt)
         self.graph.append(Output(node if node is not None else vt))
 
 
@@ -525,24 +503,8 @@ def _returns_none(fn: Any) -> bool:
     ) in (None, "None")
 
 
-VALUES = frozenset((bool, int, float, complex, str, bytes))
-
-
-def as_result(fn: Any, result: Any) -> Any:
-    """What ir.call gives for the result of fn: a VT, or a storage (the items of
-    a list, a slice, a hashed key) that is the operand of another call. None is no
-    result for a Dynamo leaf."""
-    if issubclass(type(result), variables.VariableTracker):
-        return result
-    if fn is variables.hashable.HashableTracker or (result is None and fn is dict.get):
-        return result
-    if type(result) in (list, slice, dict, collections.OrderedDict):
-        return result
-    if type(result) is tuple and getattr(fn, "__objclass__", None) is tuple:
-        return result
-    if isinstance(fn, types.FunctionType) and type(result) not in VALUES:
-        return result
-    return variables.ConstantVariable.create(result)
+# ir.call gives a VT for a result of these types, and any other result as it is.
+VALUES = frozenset((bool, int, float, complex, str, bytes, type(NotImplemented)))
 
 
 def exception_args(e: Exception) -> list[Any]:
@@ -584,7 +546,6 @@ def record(
     except MissingNodes:
         raise
     except BaseException as e:
-        outer.missing = tx.ir_builder.missing
         graph.append(Raise(type(e)))
         raise
     finally:

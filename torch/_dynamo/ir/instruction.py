@@ -137,11 +137,13 @@ def _box(tx: Any, value: Any) -> Any:
 
 
 class Const(Node):
-    """A primitive or an exception type used as an operand. They are not
-    tracked by identity, so each use is a new Const."""
+    """A primitive, an exception type or a VT that is the same for every input
+    value."""
 
     def __init__(self, value: Any) -> None:
         self.value = value
+        # issubclass: isinstance would realize a lazy VT.
+        self.boxed = issubclass(type(value), variables.VariableTracker)
 
     def format(self, names: dict[Node, str]) -> str:
         return f"const({format_literal(self.value)})"

@@ -69,7 +69,6 @@ from ..guards import (
     is_portable_function_guard,
     strip_local_scope,
 )
-from ..ir import ir, leaves
 from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
@@ -254,25 +253,6 @@ if TYPE_CHECKING:
     from torch._dynamo.codegen import PyCodegen
     from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
-
-# The names that UnspecializedNNModuleVariable.tp_getattro_impl models itself,
-# which a graph of the generic lookup would skip.
-_NN_MODULE_NAMES = frozenset(
-    (
-        "_backward_hooks",
-        "_backward_pre_hooks",
-        "_forward_hooks",
-        "_forward_hooks_with_kwargs",
-        "_forward_pre_hooks",
-        "_forward_pre_hooks_with_kwargs",
-        "buffers",
-        "modules",
-        "named_buffers",
-        "named_modules",
-        "named_parameters",
-        "parameters",
-    )
-)
 
 _STANDARD_SETATTRS: tuple[Any, ...] = (object.__setattr__, BaseException.__setattr__)
 _STANDARD_DELATTRS: tuple[Any, ...] = (object.__delattr__, BaseException.__delattr__)
@@ -4286,7 +4266,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         if name in instance_dict:
             subobj = instance_dict[name]
             source = self.maybe_wrap_nn_module_source_for_instance(tx, name, source)
-            return VariableTracker.build(tx, instance_dict[name], source)
+            return VariableTracker.build(tx, subobj, source)
 
         return None
 

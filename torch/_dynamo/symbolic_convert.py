@@ -2338,14 +2338,14 @@ class InstructionTranslatorBase(
         i = inst.arg
         if i is None:
             vt = ConstantVariable.create(value=inst.argval)
-            return self.ir_builder.literal(vt)  # type: ignore[return-value]
+            return self.ir_builder.register_const(vt)  # type: ignore[return-value]
         val = self._constants_cache[i]
         if not val:
             self._constants_cache[i] = ConstantVariable.create(value=inst.argval)  # type: ignore[call-overload]
             val = self._constants_cache[i]
         if val is None:
             raise AssertionError("expected val is not None to be true")
-        return self.ir_builder.literal(val)
+        return self.ir_builder.register_const(val)
 
     def LOAD_CONST(self, inst: Instruction) -> None:
         self.push(self._load_const(inst))
@@ -3169,9 +3169,7 @@ class InstructionTranslatorBase(
         if inst.argval == "exception match":
             self.CHECK_EXC_MATCH(inst)
         else:
-            args = self.popn(2)
-            result = compare_op_handlers[inst.argval](self, args, {})
-            self.push(self.ir_builder.fold(args, result))
+            self.push(compare_op_handlers[inst.argval](self, self.popn(2), {}))
 
     def GET_ITER(self, inst: Instruction) -> None:
         # This is intentionally different from cpython 3.15+.  Cpython creates virtual iterators for certain types
@@ -4887,7 +4885,7 @@ class InstructionTranslatorBase(
                     "expected isinstance(self.symbolic_locals[inst.argval], NullVariable) to be true"
                 )
             cell = self.output.side_effects.track_cell_new()
-            self.symbolic_locals[inst.argval] = self.ir_builder.literal(cell)
+            self.symbolic_locals[inst.argval] = self.ir_builder.new_cell(cell)
         else:
             self.append_prefix_inst(inst)
 
@@ -6486,7 +6484,7 @@ class InliningInstructionTranslator(InstructionTranslatorBase):
                 if self.ir_builder.inlines and module.startswith(_POLYFILLS):
                     # The globals of a polyfill do not change. realize: a handler
                     # gets the VT inside a lazy one.
-                    vt = self.ir_builder.literal(vt.realize())
+                    vt = self.ir_builder.register_const(vt.realize())
                 self.push(vt)
 
     def STORE_GLOBAL(self, inst: Instruction) -> None:

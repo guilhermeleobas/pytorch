@@ -1040,7 +1040,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             self._items_for_write(tx, removes=True).clear()
             return ConstantVariable.create(None)
         ir.call(tx, leaves.record_write, [tx, self, True])
-        return ir.call_native(tx, type(self.unbox()).clear, [self])
+        ir.call_native(tx, type(self.unbox()).clear, [self])
+        return ir.const(tx, None)
 
     def dict_update(
         self,
@@ -1068,7 +1069,8 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
             ir.call(tx, _guard_incoming, [tx, other, self])
             ir.call(tx, leaves.record_write, [tx, self])
             update = type(self.unbox()).update
-            return ir.call_native(tx, update, [self, other])
+            ir.call_native(tx, update, [self, other])
+            return ir.const(tx, None)
         items = self._items_for_write(tx)
         if args:
             other = args[0]
@@ -1252,9 +1254,11 @@ class ConstDictVariable(VariableTracker):  # noqa: RVT001
         # value=None signals delete (CPython NULL sentinel).
         if value is not None:
             ir.call(tx, leaves.record_write, [tx, self])
-            return ir.call(tx, operator.setitem, [ir.unbox(self), hkey, value])
+            ir.call(tx, operator.setitem, [ir.unbox(self), hkey, value])
+            return ir.const(tx, None)
         ir.call(tx, leaves.record_write, [tx, self, True])
-        return ir.call(tx, operator.delitem, [ir.unbox(self), hkey])
+        ir.call(tx, operator.delitem, [ir.unbox(self), hkey])
+        return ir.const(tx, None)
 
     def mp_length_impl(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         """Mapping length for dict objects."""
@@ -1938,7 +1942,7 @@ class DictViewSetSlots(VariableTracker):
         op_vt = SourcelessBuilder.create(tx, cmp_name_to_op_mapping[op])
         return SourcelessBuilder.create(
             tx, polyfills.dictview_richcompare
-        ).call_function(tx, [tx.ir_builder.literal(op_vt), self, other], {})
+        ).call_function(tx, [tx.ir_builder.register_const(op_vt), self, other], {})
 
 
 class DictKeysVariable(DictViewSetSlots, BaseDictViewVariable):

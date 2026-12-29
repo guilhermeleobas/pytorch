@@ -13,8 +13,7 @@ from typing import Any, TYPE_CHECKING
 
 from .. import variables
 from ..exc import raise_observed_exception, TorchDynamoException
-from . import leaves
-from .builder import as_result, exception_args, plain, VALUES
+from .builder import exception_args, plain, VALUES
 from .node import Unboxed
 
 
@@ -38,7 +37,7 @@ def call(
     """fn(*args, **kwargs). While tx.ir_builder records, it also adds a call node."""
     kwargs = kwargs or {}
     if tx.ir_builder.enabled:
-        return tx.ir_builder.call(tx, fn, args, kwargs, writes=fn in leaves.WRITES)
+        return tx.ir_builder.call(tx, fn, args, kwargs)
     # Only the call itself, with no node to make. Dynamo with the cache off runs
     # this for each step of a slot, so it is short.
     values = [a.a.unbox() if type(a) is Unboxed else a for a in args]
@@ -48,8 +47,6 @@ def call(
         }
     if type(fn) is _Function:
         result = fn(*values, **kwargs)
-        if type(result) not in VALUES:
-            return result
     else:
         try:
             result = fn(*values, **kwargs)
@@ -60,9 +57,9 @@ def call(
             if fn is variables.hashable.HashableTracker:
                 raise
             raise_observed_exception(type(e), tx, args=exception_args(e))
-        if type(result) not in VALUES:
-            return as_result(fn, result)
-    return variables.ConstantVariable.create(result)
+    if type(result) in VALUES:
+        return variables.VariableTracker.build(tx, result)
+    return result
 
 
 def _unboxed(a: Any) -> Any:
@@ -136,4 +133,4 @@ def is_false(tx: InstructionTranslatorBase, vt: Any) -> bool:
 
 def const(tx: InstructionTranslatorBase, value: Any) -> Any:
     """The VT of a value that the slot gives for every input (None)."""
-    return tx.ir_builder.literal(variables.ConstantVariable.create(value))
+    return tx.ir_builder.register_const(variables.ConstantVariable.create(value))

@@ -214,7 +214,9 @@ Py_TPFLAGS_HEAPTYPE = 1 << 9
 
 
 def type_has_instance_dict(obj_type: type) -> bool:
-    """Whether _PyObject_GetDictPtr finds a __dict__ slot on instances.
+    """Whether _PyObject_GetDictPtr finds a __dict__ slot on instances. The
+    flag alone is not enough: Exception subclasses, functions and modules keep
+    their __dict__ at tp_dictoffset.
 
     https://github.com/python/cpython/blob/v3.13.0/Objects/object.c#L1417-L1433
     """
@@ -2960,42 +2962,7 @@ def object_generic_getattr(
     )
 
 
-def has_generic_getattro(obj: VariableTracker) -> bool:
-    """obj is a user object, of a VT class whose tp_getattro_impl records IR
-    nodes, or says what it cannot record."""
-    return type(obj).tp_getattro_impl in (
-        variables.UserDefinedObjectVariable.tp_getattro_impl,
-        variables.UnspecializedNNModuleVariable.tp_getattro_impl,
-    )
-
-
-def _getattr_dispatch(
-    tx: "InstructionTranslatorBase", obj: VariableTracker, name: str
-) -> VariableTracker:
-    # tp_getset/tp_members are data descriptors: resolve ahead of the VT's
-    # tp_getattro so a tp_getattro_impl override need not repeat the consult.
-    getset = obj.lookup_tp_getset_member(name)
-    if getset is not None and getset.getter is not None:
-        if has_generic_getattro(obj):
-            tx.ir_builder.raise_missing("a getset of the VT")
-        result = getset.getter(obj, tx)
-        if result is not None:
-            return result
-
-    # Core dispatch: call the VT's tp_getattro_impl (tp_getattro).
-    try:
-        return obj.tp_getattro_impl(tx, name)
-    except AsPythonConstantNotImplementedError:
-        raise
-    except NotImplementedError:
-        source = obj.source and AttrSource(obj.source, name)
-        return variables.GetAttrVariable(obj, name, source=source)
-
-
-_user_object_getattr = cache.m_cached(_getattr_dispatch)
-
-
-def generic_getattr(
+def _generic_getattr(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
     name: str,
@@ -3035,11 +3002,43 @@ def generic_getattr(
         if not generic_hasattr_str(tx, obj, name):
             return default  # type: ignore[return-value]
 
-    if has_generic_getattro(obj):
+    # tp_getset/tp_members are data descriptors: resolve ahead of the VT's
+    # tp_getattro so a tp_getattro_impl override need not repeat the consult.
+    getset = obj.lookup_tp_getset_member(name)
+    if getset is not None and getset.getter is not None:
+        result = getset.getter(obj, tx)
+        if result is not None:
+            return result
+
+    # Core dispatch: call the VT's tp_getattro_impl (tp_getattro).
+    source = obj.source and AttrSource(obj.source, name)
+    try:
+        return obj.tp_getattro_impl(tx, name)
+    except AsPythonConstantNotImplementedError:
+        raise
+    except NotImplementedError:
+        return variables.GetAttrVariable(obj, name, source=source)
+
+
+_user_object_getattr = ir.opaque(_generic_getattr)
+
+
+def generic_getattr(
+    tx: "InstructionTranslatorBase",
+    obj: VariableTracker,
+    name: str,
+    default: "VariableTracker | object" = _NO_DEFAULT,
+) -> VariableTracker:
+    """_generic_getattr. A read of a user object is one node in the Dynamo IR."""
+    if tx.ir_builder.enabled and isinstance(obj, variables.UserDefinedObjectVariable):
+        if default is not _NO_DEFAULT:
+            if ir.is_false(tx, generic_hasattr(tx, obj, ir.const(tx, name))):
+                return default  # type: ignore[return-value]
         return _user_object_getattr(tx, obj, name)
-    return _getattr_dispatch(tx, obj, name)
+    return _generic_getattr(tx, obj, name, default)
 
 
+@ir.opaque
 def generic_hasattr(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
@@ -3054,9 +3053,7 @@ def generic_hasattr(
             tx, f"attribute name must be string, not '{name.python_type_name()}'"
         )
     attr_name = name.as_python_constant()
-    result = ConstantVariable.create(generic_hasattr_str(tx, obj, attr_name))
-    # The nodes of _user_object_hasattr fix the result.
-    return tx.ir_builder.literal(result) if has_generic_getattro(obj) else result
+    return ConstantVariable.create(generic_hasattr_str(tx, obj, attr_name))
 
 
 def generic_hasattr_str(
@@ -3075,28 +3072,7 @@ def generic_hasattr_str(
             return obj.call_obj_hasattr(tx, name).as_python_constant()
         except NotImplementedError:
             pass
-    elif has_generic_getattro(obj):
-        return _user_object_hasattr(tx, obj, name).as_python_constant()
-    return _hasattr_dispatch(tx, obj, name)
 
-
-@cache.m_cached
-def _user_object_hasattr(
-    tx: "InstructionTranslatorBase", obj: VariableTracker, name: str
-) -> VariableTracker:
-    # The nodes of the read fail when the attribute is missing, and the nodes of
-    # the miss fail when it is found.
-    found = _hasattr_dispatch(tx, obj, name)
-    if not found and not tx.ir_builder.missing:
-        # Traced code raised it.
-        tx.ir_builder.stop()
-    tx.ir_builder.missing = False
-    return tx.ir_builder.literal(ConstantVariable.create(found))
-
-
-def _hasattr_dispatch(
-    tx: "InstructionTranslatorBase", obj: VariableTracker, name: str
-) -> bool:
     try:
         # generic_getattr, not tp_getattro_impl, so pending in-frame stores
         # and tp_getset/tp_members resolve the same way getattr() sees them.

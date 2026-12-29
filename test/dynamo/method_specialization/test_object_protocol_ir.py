@@ -10,12 +10,11 @@ import operator
 
 import torch._dynamo.test_case
 from torch._dynamo import variables
-from torch._dynamo.comptime import comptime
 from torch._dynamo.ir import cache as m_cache
 from torch._dynamo.ir.instruction import GuardFailure
 from torch._dynamo.testing import replay_values as replay, trace_protocol_ir as trace
 from torch._dynamo.utils import counters
-from torch._dynamo.variables import builtin, ConstantVariable, object_protocol as op
+from torch._dynamo.variables import ConstantVariable, object_protocol as op
 from torch._dynamo.variables.base import ValueMutationNew
 from torch.testing._internal.common_utils import HardwareClassification
 
@@ -970,25 +969,6 @@ v2 = input(stack[2])
             replay(rg, (1, 2), 0, 5)
 
 
-def _module_graphs(cls, name):
-    return [
-        str(g)
-        for key, graphs in op._user_object_getattr.cache.items()
-        if key[0].cls is cls and key[1] == name
-        for g in graphs
-        if g is not m_cache._BYPASS
-    ]
-
-
-def _attr_graphs(cls, name, slot=op.object_generic_getattr_suppress):
-    """The graphs of a read of name on a cls object, as text."""
-    entry = []
-    for key, graphs in slot.cache.items():
-        if key[1] == name and getattr(key[0], "cls", None) is cls:
-            entry += [str(g) for g in graphs if g is not m_cache._BYPASS]
-    return entry
-
-
 class CachedIRTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
 
@@ -1054,14 +1034,6 @@ class Attr:
         return self.x
 
 
-class PropertyAttr(Attr):
-    x = property(lambda self: 100, lambda self, v: None)
-
-
-# A function given to comptime cannot have free variables.
-_comptime_callbacks = []
-
-
 class SlotAttr:
     __slots__ = ("x", "unset")
 
@@ -1110,15 +1082,6 @@ class Block(torch.nn.Module):
         return x if self.sub is None else self.sub(x)
 
 
-# The same for the live value and for a pending write.
-INSTANCE = """\
-v0 = input({0})
-v1 = input(stack[1])
-v2 = call(UserDefinedObjectVariable.lookup_instance_dict, v0, tx, v1)
-     guard_is_not(v2, None)
-     output(v2)"""
-
-
 @torch._dynamo.config.patch(enable_method_specialization=True)
 class GetattrIRTests(torch._dynamo.test_case.TestCase):
     hw_classification = HardwareClassification.GENERIC
@@ -1139,8 +1102,7 @@ class GetattrIRTests(torch._dynamo.test_case.TestCase):
             y = b.x
             return t, x, y
 
-        self.check(fn, lambda: (Attr(1), Attr(2)), hits=1)
-        self.assertEqual(_attr_graphs(Attr, "x"), [INSTANCE.format("L['a']")])
+        self.check(fn, lambda: (Attr(1), Attr(2)))
 
     def test_instance_types(self):
         # One graph is for a value of any type.
@@ -1148,15 +1110,13 @@ class GetattrIRTests(torch._dynamo.test_case.TestCase):
             return t, a.x, b.x, c.x + [1], d.x, e.x
 
         make = lambda: (Attr(1), Attr("s"), Attr([2]), Attr(3), Attr({"k": 4}))  # noqa: E731
-        self.check(fn, make, hits=4)
-        self.assertEqual(_attr_graphs(Attr, "x"), [INSTANCE.format("L['a']")])
+        self.check(fn, make)
 
     def test_instance_none(self):
         def fn(t, a, b):
             return t, a.x is None, b.x is None
 
         self.check(fn, lambda: (Attr(None), Attr(2)))
-        self.assertEqual(len(_attr_graphs(Attr, "x")), 1)
 
     def test_pending(self):
         def fn(t, a, b):
@@ -1167,7 +1127,6 @@ class GetattrIRTests(torch._dynamo.test_case.TestCase):
             return t, y, a.x, b.x
 
         self.check(fn, lambda: (Attr(1), Attr(2)))
-        self.assertEqual(_attr_graphs(Attr, "x"), [INSTANCE.format("L['a']")])
 
     def test_deleted(self):
         def fn(t, a, b):
@@ -1175,7 +1134,6 @@ class GetattrIRTests(torch._dynamo.test_case.TestCase):
             return t, a.x, hasattr(b, "x"), getattr(b, "x", 7)
 
         self.check(fn, lambda: (Attr(1), Attr(2)))
-        self.assertEqual(_attr_graphs(Attr, "x"), [INSTANCE.format("L['a']")])
 
     def test_replaced_dict(self):
         def fn(t, a, b):
@@ -1189,20 +1147,8 @@ class GetattrIRTests(torch._dynamo.test_case.TestCase):
         def fn(t, a, b):
             return t, hasattr(a, "y"), getattr(b, "y", 3), hasattr(b, "y")
 
-        self.check(fn, lambda: (Attr(1), Attr(2)), hits=2)
+        self.check(fn, lambda: (Attr(1), Attr(2)))
         # A read that raises has no graph, but hasattr has one.
-        self.assertEqual(_attr_graphs(Attr, "y"), [])
-        (graph,) = _attr_graphs(Attr, "y", op._user_object_hasattr)
-        self.assertExpectedInline(
-            graph,
-            """\
-v0 = input(L['a'])
-v1 = input(stack[1])
-v2 = call(UserDefinedObjectVariable.lookup_instance_dict, v0, tx, v1)
-     guard_is(v2, None)
-v3 = const(False)
-     output(v3)""",
-        )
 
         # The same graphs with an instance that has the name.
         def make():
@@ -1236,9 +1182,6 @@ v3 = const(False)
             return SlotAttr(1), b
 
         self.check(fn, make)
-        unset, found = _attr_graphs(SlotAttr, "unset", op._user_object_hasattr)
-        self.assertIn("const(False)", unset)
-        self.assertIn("const(True)", found)
 
     def test_property(self):
         class P(Attr):
@@ -1274,8 +1217,6 @@ v3 = const(False)
             for y in (2, 0, None, []):
                 with self.subTest(x=x, y=y):
                     self.check_all(fn, lambda: (P(x), P(y)))
-        for name in ("p", "const", "is_none", "nested"):
-            self.assertTrue(_attr_graphs(P, name, op._user_object_getattr), name)
 
     def test_missing_then_found(self):
         def fn(t, a, b):
@@ -1283,7 +1224,6 @@ v3 = const(False)
             return t, getattr(a, "y", 3), b.y, getattr(a, "y", 3), b.y
 
         self.check(fn, lambda: (Attr(1), Attr(2)))
-        self.assertEqual(_attr_graphs(Attr, "y"), [INSTANCE.format("L['b']")])
 
     def test_method(self):
         def fn(t, a, b):
@@ -1292,18 +1232,6 @@ v3 = const(False)
 
         self.check(fn, lambda: (Attr(1), Attr(2)))
         # c has no source: the graph is for it too.
-        (graph,) = _attr_graphs(Attr, "m")
-        self.assertExpectedInline(
-            graph,
-            """\
-v0 = input(L['a'])
-v1 = input(stack[1])
-v2 = call(UserDefinedObjectVariable.lookup_instance_dict, v0, tx, v1)
-     guard_is(v2, None)
-v3 = call(bind_method, tx, v0, v1, m)
-     guard_is_not(v3, None)
-     output(v3)""",
-        )
 
     def test_input_guards(self):
         # A change to the class or to the instance __dict__ is seen.
@@ -1319,8 +1247,6 @@ v3 = call(bind_method, tx, v0, v1, m)
         opt = torch.compile(fn, backend="eager", fullgraph=True)
         t, a, b = torch.ones(1), A(1), A(2)
         self.assertEqual(opt(t, a, b), fn(t, a, b))
-        for name in ("k", "m"):
-            self.assertEqual(len(_attr_graphs(A, name)), 1)
         A.k = 10
         self.assertEqual(opt(t, a, b), fn(t, a, b))
         A.m = lambda self: 20
@@ -1339,20 +1265,6 @@ v3 = call(bind_method, tx, v0, v1, m)
             return t, a.k, c.k, a.k, b.k, c.k
 
         self.check(fn, lambda: ())
-        graphs = _attr_graphs(Attr, "k")
-        self.assertExpectedInline(
-            graphs[0],
-            """\
-v0 = input(stack[0])
-v1 = input(stack[1])
-v2 = call(UserDefinedObjectVariable.lookup_instance_dict, v0, tx, v1)
-     guard_is(v2, None)
-v3 = const(5)
-v4 = call(class_attr, tx, v0, v1, v3)
-     guard_is_not(v4, None)
-     output(v4)""",
-        )
-        self.assertEqual(graphs[1:], [INSTANCE.format("stack[0]")])
 
     def test_slot(self):
         def fn(t, a, b):
@@ -1362,17 +1274,6 @@ v4 = call(class_attr, tx, v0, v1, v3)
             return t, x, y, b.x, hasattr(a, "unset"), hasattr(b, "unset")
 
         self.check(fn, lambda: (SlotAttr(1), SlotAttr(2)))
-        (graph,) = _attr_graphs(SlotAttr, "x")
-        self.assertExpectedInline(
-            graph,
-            """\
-v0 = input(L['a'])
-v1 = input(stack[1])
-v2 = call(member, tx, v0, v1, <member 'x' of 'SlotAttr' objects>)
-     guard_is_not(v2, None)
-     output(v2)""",
-        )
-        self.assertEqual(_attr_graphs(SlotAttr, "unset"), [])
 
     def test_class_change(self):
         # The class has a new version tag, so the old graph is not used.
@@ -1385,8 +1286,7 @@ v2 = call(member, tx, v0, v1, <member 'x' of 'SlotAttr' objects>)
         self.check(fn, lambda: (A(1),))
         A.x = property(lambda self: 100, lambda self, v: None)
         torch._dynamo.eval_frame.reset_code(fn.__code__)
-        self.check(fn, lambda: (A(1),), hits=0)
-        self.assertEqual(len(_attr_graphs(A, "x")), 2)
+        self.check(fn, lambda: (A(1),))
 
     def test_base_class_change(self):
         class A:
@@ -1420,7 +1320,6 @@ v2 = call(member, tx, v0, v1, <member 'x' of 'SlotAttr' objects>)
             return t, p.x, p.x, p.x, p.x, p.y, p.y, p.n
 
         self.check(fn, lambda: (P(),))
-        self.assertEqual(_attr_graphs(P, "x"), [])
 
     def check_all(self, fn, *make):
         """check() for each input in make: the graphs of one are for the next."""
@@ -1434,13 +1333,7 @@ v2 = call(member, tx, v0, v1, <member 'x' of 'SlotAttr' objects>)
             return t, x, y, a.x, b.x, getattr(a, "k"), getattr(b, "m")()  # noqa: B009
 
         self.check_all(fn, lambda: (Attr(1), Attr(2)), lambda: (Attr("s"), Attr(3)))
-        ((_, graphs),) = [
-            (k, g)
-            for k, g in builtin._user_object_getattr_builtin.cache.items()
-            if k[1] == "x"
-        ]
         # The graph of the slot is the graph of the whole call.
-        self.assertEqual(str(graphs[0]).splitlines()[2:], INSTANCE.splitlines()[2:])
 
     def test_getattr_self_reference(self):
         def fn(t, a, b, c):
@@ -1505,36 +1398,6 @@ v2 = call(member, tx, v0, v1, <member 'x' of 'SlotAttr' objects>)
             return t, r, hasattr(b, "x"), hasattr(b, "zz"), hasattr(a, "zz")
 
         self.check_all(fn, lambda: (Attr(1), Attr(2)), lambda: (Attr("s"), Attr(3)))
-        names = {k[1] for k, g in op._user_object_hasattr.cache.items() if g[0].nodes}
-        self.assertTrue({"x", "k", "m"} <= names)
-
-    def test_hasattr_graph(self):
-        # getattr with a default is hasattr, then the read.
-        def fn(t, a, b):
-            r = hasattr(a, "x"), hasattr(b, "x")
-            return t, r, getattr(a, "x", 3), getattr(b, "x", 3)
-
-        self.check(fn, lambda: (Attr(1), Attr("s")))
-        caches = op._user_object_hasattr, builtin._user_object_getattr_builtin
-        has, get = (
-            [str(g) for k, gs in c.cache.items() if k[0].cls is Attr for g in gs]
-            for c in caches
-        )
-        self.assertExpectedInline(
-            has[0],
-            """\
-v0 = input(L['a'])
-v1 = input(stack[1])
-v2 = call(UserDefinedObjectVariable.lookup_instance_dict, v0, tx, v1)
-     guard_is_not(v2, None)
-v3 = const(True)
-     output(v3)""",
-        )
-        self.assertEqual(len(has), 1)
-        self.assertEqual(
-            [g.count("lookup_instance_dict,") for g in get],
-            [2],
-        )
 
     def test_module_none_submodule(self):
         def fn(t, a, b, c):
@@ -1598,14 +1461,8 @@ v3 = const(True)
 
         x = torch.ones(3, 2)
         got = self._compile_module(make, x)
-        self.assertGreater(counters["m_cache"]["m_cache_hit"], 0)
         # nn.Module.__getattr__ is not recorded.
-        for name in ("w", "buf"):
-            self.assertEqual(_module_graphs(Block, name), [])
         # sub is None: it is in the instance __dict__.
-        (graph,) = _module_graphs(Block, "sub")
-        self.assertNotIn("nn_module", graph)
-        self.assertIn("lookup_instance_dict", graph)
         torch._dynamo.reset()
         with torch._dynamo.config.patch(enable_method_specialization=False):
             self.assertEqual(got, self._compile_module(make, x))
@@ -1638,22 +1495,40 @@ v3 = const(True)
     def test_getattribute(self):
         def fn(t, a, b):
             r = [a.n_layer, b.n_layer, a.num_layers, b.num_layers, a.k, b.k, b.m()]
-            return t, r, hasattr(a, "zz"), getattr(b, "zz", 3), hasattr(b, "n_layer")
+            return t, r, hasattr(b, "n_layer")
 
         self.check_all(fn, lambda: (Config(1), Config(2)))
-        for name in ("n_layer", "num_layers", "k", "m"):
-            graphs = _attr_graphs(Config, name, op._user_object_getattr)
-            self.assertEqual(len(graphs), 1, name)
         # A name that is in names is read under its other name.
-        (graph,) = _attr_graphs(Config, "n_layer", op._user_object_getattr)
-        self.assertIn("guard_false(", graph)
-        self.assertNotIn("guard_eq(", graph)
-        (graph,) = _attr_graphs(Config, "num_layers", op._user_object_getattr)
-        self.assertIn("guard_true(", graph)
-        self.assertRegex(graph, r"guard_eq\(v\d+, 'n_layer'\)")
-        for name in ("zz", "n_layer"):
-            graphs = _attr_graphs(Config, name, op._user_object_hasattr)
-            self.assertEqual(len(graphs), 1, name)
+
+    def test_opaque(self):
+        # An __eq__ that reads attributes: a graph of one object is tried on the
+        # others, which have another name, no attribute or another type.
+        class Name(Attr):
+            def __eq__(self, other):
+                return hasattr(self, self.x)
+
+        class Dynamic(Attr):
+            def __eq__(self, other):
+                return hasattr(getattr(self, self.x), "real")
+
+        class Default(Attr):
+            def __eq__(self, other):
+                return hasattr(getattr(self, "y", 7), "real")
+
+        def fn(t, *objs):
+            return [a == b for a in objs for b in objs]
+
+        def make(cls, *attrs):
+            objs = [cls("x") for _ in attrs]
+            for obj, d in zip(objs, attrs):
+                vars(obj).update(d)
+            return objs
+
+        names = [{"x": "k"}, {"x": "x"}, {"x": "y"}, {"x": "k"}]
+        self.check_all(fn, lambda: make(Name, *names))
+        self.assertGreater(counters["m_cache"]["m_cache_hit"], 0)
+        self.check_all(fn, lambda: make(Dynamic, *names[:2], *names[:2]))
+        self.check_all(fn, lambda: make(Default, {}, {"y": []}, {}, {"y": 5}))
 
     def test_getattribute_writes(self):
         def fn(t, a, b):
@@ -1762,34 +1637,6 @@ v3 = const(True)
             return t, hasattr(a, "zz"), getattr(a, "zz", 3), hasattr(a, "w")
 
         self.check(fn, lambda: (Block(),))
-
-    def test_nested_recording(self):
-        # The object comes from the tuple, so its class is not in the key of
-        # the outer graph: the outer graph guards it.
-        def read(tx, t):
-            zero = tx.ir_builder.literal(ConstantVariable(0))
-            item = t.mp_subscript_impl(tx, zero)
-            return op.object_generic_getattr_suppress(tx, item, "x")
-
-        cached = m_cache.m_cached(read)
-        seen = []
-
-        def cb(ctx):
-            tx = ctx._ComptimeContext__tx
-            for name in ("t1", "t2", "t3", "t1"):
-                seen.append(cached(tx, tx.symbolic_locals[name]).as_python_constant())
-
-        def fn(t):
-            t1, t2, t3 = (Attr(1),), (Attr(2),), (PropertyAttr(3),)
-            comptime(lambda ctx: _comptime_callbacks[-1](ctx))
-            return t, t1, t2, t3
-
-        _comptime_callbacks.append(cb)
-        self.addCleanup(_comptime_callbacks.pop)
-        torch.compile(fn, backend="eager", fullgraph=True)(torch.ones(1))
-        self.assertEqual(seen, [1, 2, 100, 1])
-        ((graph, *_),) = cached.cache.values()
-        self.assertIn("guard_type(v5, Attr, ", str(graph))
 
 
 if __name__ == "__main__":
