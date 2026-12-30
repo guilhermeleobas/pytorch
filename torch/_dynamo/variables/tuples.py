@@ -4,7 +4,7 @@ and tuple iterators in Dynamo.
 """
 
 import operator
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -27,7 +27,13 @@ from ..utils import (
     tracked_repr,
     unpack_iterable,
 )
-from .base import Method, MutationType, ValueMutationNew, VariableTracker
+from .base import (
+    AsPythonConstantNotImplementedError,
+    Method,
+    MutationType,
+    ValueMutationNew,
+    VariableTracker,
+)
 from .constant import ConstantVariable
 from .lists import (
     _seq_index_or_raise,
@@ -137,29 +143,25 @@ def _count_step(
     return ir.call_native(tx, operator.add, [n, _is_item(tx, x, item)])
 
 
-def _all_constants(items: Sequence[VariableTracker], item: VariableTracker) -> bool:
-    return item.is_python_constant() and all(x.is_python_constant() for x in items)
+def _const_call(
+    fn: Callable[[list[Any], Any], Any],
+    items: Sequence[VariableTracker],
+    item: VariableTracker,
+) -> VariableTracker | None:
+    """fn(items, item), or None if one of them is not a constant."""
+    try:
+        value = item.as_python_constant()
+        values = [x.as_python_constant() for x in items]
+    except AsPythonConstantNotImplementedError:
+        return None
+    return ConstantVariable.create(fn(values, value))
 
 
-def _const_contains(
-    items: Sequence[VariableTracker], item: VariableTracker
-) -> VariableTracker:
-    values = [x.as_python_constant() for x in items]
-    return ConstantVariable.create(item.as_python_constant() in values)
-
-
-def _const_index(
-    items: Sequence[VariableTracker], item: VariableTracker
-) -> VariableTracker:
-    values, value = [x.as_python_constant() for x in items], item.as_python_constant()
-    return ConstantVariable.create(values.index(value) if value in values else -1)
-
-
-def _const_count(
-    items: Sequence[VariableTracker], item: VariableTracker
-) -> VariableTracker:
-    values = [x.as_python_constant() for x in items]
-    return ConstantVariable.create(values.count(item.as_python_constant()))
+def _index(values: list[Any], value: Any) -> int:
+    try:
+        return values.index(value)
+    except ValueError:
+        return -1
 
 
 class TupleVariable(VariableTracker):  # noqa: RVT001
@@ -232,9 +234,10 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         self, tx: "InstructionTranslatorBase", item: VariableTracker
     ) -> VariableTracker:
         # tuplecontains: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L367-L377
-        items = ir.unbox(self)
-        if ir.is_true(tx, ir.call(tx, _all_constants, [items, item])):
-            return ir.call(tx, _const_contains, [items, item])
+        args = [operator.contains, ir.unbox(self), item]
+        found = ir.call(tx, _const_call, args, box=False)
+        if found is not None:
+            return found
         return ir.experimental.scan(tx, _contains_step, ir.const(tx, False), self, item)
 
     call_tree_map_branch = _seq_tree_map_branch
@@ -293,10 +296,9 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         # tuple_index: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L596-L626
         if len(args) != 1 or kwargs:
             return self._tuple_index_in_range(tx, args, kwargs)
-        items, item = ir.unbox(self), args[0]
-        if ir.is_true(tx, ir.call(tx, _all_constants, [items, item])):
-            index = ir.call(tx, _const_index, [items, item])
-        else:
+        item = args[0]
+        index = ir.call(tx, _const_call, [_index, ir.unbox(self), item], box=False)
+        if index is None:
             index = ir.experimental.find(tx, _is_item, self, item)
         if ir.is_true(tx, ir.lt(tx, index, 0)):
             msg = self._index_not_found_msg
@@ -320,9 +322,10 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         # tuple_count: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L635-L650
-        items, item = ir.unbox(self), args[0]
-        if ir.is_true(tx, ir.call(tx, _all_constants, [items, item])):
-            return ir.call(tx, _const_count, [items, item])
+        item = args[0]
+        n = ir.call(tx, _const_call, [list.count, ir.unbox(self), item], box=False)
+        if n is not None:
+            return n
         zero = ir.const(tx, 0)
         return ir.experimental.accumulate(tx, _count_step, zero, self, item)
 
