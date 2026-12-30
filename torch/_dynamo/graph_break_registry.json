@@ -3351,14 +3351,6 @@
   "GB0170": [
     {
       "Gb_type": "Data-dependent branching",
-      "Context": "compare of a tuple item gave {equal}",
-      "Explanation": "tuple.index and tuple.count need to know if an item is equal, and the result is a tensor.",
-      "Hints": [
-        "This graph break is fundamental - it is unlikely that Dynamo will ever be able to trace through your code. Consider finding a workaround."
-      ]
-    },
-    {
-      "Gb_type": "Data-dependent branching",
       "Context": "attempted to jump with {value}",
       "Explanation": "\"Detected data-dependent branching (e.g. `if my_tensor.sum() > 0:`). \"             \"Dynamo does not support tracing dynamic control flow.\" + trace_info",
       "Hints": []
@@ -8075,6 +8067,16 @@
       "Hints": [
         "Pass a compile-time constant for the `last` argument.",
         "It may be possible to write Dynamo tracing rules for this code. Please report an issue to PyTorch if you encounter this graph break often and it is causing performance issues."
+      ]
+    }
+  ],
+  "GB9997": [
+    {
+      "Gb_type": "Tuple item compare gave a tensor",
+      "Context": "compare of a tuple item gave {equal}",
+      "Explanation": "tuple.index and tuple.count need to know if an item is equal, and the result is a tensor.",
+      "Hints": [
+        "This graph break is fundamental - it is unlikely that Dynamo will ever be able to trace through your code. Consider finding a workaround."
       ]
     }
   ]

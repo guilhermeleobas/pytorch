@@ -117,7 +117,7 @@ def _is_item(
         return equal
     if equal.is_tensor():
         unimplemented(
-            gb_type="Data-dependent branching",
+            gb_type="Tuple item compare gave a tensor",
             context=f"compare of a tuple item gave {equal}",
             explanation="tuple.index and tuple.count need to know if an item is equal, "
             "and the result is a tensor.",
