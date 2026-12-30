@@ -217,6 +217,21 @@ v5 = scan(index_step, init=v3, xs=v4, v1) {
                     self.assertEqual(opt_f(x, items, item), want)
                     self.assertEqual(log, want_log)
 
+    def test_replay_lazy_alias(self):
+        # item is the real VT of the last item, which the tuple holds as a lazy VT.
+        class Plain:
+            pass
+
+        def f(x, items, item):
+            for _ in range(20):
+                found = item in items
+            return x + 1, found
+
+        items = (Plain(), Plain())
+        opt_f = torch.compile(f, backend="eager", fullgraph=True)
+        self.assertTrue(opt_f(torch.ones(2), items, items[1])[1])
+        self.assertLess(counters["m_cache"]["m_cache_replay_error"], 5)
+
 
 if __name__ == "__main__":
     from torch._dynamo.test_case import run_tests

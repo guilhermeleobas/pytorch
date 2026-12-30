@@ -120,8 +120,9 @@ class IRBuilder(cir.BuilderFlags):
 
     def _bind_alias(self, a: object, node: Node, first: Node) -> None:
         """a, the value of node, is the object of first: use first for it."""
-        if type(a) is variables.LazyVariableTracker:
-            # Two lazy VTs of one object are two objects.
+        lazy = any(n is first for _, n in self.lazy_values)
+        if lazy or type(a) is variables.LazyVariableTracker:
+            # A lazy VT and another VT of one object are two objects.
             same = Call(_same_object, node, first)
             same.has_value = True
             self.graph.append(same)
