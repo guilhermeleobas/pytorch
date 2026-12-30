@@ -1,5 +1,5 @@
-"""The Dynamo IR instructions: input, const, unbox, box, call, the guards,
-output and raise."""
+"""The Dynamo IR instructions: input, const, unbox, box, call, scan, the
+guards, output and raise."""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ class Call(Node):
 
     def remap(self, mapping: dict[Node, Any]) -> Node:
         args = [resolve(a, mapping) for a in self.args]
-        node = Call(self.fn, *args, names=self.names)
+        node = type(self)(self.fn, *args, names=self.names)
         node.boxed, node.has_value = self.boxed, self.has_value
         return node
 
@@ -92,6 +92,34 @@ def leaf(
         return fn(*args, **kwargs)
 
     return run
+
+
+class Scan(Call):
+    """ir.experimental.scan. args: the body, the tx, the first carry, the items and
+    what else the body reads. It is a call of the loop, and prints the graphs of the
+    body, which are those that its @m_cached has so far."""
+
+    _printing: ClassVar[set[Any]] = set()
+
+    def format(self, names: dict[Node, str]) -> str:
+        body: Any = self.args[0]
+        init, xs, *consts = (format_operand(a, names) for a in self.args[2:])
+        args = [format_literal(body), f"init={init}", f"xs={xs}", *consts]
+        text = f"scan({', '.join(args)})"
+        if body in self._printing:
+            # The body has the same loop in it.
+            return text
+        self._printing.add(body)
+        try:
+            lines: list[str] = []
+            for key, graphs in body.cache.items():
+                types = ", ".join(getattr(t, "__name__", repr(t)) for t in key)
+                for graph in filter(None, graphs):
+                    lines.append(f"  ({types}):")
+                    lines += [f"    {line}" for line in str(graph).splitlines()]
+            return "\n".join([f"{text} {{", *lines, "}"])
+        finally:
+            self._printing.remove(body)
 
 
 class Unbox(Node):

@@ -11,6 +11,8 @@ from __future__ import annotations
 import types
 from typing import Any, NoReturn, TYPE_CHECKING
 
+from torch._C._dynamo import ir as cir
+
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -54,7 +56,8 @@ class Node:
 def format_literal(a: object) -> str:
     from ..variables.base import VariableTracker
 
-    if isinstance(a, (type, types.BuiltinFunctionType, types.FunctionType)):
+    functions = (types.BuiltinFunctionType, types.FunctionType, cir.CachedFn)
+    if isinstance(a, (type, *functions)):
         return a.__name__
     if isinstance(a, (types.MethodDescriptorType, types.WrapperDescriptorType)):
         return a.__qualname__

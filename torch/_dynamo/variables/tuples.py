@@ -16,12 +16,11 @@ from torch._subclasses.fake_tensor import maybe_get_fake_constant
 from .. import graph_break_hints
 from ..bytecode_transformation import create_build_tuple, create_call_function
 from ..exc import raise_observed_exception, raise_type_error, unimplemented
-from ..ir import ir, leaves
+from ..ir import cache, ir, leaves
 from ..utils import (
     check_positional,
     get_fake_value,
     istype,
-    iter_contains,
     no_keywords,
     set_example_value,
     tracked_repr,
@@ -38,6 +37,8 @@ from .lists import (
     BaseListIteratorVariable,
 )
 from .object_protocol import (
+    generic_is_true,
+    generic_richcompare,
     maybe_get_python_type,
     pyindex_check,
     pynumber_as_ssize_t,
@@ -46,6 +47,7 @@ from .object_protocol import (
     pytuple_checkexact,
     repr_guard,
     type_implements_nb_index,
+    vt_identity_compare,
 )
 
 
@@ -61,6 +63,49 @@ def tuple_new(
     """tuple(iterable), or tuple()."""
     items = unpack_iterable(tx, iterable) if iterable is not None else []
     return leaves.tuple_from_items(*items)
+
+
+def _true_or(equal: VariableTracker, found: VariableTracker) -> VariableTracker:
+    # found can be a tensor.
+    return equal if equal.as_python_constant() else found
+
+
+@cache.m_cached
+def _contains_step(
+    tx: "InstructionTranslatorBase",
+    found: VariableTracker,
+    x: VariableTracker,
+    item: VariableTracker,
+) -> VariableTracker:
+    """found or PyObject_RichCompareBool(x, item, Py_EQ)."""
+    same = ir.call(tx, vt_identity_compare, [x, item], box=False)
+    if same is not None and ir.is_true(tx, same):
+        return ir.experimental.stop(tx, ir.const(tx, True))
+    equal = generic_richcompare(tx, x, item, "__eq__")
+    symbolic = equal.is_tensor() or equal.is_symnode_like()
+    if equal.is_python_constant() or not symbolic:
+        equal = generic_is_true(tx, equal)
+        # Not an if on equal: it would run a user __eq__ again.
+        if not found.is_python_constant():
+            equal, when = ir.call(tx, _true_or, [equal, found]), equal
+            return ir.experimental.stop(tx, equal, when=when)
+        return ir.experimental.stop(tx, equal, when=equal)
+    # The result is an FX node.
+    if found.is_python_constant():
+        return equal
+    fn = VariableTracker.build(tx, operator.or_)
+    return fn.call_function(tx, [equal, found], {})
+
+
+def _all_constants(items: Sequence[VariableTracker], item: VariableTracker) -> bool:
+    return item.is_python_constant() and all(x.is_python_constant() for x in items)
+
+
+def _const_contains(
+    items: Sequence[VariableTracker], item: VariableTracker
+) -> VariableTracker:
+    values = [x.as_python_constant() for x in items]
+    return ConstantVariable.create(item.as_python_constant() in values)
 
 
 class TupleVariable(VariableTracker):  # noqa: RVT001
@@ -129,14 +174,14 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
 
     mp_length_impl = sq_length_impl
 
-    @ir.opaque
     def sq_contains_impl(
         self, tx: "InstructionTranslatorBase", item: VariableTracker
     ) -> VariableTracker:
         # tuplecontains: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L367-L377
-        # TODO(dynamo-team): Replace iter_contains by a proper impl. once we
-        # implement PyObject_RichCompare
-        return iter_contains(self.items, item, tx)
+        items = ir.unbox(self)
+        if ir.is_true(tx, ir.call(tx, _all_constants, [items, item])):
+            return ir.call(tx, _const_contains, [items, item])
+        return ir.experimental.scan(tx, _contains_step, ir.const(tx, False), self, item)
 
     call_tree_map_branch = _seq_tree_map_branch
     call_tree_map_with_path_branch = _seq_tree_map_with_path_branch

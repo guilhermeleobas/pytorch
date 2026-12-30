@@ -15,6 +15,7 @@ from .. import variables
 from ..exc import raise_observed_exception, TorchDynamoException
 from . import leaves
 from .builder import exception_args, plain
+from .instruction import Call
 from .node import Unboxed
 
 
@@ -35,6 +36,7 @@ def call(
     args: list[Any],
     kwargs: dict[str, Any] | None = None,
     box: bool = True,
+    node_type: type[Call] = Call,
 ) -> Any:
     """fn(*args, **kwargs). While tx.ir_builder records, it also adds a call node."""
     kwargs = kwargs or {}
@@ -49,7 +51,7 @@ def call(
             result = fn(*values, **kw)
     except Exception as e:
         if tx.ir_builder.enabled:
-            tx.ir_builder.record_call(tx, fn, args, kwargs, None, None, True)
+            tx.ir_builder.record_call(tx, fn, args, kwargs, None, None, True, node_type)
         # A dict function runs the __eq__ of its keys, which can raise.
         if (
             type(fn) is _Function
@@ -60,7 +62,9 @@ def call(
         raise_observed_exception(type(e), tx, args=exception_args(e))
     out = variables.VariableTracker.build(tx, result) if box else result
     if tx.ir_builder.enabled:
-        return tx.ir_builder.record_call(tx, fn, args, kwargs, result, out, box)
+        return tx.ir_builder.record_call(
+            tx, fn, args, kwargs, result, out, box, node_type
+        )
     return out
 
 
@@ -164,3 +168,7 @@ def is_false(tx: InstructionTranslatorBase, vt: Any) -> bool:
 def const(tx: InstructionTranslatorBase, value: Any) -> Any:
     """The VT of a value that the slot gives for every input (None)."""
     return tx.ir_builder.register_const(variables.ConstantVariable.create(value))
+
+
+# Last: it uses the functions above.
+from . import experimental  # noqa: F401

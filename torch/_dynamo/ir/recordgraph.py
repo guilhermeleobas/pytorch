@@ -10,7 +10,7 @@ and stores, as in the Dynamo IR design doc:
     v4 = call(int.__add__, v2, v3)
          output(v4)
 
-The nodes are in instruction.py: input, const, unbox, box, call, the guards,
+The nodes are in instruction.py: input, const, unbox, box, call, scan, the guards,
 output and raise. A new slot or type adds a Python function to call, not an
 instruction. A node that makes a value is the value; the names v0, v1, ... are
 given only when the graph is printed. A value is tracked by its identity, so a

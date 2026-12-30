@@ -65,7 +65,7 @@ class IRTests(torch._dynamo.test_case.TestCase):
             "GuardIsNot",
             "GuardType",
         }
-        others = {"Input", "Const", "Unbox", "Box", "Call", "Output", "Raise"}
+        others = {"Input", "Const", "Unbox", "Box", "Call", "Scan", "Output", "Raise"}
         self.assertEqual(nodes, guards | others)
 
     def test_call(self):

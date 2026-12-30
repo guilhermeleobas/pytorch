@@ -374,6 +374,7 @@ class IRBuilder(cir.BuilderFlags):
         result: Any,
         out: Any,
         box: bool,
+        node_type: type[Call] = Call,
     ) -> Any:
         """Add the node of a call that ir.call ran. result is what fn gave, and out
         is its VT if it is a plain value. Gives the value to use: a new VT in
@@ -382,7 +383,7 @@ class IRBuilder(cir.BuilderFlags):
         node_args = [TX if a is tx else self.operand(a) for a in args]
         if result is NotImplemented:
             return out
-        node = Call(fn, *node_args, names=names)
+        node = node_type(fn, *node_args, names=names)
         node.boxed = issubclass(type(result), variables.VariableTracker)
         # With no box, the slot tests a result of None itself, and goes another way.
         if not box and result is None:
