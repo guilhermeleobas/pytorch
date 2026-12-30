@@ -4,7 +4,7 @@ and tuple iterators in Dynamo.
 """
 
 import operator
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any, TYPE_CHECKING
 
 import torch
@@ -28,7 +28,6 @@ from ..utils import (
     unpack_iterable,
 )
 from .base import (
-    AsPythonConstantNotImplementedError,
     Method,
     MutationType,
     ValueMutationNew,
@@ -143,27 +142,6 @@ def _count_step(
     return ir.call_native(tx, operator.add, [n, _is_item(tx, x, item)])
 
 
-def _const_call(
-    fn: Callable[[list[Any], Any], Any],
-    items: Sequence[VariableTracker],
-    item: VariableTracker,
-) -> VariableTracker | None:
-    """fn(items, item), or None if one of them is not a constant."""
-    try:
-        value = item.as_python_constant()
-        values = [x.as_python_constant() for x in items]
-    except AsPythonConstantNotImplementedError:
-        return None
-    return ConstantVariable.create(fn(values, value))
-
-
-def _index(values: list[Any], value: Any) -> int:
-    try:
-        return values.index(value)
-    except ValueError:
-        return -1
-
-
 class TupleVariable(VariableTracker):  # noqa: RVT001
     """A tuple. items is a Python tuple of the item VTs."""
 
@@ -234,10 +212,6 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         self, tx: "InstructionTranslatorBase", item: VariableTracker
     ) -> VariableTracker:
         # tuplecontains: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L367-L377
-        args = [operator.contains, ir.unbox(self), item]
-        found = ir.call(tx, _const_call, args, box=False)
-        if found is not None:
-            return found
         return ir.experimental.scan(tx, _contains_step, ir.const(tx, False), self, item)
 
     call_tree_map_branch = _seq_tree_map_branch
@@ -296,10 +270,7 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         # tuple_index: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L596-L626
         if len(args) != 1 or kwargs:
             return self._tuple_index_in_range(tx, args, kwargs)
-        item = args[0]
-        index = ir.call(tx, _const_call, [_index, ir.unbox(self), item], box=False)
-        if index is None:
-            index = ir.experimental.find(tx, _is_item, self, item)
+        index = ir.experimental.find(tx, _is_item, self, args[0])
         if ir.is_true(tx, ir.lt(tx, index, 0)):
             msg = self._index_not_found_msg
             raise_observed_exception(ValueError, tx, args=[msg])
@@ -322,12 +293,8 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
         # tuple_count: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L635-L650
-        item = args[0]
-        n = ir.call(tx, _const_call, [list.count, ir.unbox(self), item], box=False)
-        if n is not None:
-            return n
         zero = ir.const(tx, 0)
-        return ir.experimental.accumulate(tx, _count_step, zero, self, item)
+        return ir.experimental.accumulate(tx, _count_step, zero, self, args[0])
 
     # https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L839-L844
     tp_methods = {
