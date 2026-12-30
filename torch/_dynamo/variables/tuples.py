@@ -20,6 +20,7 @@ from ..ir import cache, ir, leaves
 from ..utils import (
     check_positional,
     get_fake_value,
+    guard_if_dyn,
     istype,
     no_keywords,
     set_example_value,
@@ -65,6 +66,20 @@ def tuple_new(
     return leaves.tuple_from_items(*items)
 
 
+def _item_equal(
+    tx: "InstructionTranslatorBase", x: VariableTracker, item: VariableTracker
+) -> VariableTracker:
+    """PyObject_RichCompareBool(x, item, Py_EQ). It can be a tensor or a SymNode."""
+    same = ir.call(tx, vt_identity_compare, [x, item], box=False)
+    if same is not None and ir.is_true(tx, same):
+        return ir.const(tx, True)
+    equal = generic_richcompare(tx, x, item, "__eq__")
+    symbolic = equal.is_tensor() or equal.is_symnode_like()
+    if symbolic and not equal.is_python_constant():
+        return equal
+    return generic_is_true(tx, equal)
+
+
 def _true_or(equal: VariableTracker, found: VariableTracker) -> VariableTracker:
     # found can be a tensor.
     return equal if equal.as_python_constant() else found
@@ -77,14 +92,9 @@ def _contains_step(
     x: VariableTracker,
     item: VariableTracker,
 ) -> VariableTracker:
-    """found or PyObject_RichCompareBool(x, item, Py_EQ)."""
-    same = ir.call(tx, vt_identity_compare, [x, item], box=False)
-    if same is not None and ir.is_true(tx, same):
-        return ir.experimental.stop(tx, ir.const(tx, True))
-    equal = generic_richcompare(tx, x, item, "__eq__")
-    symbolic = equal.is_tensor() or equal.is_symnode_like()
-    if equal.is_python_constant() or not symbolic:
-        equal = generic_is_true(tx, equal)
+    """found or x == item."""
+    equal = _item_equal(tx, x, item)
+    if equal.is_python_constant():
         # Not an if on equal: it would run a user __eq__ again.
         if not found.is_python_constant():
             equal, when = ir.call(tx, _true_or, [equal, found]), equal
@@ -97,6 +107,36 @@ def _contains_step(
     return fn.call_function(tx, [equal, found], {})
 
 
+@cache.m_cached
+def _is_item(
+    tx: "InstructionTranslatorBase", x: VariableTracker, item: VariableTracker
+) -> VariableTracker:
+    """x == item, as a constant."""
+    equal = _item_equal(tx, x, item)
+    if equal.is_python_constant():
+        return equal
+    if equal.is_tensor():
+        unimplemented(
+            gb_type="Data-dependent branching",
+            context=f"compare of a tuple item gave {equal}",
+            explanation="tuple.index and tuple.count need to know if an item is equal, "
+            "and the result is a tensor.",
+            hints=[*graph_break_hints.FUNDAMENTAL],
+        )
+    # The result is an FX node, and this guards on it.
+    return ConstantVariable.create(bool(guard_if_dyn(equal)))
+
+
+@cache.m_cached
+def _count_step(
+    tx: "InstructionTranslatorBase",
+    n: VariableTracker,
+    x: VariableTracker,
+    item: VariableTracker,
+) -> VariableTracker:
+    return ir.call_native(tx, operator.add, [n, _is_item(tx, x, item)])
+
+
 def _all_constants(items: Sequence[VariableTracker], item: VariableTracker) -> bool:
     return item.is_python_constant() and all(x.is_python_constant() for x in items)
 
@@ -106,6 +146,20 @@ def _const_contains(
 ) -> VariableTracker:
     values = [x.as_python_constant() for x in items]
     return ConstantVariable.create(item.as_python_constant() in values)
+
+
+def _const_index(
+    items: Sequence[VariableTracker], item: VariableTracker
+) -> VariableTracker:
+    values, value = [x.as_python_constant() for x in items], item.as_python_constant()
+    return ConstantVariable.create(values.index(value) if value in values else -1)
+
+
+def _const_count(
+    items: Sequence[VariableTracker], item: VariableTracker
+) -> VariableTracker:
+    values = [x.as_python_constant() for x in items]
+    return ConstantVariable.create(values.count(item.as_python_constant()))
 
 
 class TupleVariable(VariableTracker):  # noqa: RVT001
@@ -230,8 +284,27 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
             raise_observed_exception(type(e), tx, args=list(e.args))
         return self._new_tuple(new_items)
 
-    @ir.opaque
     def tuple_index(
+        self,
+        tx: "InstructionTranslatorBase",
+        args: list[VariableTracker],
+        kwargs: dict[str, VariableTracker],
+    ) -> VariableTracker:
+        # tuple_index: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L596-L626
+        if len(args) != 1 or kwargs:
+            return self._tuple_index_in_range(tx, args, kwargs)
+        items, item = ir.unbox(self), args[0]
+        if ir.is_true(tx, ir.call(tx, _all_constants, [items, item])):
+            index = ir.call(tx, _const_index, [items, item])
+        else:
+            index = ir.experimental.find(tx, _is_item, self, item)
+        if ir.is_true(tx, ir.lt(tx, index, 0)):
+            msg = self._index_not_found_msg
+            raise_observed_exception(ValueError, tx, args=[msg])
+        return index
+
+    @ir.opaque
+    def _tuple_index_in_range(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
@@ -240,18 +313,18 @@ class TupleVariable(VariableTracker):  # noqa: RVT001
         check_positional(tx, "index", len(args), 1, 3)
         return _seq_index_or_raise(self, tx, args, kwargs, self._index_not_found_msg)
 
-    @ir.opaque
     def tuple_count(
         self,
         tx: "InstructionTranslatorBase",
         args: list[VariableTracker],
         kwargs: dict[str, VariableTracker],
     ) -> VariableTracker:
-        return VariableTracker.build(tx, operator.countOf).call_function(
-            tx,
-            [self, args[0]],
-            kwargs,
-        )
+        # tuple_count: https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L635-L650
+        items, item = ir.unbox(self), args[0]
+        if ir.is_true(tx, ir.call(tx, _all_constants, [items, item])):
+            return ir.call(tx, _const_count, [items, item])
+        zero = ir.const(tx, 0)
+        return ir.experimental.accumulate(tx, _count_step, zero, self, item)
 
     # https://github.com/python/cpython/blob/v3.13.0/Objects/tupleobject.c#L839-L844
     tp_methods = {

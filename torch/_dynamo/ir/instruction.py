@@ -1,4 +1,4 @@
-"""The Dynamo IR instructions: input, const, unbox, box, call, scan, the
+"""The Dynamo IR instructions: input, const, unbox, box, call, loop, the
 guards, output and raise."""
 
 from __future__ import annotations
@@ -94,18 +94,17 @@ def leaf(
     return run
 
 
-class Scan(Call):
-    """ir.experimental.scan. args: the body, the tx, the first carry, the items and
-    what else the body reads. It is a call of the loop, and prints the graphs of the
-    body, which are those that its @m_cached has so far."""
+class Loop(Call):
+    """A loop of ir.experimental, which fn runs. args: the body, the tx and what else
+    the body reads; the first carry and the items are keyword arguments. It is a call,
+    and prints the graphs of the body, which are those that its @m_cached has so far."""
 
     _printing: ClassVar[set[Any]] = set()
 
     def format(self, names: dict[Node, str]) -> str:
         body: Any = self.args[0]
-        init, xs, *consts = (format_operand(a, names) for a in self.args[2:])
-        args = [format_literal(body), f"init={init}", f"xs={xs}", *consts]
-        text = f"scan({', '.join(args)})"
+        text = super().format(names).replace(", tx", "", 1).removeprefix("call(_")
+        text = text.replace(", ", "(", 1)
         if body in self._printing:
             # The body has the same loop in it.
             return text

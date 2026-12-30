@@ -1,13 +1,14 @@
 # Owner(s): ["module: dynamo"]
-"""ir.experimental.scan: one recorded graph for each length."""
+"""The loops of ir.experimental: one recorded graph for each length."""
 
+import math
 import operator
 import random
 from unittest import mock
 
 import torch
 import torch._dynamo.test_case
-from torch._dynamo.ir import builder, cache, ir
+from torch._dynamo.ir import builder, cache, ir, leaves
 from torch._dynamo.ir.recordgraph import RecordGraph
 from torch._dynamo.utils import counters
 from torch._dynamo.variables import ConstantVariable, TupleVariable
@@ -78,6 +79,40 @@ def nested_total(tx, items):
     return ir.experimental.scan(tx, total_step, ir.const(tx, 0), items)
 
 
+@cache.m_cached
+def is_equal(tx, x, item):
+    return ir.call_native(tx, same, [x, item])
+
+
+def find(tx, items, item):
+    return ir.experimental.find(tx, is_equal, items, item)
+
+
+def accumulated(tx, items):
+    return ir.experimental.accumulate(tx, add, ir.const(tx, 0), items)
+
+
+@cache.m_cached
+def times(tx, x, n):
+    return ir.call_native(tx, operator.mul, [x, n])
+
+
+def mapped(tx, items, n):
+    return ir.experimental.map(tx, times, items, n)
+
+
+@cache.m_cached
+def gcd_step(tx, carry):
+    a, b = (ir.call_native(tx, tuple.__getitem__, [carry, i]) for i in (0, 1))
+    r = ir.call_native(tx, operator.mod, [a, b])
+    out = ir.call(tx, leaves.tuple_from_items, [b, r])
+    return ir.experimental.stop(tx, out, when=ir.eq(tx, r, 0))
+
+
+def gcd(tx, pair):
+    return ir.experimental.while_loop(tx, gcd_step, pair)
+
+
 # A recording reads the flag to use the graphs of a body.
 @torch._dynamo.config.patch(enable_method_specialization=True)
 class ScanTests(torch._dynamo.test_case.TestCase):
@@ -106,7 +141,7 @@ v1 = input(stack[1])
 v2 = const(0)
 v3 = box(v2)
 v4 = unbox(v0)
-v5 = scan(index_step, init=v3, xs=v4, v1) {
+v5 = scan(index_step, v1, init=v3, xs=v4) {
   (IntConstantVariable, IntConstantVariable, IntConstantVariable):
     v0 = input(stack[0])
     v1 = input(stack[1])
@@ -145,6 +180,40 @@ v5 = scan(index_step, init=v3, xs=v4, v1) {
                 want = item if item in range(n) else n
                 self.assertEqual(out.as_python_constant(), want)
         self.assertEqual(counters["m_cache"]["m_cache_miss"], recorded)
+
+    def test_format_cases(self):
+        items = tup((1, 2))
+        cases = (
+            (find, (items, const(2)), "find(is_equal, v1, xs=v2) {"),
+            (accumulated, (items,), "accumulate(add, init=v2, xs=v3) {"),
+            (mapped, (items, const(2)), "map(times, v1, xs=v2) {"),
+            (gcd, (items,), "while_loop(gcd_step, init=v0) {"),
+        )
+        for body, inputs, want in cases:
+            graph, _ = self.record(body, *inputs)
+            self.assertIn(want, str(graph))
+
+    def test_random_cases(self):
+        rng = random.Random(0)
+        tx = FakeTx()
+        find_, sum_, map_, gcd_ = map(cache.m_cached, (find, accumulated, mapped, gcd))
+        for _ in range(500):
+            values = [rng.choice((0, 1, 2.5, True)) for _ in range(rng.randrange(7))]
+            item = rng.choice((0, 1, 2.5, 7))
+            want = values.index(item) if item in values else -1
+            calls.clear()
+            out = find_(tx, tup(values), const(item))
+            self.assertEqual(out.as_python_constant(), want)
+            # The items after the match are not compared.
+            n = len(values) if want < 0 else want + 1
+            self.assertEqual(calls, [(v, item) for v in values[:n]])
+            self.assertEqual(sum_(tx, tup(values)).as_python_constant(), sum(values))
+            out = map_(tx, tup(values), const(3))
+            self.assertEqual(out.as_python_constant(), tuple(v * 3 for v in values))
+            pair = rng.randrange(1, 99), rng.randrange(1, 99)
+            out = gcd_(tx, tup(pair)).as_python_constant()
+            self.assertEqual(out, (math.gcd(*pair), 0))
+        self.assertGreater(counters["m_cache"]["m_cache_hit"], 6000)
 
     def test_calls(self):
         items, item = tup((1, 7, 3)), const(7)
@@ -216,6 +285,44 @@ v5 = scan(index_step, init=v3, xs=v4, v1) {
                     log.clear()
                     self.assertEqual(opt_f(x, items, item), want)
                     self.assertEqual(log, want_log)
+
+    def test_tuple_index_and_count(self):
+        class Equal:
+            def __init__(self, k):
+                self.k = k
+
+            def __eq__(self, other):
+                return self.k == 2
+
+        class Plain:
+            pass
+
+        def f(x, items, item):
+            try:
+                index = items.index(item)
+            except ValueError as e:
+                index = str(e)
+            return x + 1, index, items.count(item), items[:3].count(item)
+
+        x, nan, plain = torch.ones(2), float("nan"), Plain()
+        items = (1, None, nan, Plain(), plain, True, Equal(0), Equal(2), Equal(1))
+        for enabled in (False, True):
+            with torch._dynamo.config.patch(enable_method_specialization=enabled):
+                for xs in (items, items[:6], items[:3], ()):
+                    for item in (1, nan, float("nan"), "b", plain, Plain(), 3):
+                        torch._dynamo.reset()
+                        opt_f = torch.compile(f, backend="eager", fullgraph=True)
+                        self.assertEqual(opt_f(x, xs, item), f(x, xs, item))
+
+    def test_tuple_index_and_count_symbolic(self):
+        def f(x):
+            sizes = (x.shape[0], 5, x.shape[1])
+            return x + 1, sizes.index(3), sizes.count(3), sizes.count(x.shape[0])
+
+        opt_f = torch.compile(f, backend="eager", fullgraph=True, dynamic=True)
+        for shape in ((2, 3), (3, 3), (4, 3)):
+            x = torch.ones(shape)
+            self.assertEqual(opt_f(x), f(x))
 
     def test_replay_lazy_alias(self):
         # item is the real VT of the last item, which the tuple holds as a lazy VT.
