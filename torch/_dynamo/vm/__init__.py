@@ -38,7 +38,7 @@ def _load() -> Any:
         ConstantVariable,
     )
     from ..variables.hashable import HashableTracker
-    from ..variables.lazy import LazyVariableTracker
+    from ..variables.lazy import LazyConstantVariable, LazyVariableTracker
     from ..variables.lists import ListVariable
     from ..variables.tuples import TupleVariable
     from . import defs, lower
@@ -62,6 +62,7 @@ def _load() -> Any:
         "get_error_on_graph_break": _get_error_on_graph_break,
         "reconstruction_off": GeneratorReconstructionMode.OFF,
         "scope_id": _current_scope_id,
+        "lazy_constant_types": LazyConstantVariable.supported_types,
     }
     table = lower.lower(defs.DEFS, defs.CLASSES, cvm.micro_ops(), cvm.flags())
     cvm.load(table, objects, [dis.opmap[name] for name in defs.SPECULATES])

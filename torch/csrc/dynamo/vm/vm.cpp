@@ -109,7 +109,7 @@ struct Globals {
       *none_vt, *true_vt, *false_vt, *tuple_vt, *list_vt, *mutation_new,
       *hashable_tracker, *attr_source, *vt_build, *speculation_entry,
       *try_get_tracing_context, *get_error_on_graph_break, *reconstruction_off,
-      *scope_id;
+      *scope_id, *lazy_constant_types;
   std::array<uint64_t, 256> taken{};
   std::array<uint64_t, 256> given_back{};
 };
@@ -164,6 +164,7 @@ Globals g;
   _(symbolic_locals)             \
   _(value)                       \
   _(value_type)                  \
+  _(variable_tracker_cache)      \
   _(vt)                          \
   _(with_source_location)
 
@@ -857,6 +858,30 @@ bool push(Vm* self, VmInst& vi, Frame& f, PyObject* val) {
   return PyList_Append(f.stack.p, val) == 0;
 }
 
+// VariableTracker.build(tx, value, source). The hit of
+// LazyVariableTracker.create in the cache of sources is taken here.
+PyObject* build_sourced(PyObject* tx, PyObject* value, PyObject* source) {
+  int constant = PySequence_Contains(
+      g.lazy_constant_types, reinterpret_cast<PyObject*>(Py_TYPE(value)));
+  if (constant < 0) {
+    return nullptr;
+  }
+  if (!constant) {
+    Ref output(getattr(tx, s_output));
+    Ref cache(
+        output ? getattr(output.p, s_variable_tracker_cache) : nullptr);
+    if (!cache) {
+      return nullptr;
+    }
+    PyObject* hit = PyDict_GetItemWithError(cache.p, source);
+    if (hit || PyErr_Occurred()) {
+      return Py_XNewRef(hit);
+    }
+  }
+  PyObject* args[] = {tx, value, source};
+  return PyObject_Vectorcall(g.vt_build, args, 3, nullptr);
+}
+
 bool run_effect(Vm* self, const MicroOp& op, VmInst& vi, Frame& f) {
   const int n = op.n < 0 ? vi.arg : op.n;
   switch (op.op) {
@@ -887,9 +912,7 @@ bool run_effect(Vm* self, const MicroOp& op, VmInst& vi, Frame& f) {
       if (!source) {
         return false;
       }
-      PyObject* build_args[] = {f.tx, f.reg[op.a], source.p};
-      PyObject* vt =
-          PyObject_Vectorcall(g.vt_build, build_args, 3, nullptr);
+      PyObject* vt = build_sourced(f.tx, f.reg[op.a], source.p);
       if (!vt) {
         return false;
       }
@@ -1175,7 +1198,8 @@ PyObject* vm_load(PyObject* /*self*/, PyObject* args) {
       {"try_get_tracing_context", &g.try_get_tracing_context},
       {"get_error_on_graph_break", &g.get_error_on_graph_break},
       {"reconstruction_off", &g.reconstruction_off},
-      {"scope_id", &g.scope_id}};
+      {"scope_id", &g.scope_id},
+      {"lazy_constant_types", &g.lazy_constant_types}};
   for (const auto& [name, slot] : wanted) {
     PyObject* value = PyDict_GetItemString(objects, name);
     if (!value) {
