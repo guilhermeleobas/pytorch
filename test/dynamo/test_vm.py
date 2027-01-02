@@ -286,7 +286,7 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
         def fn(t, t2, o):
             a = t + 1
             b = {a}
-            return t2, b
+            return t2, len(b)
 
         stats = self._same(
             fn, taken=["LOAD_FAST"], inject_BUILD_SET_unimplemented_TESTING_ONLY=True
