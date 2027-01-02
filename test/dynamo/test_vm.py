@@ -382,10 +382,7 @@ def fn(t, t2, o):
 
     def test_user_function_is_none(self):
         def fn(t, t2, o):
-            def g():
-                return t
-
-            a = g
+            a = _module
             return a is None, a is not None
 
         self._same(fn, taken=["IS_OP"])
