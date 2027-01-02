@@ -90,7 +90,7 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
                     results.append(("raise", f"{type(e).__name__}: {e}", call_args))
             stats = cvm.stats()
         guards = [
-            sorted(entry.guard_manager.code_parts.items())
+            entry.guard_manager.code_parts
             for entry in _debug_get_cache_entry_list(fresh)
         ]
         breaks = dict(torch._dynamo.utils.counters["graph_break"])
@@ -133,6 +133,7 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
             return x + 1
 
         with torch._dynamo.config.patch(**config_kwargs):
+            torch._dynamo.reset()
             torch.compile(fn, backend="eager")(torch.ones(1))
         return seen[0]
 
