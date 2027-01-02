@@ -355,7 +355,8 @@ def fn(t, t2, o):
 
         self._same(fn, not_taken=["LOAD_DEREF"])
 
-    def test_local_cell(self):
+    def test_cell_made_in_trace(self):
+        # Making the cell writes it, so its reads stay in Python.
         def fn(t, t2, o):
             a = t
 
@@ -365,7 +366,7 @@ def fn(t, t2, o):
 
             return inner()
 
-        self._same(fn, taken=["LOAD_DEREF"])
+        self._same(fn, not_taken=["LOAD_DEREF"])
 
     def test_speculation_log_is_identical(self):
         logs = []
