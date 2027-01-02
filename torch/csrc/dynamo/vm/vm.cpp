@@ -16,37 +16,37 @@ namespace {
 // (name, kind, signature). Signature letters: d destination register,
 // r register, n number or "arg", a attribute name, c classes, f instruction
 // flag, N the word "argval", b True/False. Guards must precede effects here.
-#define VM_MICRO_OPS(_)          \
-  _(PEEK, 'G', "dn")             \
-  _(TOP_N, 'G', "dn")            \
-  _(LOCAL, 'G', "dN")            \
-  _(REALIZED, 'G', "dr")         \
-  _(GUARD_TYPE, 'G', "rc")       \
-  _(GUARD_INST, 'G', "f")        \
-  _(GUARD_NONE, 'G', "r")        \
-  _(GUARD_NOT_NONE, 'G', "r")    \
-  _(GUARD_LEN, 'G', "rn")        \
-  _(FIELD, 'G', "dra")           \
-  _(ITEM, 'G', "drr")            \
-  _(INT_BINARY, 'G', "drr")      \
-  _(INT_COMPARE, 'G', "drr")     \
-  _(IS, 'G', "drr")              \
-  _(TRUTH, 'G', "dr")            \
-  _(DICT_GET, 'G', "drr")        \
-  _(INSTANCE_ATTR, 'G', "dr")    \
+#define VM_MICRO_OPS(_)             \
+  _(PEEK, 'G', "dn")                \
+  _(TOP_N, 'G', "dn")               \
+  _(LOCAL, 'G', "dN")               \
+  _(REALIZED, 'G', "dr")            \
+  _(GUARD_TYPE, 'G', "rc")          \
+  _(GUARD_INST, 'G', "f")           \
+  _(GUARD_NONE, 'G', "r")           \
+  _(GUARD_NOT_NONE, 'G', "r")       \
+  _(GUARD_LEN, 'G', "rn")           \
+  _(FIELD, 'G', "dra")              \
+  _(ITEM, 'G', "drr")               \
+  _(INT_BINARY, 'G', "drr")         \
+  _(INT_COMPARE, 'G', "drr")        \
+  _(IS, 'G', "drr")                 \
+  _(TRUTH, 'G', "dr")               \
+  _(DICT_GET, 'G', "drr")           \
+  _(INSTANCE_ATTR, 'G', "dr")       \
   _(GUARD_NO_ATTR_WRITES, 'G', "r") \
-  _(GUARD_MUTABLE, 'G', "r")     \
-  _(CONSTANT, 'E', "d")          \
-  _(BUILD_ATTR, 'E', "drr")      \
-  _(CONST, 'E', "dr")            \
-  _(NEW_TUPLE, 'E', "dr")        \
-  _(NEW_LIST, 'E', "dr")         \
-  _(MUTATE, 'E', "r")            \
-  _(LIST_SET, 'E', "rrr")        \
-  _(POP, 'E', "n")               \
-  _(PUSH, 'E', "r")              \
-  _(PUSH_REVERSED, 'E', "r")     \
-  _(STORE_LOCAL, 'E', "Nr")      \
+  _(GUARD_MUTABLE, 'G', "r")        \
+  _(CONSTANT, 'E', "d")             \
+  _(BUILD_ATTR, 'E', "drr")         \
+  _(CONST, 'E', "dr")               \
+  _(NEW_TUPLE, 'E', "dr")           \
+  _(NEW_LIST, 'E', "dr")            \
+  _(MUTATE, 'E', "r")               \
+  _(LIST_SET, 'E', "rrr")           \
+  _(POP, 'E', "n")                  \
+  _(PUSH, 'E', "r")                 \
+  _(PUSH_REVERSED, 'E', "r")        \
+  _(STORE_LOCAL, 'E', "Nr")         \
   _(JUMP_IF, 'E', "rb")
 
 enum Op : uint8_t {
@@ -115,57 +115,57 @@ struct Globals {
 };
 Globals g;
 
-#define VM_STRINGS(_)            \
-  _(_cache)                      \
-  _(_constants_cache)            \
-  _(_current_scope_id)           \
-  _(_failed)                     \
-  _(_load_const)                 \
-  _(_object_has_getattribute)    \
-  _(_source_location_of)         \
-  _(arg)                         \
-  _(argval)                      \
-  _(block_stack)                 \
-  _(co_name)                     \
-  _(co_filename)                 \
-  _(current_instruction)         \
-  _(current_speculation)         \
-  _(enabled)                     \
-  _(entries)                     \
-  _(error_on_graph_break)        \
-  _(exn_tab_entry)               \
-  _(f_code)                      \
-  _(filename)                    \
+#define VM_STRINGS(_)              \
+  _(_cache)                        \
+  _(_constants_cache)              \
+  _(_current_scope_id)             \
+  _(_failed)                       \
+  _(_load_const)                   \
+  _(_object_has_getattribute)      \
+  _(_source_location_of)           \
+  _(arg)                           \
+  _(argval)                        \
+  _(block_stack)                   \
+  _(co_name)                       \
+  _(co_filename)                   \
+  _(current_instruction)           \
+  _(current_speculation)           \
+  _(enabled)                       \
+  _(entries)                       \
+  _(error_on_graph_break)          \
+  _(exn_tab_entry)                 \
+  _(f_code)                        \
+  _(filename)                      \
   _(generator_reconstruction_mode) \
-  _(index)                       \
-  _(instruction_pointer)         \
-  _(instructions)                \
-  _(ir_builder)                  \
-  _(is_non_empty_graph)          \
-  _(jump)                        \
-  _(lineno)                      \
-  _(loc_in_frame)                \
-  _(loc_in_frame_positions)      \
-  _(mutation)                    \
-  _(mutation_type)               \
-  _(opcode)                      \
-  _(opname)                      \
-  _(output)                      \
-  _(positions)                   \
-  _(reconstruction_inputs)       \
-  _(set_name_hint)               \
-  _(should_compile_partial_graph) \
-  _(side_effects)                \
-  _(source_location)             \
-  _(speculation_log)             \
-  _(stack)                       \
-  _(starts_line)                 \
-  _(store_attr_mutations)        \
-  _(symbolic_locals)             \
-  _(value)                       \
-  _(value_type)                  \
-  _(variable_tracker_cache)      \
-  _(vt)                          \
+  _(index)                         \
+  _(instruction_pointer)           \
+  _(instructions)                  \
+  _(ir_builder)                    \
+  _(is_non_empty_graph)            \
+  _(jump)                          \
+  _(lineno)                        \
+  _(loc_in_frame)                  \
+  _(loc_in_frame_positions)        \
+  _(mutation)                      \
+  _(mutation_type)                 \
+  _(opcode)                        \
+  _(opname)                        \
+  _(output)                        \
+  _(positions)                     \
+  _(reconstruction_inputs)         \
+  _(set_name_hint)                 \
+  _(should_compile_partial_graph)  \
+  _(side_effects)                  \
+  _(source_location)               \
+  _(speculation_log)               \
+  _(stack)                         \
+  _(starts_line)                   \
+  _(store_attr_mutations)          \
+  _(symbolic_locals)               \
+  _(value)                         \
+  _(value_type)                    \
+  _(variable_tracker_cache)        \
+  _(vt)                            \
   _(with_source_location)
 
 #define VM_DECLARE(name) PyObject* s_##name = nullptr;
@@ -327,8 +327,7 @@ bool decode(Vm* self, VmInst& vi, Py_ssize_t ip) {
   if (vi.starts_line) {
     Py_XSETREF(
         vi.loc,
-        Py_BuildValue(
-            "OlO", self->filename, vi.starts_line, self->co_name));
+        Py_BuildValue("OlO", self->filename, vi.starts_line, self->co_name));
     if (!vi.loc) {
       return false;
     }
@@ -361,10 +360,8 @@ bool decode(Vm* self, VmInst& vi, Py_ssize_t ip) {
       }
     }
   }
-  if (g.reads_next[vi.opcode] &&
-      ip + 1 < PyList_GET_SIZE(self->instructions)) {
-    Ref next(
-        getattr(PyList_GET_ITEM(self->instructions, ip + 1), s_opname));
+  if (g.reads_next[vi.opcode] && ip + 1 < PyList_GET_SIZE(self->instructions)) {
+    Ref next(getattr(PyList_GET_ITEM(self->instructions, ip + 1), s_opname));
     if (!next) {
       return false;
     }
@@ -418,14 +415,10 @@ int sync_state(Vm* self, Frame& f) {
 }
 
 // The checkpoint of step() (current: it becomes tx.current_speculation) and of
-// break_graph_if_unsupported. 1: done, 0: the entry is not one to pass (failed or diverged), nothing was consumed and
-// Python redoes the instruction, -1: error.
-int checkpoint(
-    Vm* self,
-    Frame& f,
-    PyObject* inst,
-    long line,
-    bool current) {
+// break_graph_if_unsupported. 1: done, 0: the entry is not one to pass (failed
+// or diverged), nothing was consumed and Python redoes the instruction, -1:
+// error.
+int checkpoint(Vm* self, Frame& f, PyObject* inst, long line, bool current) {
   PyObject* log = self->speculation_log;
   Ref entries(getattr(log, s_entries));
   Py_ssize_t index = 0;
@@ -464,8 +457,7 @@ int checkpoint(
     }
   }
   if (!set_ssize(log, s_index, index + 1) ||
-      (current &&
-       PyObject_SetAttr(f.tx, s_current_speculation, entry.p) < 0)) {
+      (current && PyObject_SetAttr(f.tx, s_current_speculation, entry.p) < 0)) {
     return -1;
   }
   return 1;
@@ -803,8 +795,7 @@ int run_guards(const Definition& def, const VmInst& vi, Frame& f) {
       }
       case GUARD_NO_ATTR_WRITES: {
         Ref output(getattr(f.tx, s_output));
-        Ref side_effects(
-            output ? getattr(output.p, s_side_effects) : nullptr);
+        Ref side_effects(output ? getattr(output.p, s_side_effects) : nullptr);
         Ref writes(
             side_effects ? getattr(side_effects.p, s_store_attr_mutations)
                          : nullptr);
@@ -849,8 +840,7 @@ bool push(Vm* self, VmInst& vi, Frame& f, PyObject* val) {
       }
     }
     if (vi.source_location != Py_None) {
-      if (uses_base(
-              val, s_with_source_location, g.base_with_source_location)) {
+      if (uses_base(val, s_with_source_location, g.base_with_source_location)) {
         if (PyObject_SetAttr(val, s_source_location, vi.source_location) < 0) {
           return false;
         }
@@ -874,8 +864,7 @@ PyObject* build_sourced(PyObject* tx, PyObject* value, PyObject* source) {
   }
   if (!constant) {
     Ref output(getattr(tx, s_output));
-    Ref cache(
-        output ? getattr(output.p, s_variable_tracker_cache) : nullptr);
+    Ref cache(output ? getattr(output.p, s_variable_tracker_cache) : nullptr);
     if (!cache) {
       return nullptr;
     }
@@ -929,9 +918,8 @@ bool run_effect(Vm* self, const MicroOp& op, VmInst& vi, Frame& f) {
       PyObject* x = f.reg[op.a];
       PyObject* vt = x == Py_None ? Py_NewRef(g.none_vt)
           : x == Py_True          ? Py_NewRef(g.true_vt)
-          : x == Py_False
-          ? Py_NewRef(g.false_vt)
-          : PyObject_CallOneArg(g.constant_create, x);
+          : x == Py_False         ? Py_NewRef(g.false_vt)
+                                  : PyObject_CallOneArg(g.constant_create, x);
       if (!vt) {
         return false;
       }
@@ -966,8 +954,8 @@ bool run_effect(Vm* self, const MicroOp& op, VmInst& vi, Frame& f) {
       if (!side_effects) {
         return false;
       }
-      return static_cast<bool>(Ref(PyObject_CallMethodOneArg(
-          side_effects.p, s_mutation, f.reg[op.a])));
+      return static_cast<bool>(Ref(
+          PyObject_CallMethodOneArg(side_effects.p, s_mutation, f.reg[op.a])));
     }
     case LIST_SET: {
       PyObject* items = f.reg[op.a];
@@ -1122,8 +1110,7 @@ PyObject* vm_new(PyTypeObject* type, PyObject* args, PyObject* /*kwargs*/) {
         PyExc_TypeError, "Dynamo VM: instructions and block_stack are lists");
     return nullptr;
   }
-  self->insts =
-      new std::vector<VmInst>(PyList_GET_SIZE(self->instructions));
+  self->insts = new std::vector<VmInst>(PyList_GET_SIZE(self->instructions));
   return self_ref.release();
 }
 
@@ -1153,8 +1140,8 @@ PyObject* vm_micro_ops(PyObject* /*self*/, PyObject* /*args*/) {
     return nullptr;
   }
   for (Py_ssize_t i = 0; i < size; i++) {
-    PyObject* item = Py_BuildValue(
-        "(sCs)", kOps[i].name, kOps[i].kind, kOps[i].sig);
+    PyObject* item =
+        Py_BuildValue("(sCs)", kOps[i].name, kOps[i].kind, kOps[i].sig);
     if (!item) {
       return nullptr;
     }
@@ -1182,7 +1169,13 @@ PyObject* vm_flags(PyObject* /*self*/, PyObject* /*args*/) {
 PyObject* vm_load(PyObject* /*self*/, PyObject* args) {
   PyObject *table = nullptr, *objects = nullptr, *speculates = nullptr;
   if (!PyArg_ParseTuple(
-          args, "O!O!O", &PyDict_Type, &table, &PyDict_Type, &objects, &speculates)) {
+          args,
+          "O!O!O",
+          &PyDict_Type,
+          &table,
+          &PyDict_Type,
+          &objects,
+          &speculates)) {
     return nullptr;
   }
   PyObject* lazy_type = nullptr;
@@ -1315,7 +1308,8 @@ PyMethodDef vm_module_methods[] = {
     {"reset_stats", vm_reset_stats, METH_NOARGS, "Zero stats()."},
     {nullptr, nullptr, 0, nullptr}};
 
-PyTypeObject VmType = {PyVarObject_HEAD_INIT(nullptr, 0)};
+PyTypeObject VmType = {PyVarObject_HEAD_INIT(nullptr, 0)
+};
 
 } // namespace
 
@@ -1326,10 +1320,10 @@ PyObject* torch_c_dynamo_vm_init() {
       nullptr,
       -1,
       vm_module_methods};
-#define VM_INTERN(name)                          \
-  s_##name = PyUnicode_InternFromString(#name);  \
-  if (!s_##name) {                               \
-    return nullptr;                              \
+#define VM_INTERN(name)                         \
+  s_##name = PyUnicode_InternFromString(#name); \
+  if (!s_##name) {                              \
+    return nullptr;                             \
   }
   VM_STRINGS(VM_INTERN)
 #undef VM_INTERN
@@ -1350,8 +1344,8 @@ PyObject* torch_c_dynamo_vm_init() {
 #ifdef Py_GIL_DISABLED
   PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED);
 #endif
-  if (PyModule_AddObjectRef(
-          m, "Vm", reinterpret_cast<PyObject*>(&VmType)) < 0) {
+  if (PyModule_AddObjectRef(m, "Vm", reinterpret_cast<PyObject*>(&VmType)) <
+      0) {
     Py_DECREF(m);
     return nullptr;
   }

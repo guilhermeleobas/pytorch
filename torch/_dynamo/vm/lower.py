@@ -102,7 +102,9 @@ def lower(
                 name = dst_name.strip()
                 dst = registers.setdefault(name, len(registers))
                 if dst >= NUM_REGISTERS:
-                    raise AssertionError(f"{where}: more than {NUM_REGISTERS} registers")
+                    raise AssertionError(
+                        f"{where}: more than {NUM_REGISTERS} registers"
+                    )
             a, b, c = regs + [0] * (3 - len(regs))
             ops.append((op, dst, a, b, c, n, lit))
         table.setdefault(dis.opmap[opname], []).append((n_guard, ops))

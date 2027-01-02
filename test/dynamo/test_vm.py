@@ -245,7 +245,8 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
             logs.append(
                 (
                     [(e.instruction_pointer, e.lineno, e.inst.opname) for e in entries],
-                    tx.current_speculation and tx.current_speculation.instruction_pointer,
+                    tx.current_speculation
+                    and tx.current_speculation.instruction_pointer,
                 )
             )
 
@@ -315,7 +316,7 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
             a = t
             b = a
             l = [b]
-            c = l[0]
+            b = l[0]
             raise ValueError("after VM lines")
 
         off = self._compile(fn, _tensors, False)
@@ -415,10 +416,7 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
     def test_unpack_length(self, targets):
         namespace = {}
         exec(
-            "def fn(t, t2, o):\n"
-            "    l = [t, t2, t]\n"
-            f"    {targets} = l\n"
-            "    return a\n",
+            f"def fn(t, t2, o):\n    l = [t, t2, t]\n    {targets} = l\n    return a\n",
             {},
             namespace,
         )
@@ -500,7 +498,7 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
             u = t
             a = o.t
             b = o.t
-            return a is b, a + b, o.none, o.x
+            return a is b, a + b, o.none, o.x, u
 
         self._same(fn, taken=["LOAD_ATTR"])
 
@@ -520,9 +518,7 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
     def test_dict_subscr(self, key):
         namespace = {}
         exec(
-            "def fn(d, t):\n"
-            "    u = t\n"
-            f"    return d[{key}]\n",
+            f"def fn(d, t):\n    u = t\n    return d[{key}]\n",
             {},
             namespace,
         )
