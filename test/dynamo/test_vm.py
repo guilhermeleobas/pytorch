@@ -12,7 +12,11 @@ import torch._dynamo.test_case
 from torch._dynamo.comptime import comptime
 from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.vm import defs, lower
-from torch.testing._internal.common_utils import parametrize, run_tests
+from torch.testing._internal.common_utils import (
+    instantiate_parametrized_tests,
+    parametrize,
+    run_tests,
+)
 
 
 class _Obj:
@@ -56,6 +60,13 @@ def _module():
     return m
 
 
+_seen_vms = []
+
+
+def _probe_vm(ctx):
+    _seen_vms.append(ctx._ComptimeContext__tx._vm)
+
+
 def _tensors():
     return torch.ones(3), torch.zeros(3), _Obj()
 
@@ -69,7 +80,11 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
 
         torch._dynamo.reset()
         fresh = types.FunctionType(
-            fn.__code__.replace(), fn.__globals__, fn.__name__, fn.__defaults__
+            fn.__code__.replace(),
+            fn.__globals__,
+            fn.__name__,
+            fn.__defaults__,
+            fn.__closure__,
         )
         fresh.__kwdefaults__ = fn.__kwdefaults__
         graphs = []
@@ -123,19 +138,15 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
         return stats
 
     def _tx_vm(self, **config_kwargs):
-        seen = []
-
         def fn(x):
-            def probe(ctx):
-                seen.append(ctx._ComptimeContext__tx._vm)
-
-            comptime(probe)
+            comptime(_probe_vm)
             return x + 1
 
+        _seen_vms.clear()
         with torch._dynamo.config.patch(**config_kwargs):
             torch._dynamo.reset()
             torch.compile(fn, backend="eager")(torch.ones(1))
-        return seen[0]
+        return _seen_vms[0]
 
     def test_off_by_default(self):
         self.assertIsNone(self._tx_vm(enable_bytecode_vm=False))
@@ -603,6 +614,9 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
 
         with self.assertRaisesRegex(AssertionError, message):
             lower.lower(text, defs.CLASSES, cvm.micro_ops(), cvm.flags())
+
+
+instantiate_parametrized_tests(BytecodeVMTests)
 
 
 if __name__ == "__main__":
