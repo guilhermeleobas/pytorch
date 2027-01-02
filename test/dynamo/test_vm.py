@@ -236,6 +236,58 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
         exec(src, {"torch": torch}, namespace)
         self._same(namespace["fn"], taken=[opname])
 
+    def test_defined_opcodes_are_not_overridden(self):
+        from torch._C._dynamo import vm as cvm
+        from torch._dynamo.symbolic_convert import InstructionTranslatorBase
+
+        table = lower.lower(defs.DEFS, defs.CLASSES, cvm.micro_ops(), cvm.flags())
+        classes = [InstructionTranslatorBase]
+        for cls in classes:
+            classes += cls.__subclasses__()
+        for cls in classes[1:]:
+            for opcode in table:
+                base = InstructionTranslatorBase.dispatch_table[opcode]
+                self.assertIs(cls.dispatch_table[opcode], base, msg=dis.opname[opcode])
+
+    def test_push_null(self):
+        def fn(t, t2, o):
+            f = torch.neg
+            g = torch.sin
+            return f(t) + g(t2)
+
+        self._same(fn, taken=["PUSH_NULL"])
+
+    def test_copy_swap(self):
+        def fn(t, t2, o):
+            l = [t, t2]
+            l[0] += t2
+            x = 1
+            return l[0], 0 < x < 5, 0 < x < 1
+
+        self._same(fn, taken=["COPY", "SWAP"])
+
+    def test_jumps_unconditional(self):
+        def fn(t, t2, o):
+            x = (t if o is not None else t2) + 1
+            for i in range(3):
+                if i:
+                    continue
+                x = x + 1
+            return x
+
+        self._same(fn, taken=["JUMP_FORWARD", "JUMP_BACKWARD"])
+
+    def test_load_const_without_arg(self):
+        # RETURN_CONST is split into a LOAD_CONST without arg and RETURN_VALUE.
+        def returns_none(l, x):
+            l.append(x)
+
+        def fn(t, t2, o):
+            l = []
+            return returns_none(l, t), l
+
+        self._same(fn, taken=["LOAD_CONST"])
+
     def test_speculation_log_is_identical(self):
         logs = []
 

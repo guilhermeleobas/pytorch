@@ -40,6 +40,7 @@ def _load() -> Any:
     from ..variables.hashable import HashableTracker
     from ..variables.lazy import LazyConstantVariable, LazyVariableTracker
     from ..variables.lists import ListVariable
+    from ..variables.misc import NullVariable
     from ..variables.tuples import TupleVariable
     from . import defs, lower
 
@@ -49,6 +50,7 @@ def _load() -> Any:
         "set_name_hint": VariableTracker.set_name_hint,
         "constant_create": ConstantVariable.create,
         "none_vt": CONSTANT_VARIABLE_NONE,
+        "null_vt": NullVariable,
         "true_vt": CONSTANT_VARIABLE_TRUE,
         "false_vt": CONSTANT_VARIABLE_FALSE,
         "tuple_vt": TupleVariable,

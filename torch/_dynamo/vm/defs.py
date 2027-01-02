@@ -18,6 +18,34 @@ op LOAD_CONST
     v = CONSTANT
     PUSH v
 
+# a LOAD_CONST Dynamo made itself, such as half of a RETURN_CONST
+op LOAD_CONST
+    GUARD_INST no_arg
+    v = ARGVAL
+    r = CONST v
+    PUSH r
+
+op PUSH_NULL
+    r = NEW_NULL
+    PUSH r
+
+op COPY
+    v = STACK arg
+    PUSH v
+
+op SWAP
+    v = STACK arg
+    SWAP_TOP arg
+
+op JUMP_FORWARD
+    JUMP
+
+op JUMP_BACKWARD
+    JUMP
+
+op JUMP_BACKWARD_NO_INTERRUPT
+    JUMP
+
 op POP_TOP
     v = PEEK 0
     POP 1

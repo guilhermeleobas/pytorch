@@ -19,6 +19,8 @@ namespace {
 // flag, N the word "argval", b True/False. Guards must precede effects here.
 #define VM_MICRO_OPS(_)             \
   _(PEEK, 'G', "dn")                \
+  _(STACK, 'G', "dn")               \
+  _(ARGVAL, 'G', "d")               \
   _(TOP_N, 'G', "dn")               \
   _(LOCAL, 'G', "dN")               \
   _(REALIZED, 'G', "dr")            \
@@ -38,6 +40,7 @@ namespace {
   _(GUARD_NO_ATTR_WRITES, 'G', "r") \
   _(GUARD_MUTABLE, 'G', "r")        \
   _(CONSTANT, 'E', "d")             \
+  _(NEW_NULL, 'E', "d")             \
   _(BUILD_ATTR, 'E', "drr")         \
   _(CONST, 'E', "dr")               \
   _(NEW_TUPLE, 'E', "dr")           \
@@ -47,7 +50,9 @@ namespace {
   _(POP, 'E', "n")                  \
   _(PUSH, 'E', "r")                 \
   _(PUSH_REVERSED, 'E', "r")        \
+  _(SWAP_TOP, 'E', "n")             \
   _(STORE_LOCAL, 'E', "Nr")         \
+  _(JUMP, 'E', "")                  \
   _(JUMP_IF, 'E', "rb")
 
 enum Op : uint8_t {
@@ -76,6 +81,7 @@ enum Flag : uint8_t {
   NONZERO_ARG = 8,
   BOOL_NEXT = 16,
   NOT_ASSERT = 32,
+  NO_ARG = 64,
 };
 constexpr const char* kFlags[] = {
     "plain_name",
@@ -83,7 +89,8 @@ constexpr const char* kFlags[] = {
     "no_argval",
     "nonzero_arg",
     "bool_next",
-    "not_assert"};
+    "not_assert",
+    "no_arg"};
 
 constexpr int kNumRegisters = 8;
 
@@ -107,7 +114,7 @@ struct Globals {
   std::array<bool, 256> reads_next{};
   PyTypeObject* lazy_type = nullptr;
   PyObject *base_with_source_location, *base_set_name_hint, *constant_create,
-      *none_vt, *true_vt, *false_vt, *tuple_vt, *list_vt, *mutation_new,
+      *none_vt, *null_vt, *true_vt, *false_vt, *tuple_vt, *list_vt, *mutation_new,
       *hashable_tracker, *attr_source, *vt_build, *speculation_entry,
       *try_get_tracing_context, *get_error_on_graph_break, *reconstruction_off,
       *scope_id, *lazy_constant_types;
@@ -365,9 +372,7 @@ bool decode(Vm* self, VmInst& vi, Py_ssize_t ip) {
   if (vi.argval == Py_None) {
     vi.flags |= NO_ARGVAL;
   }
-  if (vi.arg >= 0) {
-    vi.flags |= HAS_ARG;
-  }
+  vi.flags |= vi.arg >= 0 ? HAS_ARG : NO_ARG;
   if (vi.arg > 0) {
     vi.flags |= NONZERO_ARG;
   }
@@ -656,6 +661,17 @@ int run_guards(const Definition& def, const VmInst& vi, Frame& f) {
         f.set(op.dst, Py_NewRef(PyList_GET_ITEM(f.stack.p, size - 1 - n)));
         break;
       }
+      case STACK: {
+        Py_ssize_t size = PyList_GET_SIZE(f.stack.p);
+        if (n < 1 || n > size) {
+          return 0;
+        }
+        f.set(op.dst, Py_NewRef(PyList_GET_ITEM(f.stack.p, size - n)));
+        break;
+      }
+      case ARGVAL:
+        f.set(op.dst, Py_NewRef(vi.argval));
+        break;
       case TOP_N: {
         Py_ssize_t size = PyList_GET_SIZE(f.stack.p);
         if (n < 0 || n > size) {
@@ -929,6 +945,14 @@ bool run_effect(Vm* self, const MicroOp& op, VmInst& vi, Frame& f) {
       f.set(op.dst, loaded);
       return true;
     }
+    case NEW_NULL: {
+      PyObject* vt = PyObject_CallNoArgs(g.null_vt);
+      if (!vt) {
+        return false;
+      }
+      f.set(op.dst, vt);
+      return true;
+    }
     case BUILD_ATTR: {
       PyObject* args[] = {f.reg[op.b], vi.argval};
       Ref source(PyObject_Vectorcall(g.attr_source, args, 2, nullptr));
@@ -1013,6 +1037,14 @@ bool run_effect(Vm* self, const MicroOp& op, VmInst& vi, Frame& f) {
       }
       return true;
     }
+    case SWAP_TOP: {
+      Py_ssize_t size = PyList_GET_SIZE(f.stack.p);
+      PyObject* top = PyList_GET_ITEM(f.stack.p, size - 1);
+      PyList_SET_ITEM(
+          f.stack.p, size - 1, PyList_GET_ITEM(f.stack.p, size - n));
+      PyList_SET_ITEM(f.stack.p, size - n, top);
+      return true;
+    }
     case STORE_LOCAL: {
       PyObject* x = f.reg[op.a];
       if (!uses_base(x, s_set_name_hint, g.base_set_name_hint)) {
@@ -1023,14 +1055,15 @@ bool run_effect(Vm* self, const MicroOp& op, VmInst& vi, Frame& f) {
       }
       return PyDict_SetItem(f.locals.p, vi.argval, x) == 0;
     }
-    case JUMP_IF: {
+    case JUMP_IF:
       if (f.reg[op.a] != op.lit) {
         return true;
       }
+      [[fallthrough]];
+    case JUMP:
       f.jumped = true;
       return static_cast<bool>(Ref(PyObject_CallMethodOneArg(
           f.tx, s_jump, PyList_GET_ITEM(self->instructions, f.ip))));
-    }
     default:
       PyErr_SetString(PyExc_SystemError, "Dynamo VM: guard used as an effect");
       return false;
@@ -1245,6 +1278,7 @@ PyObject* vm_load(PyObject* /*self*/, PyObject* args) {
       {"set_name_hint", &g.base_set_name_hint},
       {"constant_create", &g.constant_create},
       {"none_vt", &g.none_vt},
+      {"null_vt", &g.null_vt},
       {"true_vt", &g.true_vt},
       {"false_vt", &g.false_vt},
       {"tuple_vt", &g.tuple_vt},
