@@ -14,6 +14,7 @@ from torch._dynamo.comptime import comptime
 from torch._dynamo.eval_frame import _debug_get_cache_entry_list
 from torch._dynamo.vm import defs, lower
 from torch.testing._internal.common_utils import (
+    HardwareClassification,
     instantiate_parametrized_tests,
     parametrize,
     run_tests,
@@ -74,6 +75,8 @@ def _tensors():
 
 @unittest.skipIf(sys.version_info[:2] != (3, 13), "the VM runs on Python 3.13")
 class BytecodeVMTests(torch._dynamo.test_case.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
     def _compile(self, fn, args, vm, **config_kwargs):
         """The results of two calls, the graphs, the guards, the number of graph
         breaks and the VM stats of compiling a fresh copy of fn."""
@@ -184,7 +187,6 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
         def fn(t, t2, o):
             a = t
             b = a
-            5
             c = 3
             return b + c
 
@@ -251,7 +253,8 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
             l = [t, t2]
             a = l[0]
             l[1] = a
-            n = 1 < 2
+            two = 2
+            n = 1 < two
             if n:
                 b = l[1]
             comptime(probe)
@@ -370,7 +373,7 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
         def fn(t, t2, o):
             a = o.x + 1
             b = o.x < 5
-            return t
+            return t, a, b
 
         self._same(fn, not_taken=["BINARY_OP", "COMPARE_OP"])
 
@@ -458,7 +461,7 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
             u = t
             o.x = 11
             a = o.x
-            return a
+            return a, u
 
         self._same(fn, not_taken=["LOAD_ATTR"])
 
@@ -558,10 +561,20 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
                 out.append(t2)
             while one < 3:
                 one = one + 1
-            assert flag
+            if flag:
+                out.append(t)
             return out, one
 
         self._same(fn, taken=["POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE"])
+
+    def test_assert_stays_python(self):
+        namespace = {}
+        exec(
+            "def fn(t, t2, o):\n    flag = True\n    assert flag\n    return t\n",
+            {},
+            namespace,
+        )
+        self._same(namespace["fn"], not_taken=["POP_JUMP_IF_TRUE"])
 
     def test_with_method_specialization(self):
         def fn(t, t2, o):
@@ -583,9 +596,10 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
             a = l[1]
             l[0] = a
             p, q = t, d["k"]
-            if 3 < 5:
+            three = 3
+            if three < 5:
                 b = o.x
-            return p + q
+            return p + q + b
 
         def compile_once():
             torch._dynamo.reset()
