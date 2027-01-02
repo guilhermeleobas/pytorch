@@ -127,8 +127,8 @@ struct Globals {
   std::array<bool, 256> reads_next{};
   PyTypeObject* lazy_type = nullptr;
   PyObject *base_with_source_location, *base_set_name_hint, *constant_create,
-      *none_vt, *null_vt, *cell_type, *global_source,
-      *dict_getitem_source, *true_vt, *false_vt, *tuple_vt, *list_vt, *mutation_new,
+      *none_vt, *null_vt, *cell_type, *global_source, *dict_getitem_source,
+      *true_vt, *false_vt, *tuple_vt, *list_vt, *mutation_new,
       *hashable_tracker, *attr_source, *vt_build, *speculation_entry,
       *try_get_tracing_context, *get_error_on_graph_break, *reconstruction_off,
       *scope_id, *lazy_constant_types;
@@ -727,8 +727,7 @@ int run_guards(const Definition& def, const VmInst& vi, Frame& f) {
         PyObject* cell = PyDict_GetItemWithError(f.locals.p, vi.argval);
         if (cell &&
             PyType_IsSubtype(
-                Py_TYPE(cell),
-                reinterpret_cast<PyTypeObject*>(g.cell_type))) {
+                Py_TYPE(cell), reinterpret_cast<PyTypeObject*>(g.cell_type))) {
           f.set(op.dst, Py_NewRef(cell));
           break;
         }
@@ -1264,7 +1263,8 @@ PyObject* vm_run(PyObject* obj, PyObject* tx) {
     f.ip = PyLong_AsSsize_t(ip.p);
   }
   for (;;) {
-    if (f.ip < 0 || f.ip >= static_cast<Py_ssize_t>(self->decoded->insts.size())) {
+    if (f.ip < 0 ||
+        f.ip >= static_cast<Py_ssize_t>(self->decoded->insts.size())) {
       Py_RETURN_TRUE;
     }
     VmInst& vi = self->decoded->insts[f.ip];
@@ -1330,8 +1330,7 @@ bool share_decoded(Vm* self, PyObject* cache) {
     return false;
   }
   if (hit) {
-    auto* decoded =
-        static_cast<Decoded*>(PyCapsule_GetPointer(hit, kDecoded));
+    auto* decoded = static_cast<Decoded*>(PyCapsule_GetPointer(hit, kDecoded));
     if (!decoded) {
       return false;
     }
@@ -1345,11 +1344,9 @@ bool share_decoded(Vm* self, PyObject* cache) {
   }
   auto decoded = std::make_unique<Decoded>(
       self->instructions, self->filename, self->co_name);
-  self->capsule =
-      PyCapsule_New(decoded.get(), kDecoded, [](PyObject* capsule) {
-        delete static_cast<Decoded*>(
-            PyCapsule_GetPointer(capsule, kDecoded));
-      });
+  self->capsule = PyCapsule_New(decoded.get(), kDecoded, [](PyObject* capsule) {
+    delete static_cast<Decoded*>(PyCapsule_GetPointer(capsule, kDecoded));
+  });
   if (!self->capsule) {
     return false;
   }

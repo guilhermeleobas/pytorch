@@ -241,10 +241,10 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
         from torch._dynamo.symbolic_convert import InstructionTranslatorBase
 
         table = lower.lower(defs.DEFS, defs.CLASSES, cvm.micro_ops(), cvm.flags())
-        classes = [InstructionTranslatorBase]
-        for cls in classes:
-            classes += cls.__subclasses__()
-        for cls in classes[1:]:
+        pending = InstructionTranslatorBase.__subclasses__()
+        while pending:
+            cls = pending.pop()
+            pending += cls.__subclasses__()
             for opcode in table:
                 base = InstructionTranslatorBase.dispatch_table[opcode]
                 self.assertIs(cls.dispatch_table[opcode], base, msg=dis.opname[opcode])
@@ -351,7 +351,7 @@ def fn(t, t2, o):
             x = 2
             del x
             a = t
-            return a + x
+            return a + x  # noqa: F821
 
         self._same(fn, not_taken=["LOAD_DEREF"])
 
@@ -405,7 +405,8 @@ def fn(t, t2, d):
         def fn(t, t2, o):
             d = {1: t}
             l = ["k"]
-            return 1 in d, "k" in l, "k" in "kk"
+            s = "kk"
+            return 1 in d, "k" in l, "k" in s
 
         self._same(fn, not_taken=["CONTAINS_OP"])
 
