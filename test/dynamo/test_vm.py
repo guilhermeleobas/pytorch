@@ -288,6 +288,85 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
 
         self._same(fn, taken=["LOAD_CONST"])
 
+    def _global_fn(self, src, **globals_):
+        namespace = {"torch": torch, **globals_}
+        exec(src, namespace)
+        return namespace["fn"]
+
+    def test_load_builtin(self):
+        def fn(t, t2, o):
+            a = len([t, t2])
+            if isinstance(t, torch.Tensor):
+                a = abs(-a)
+            return a
+
+        self._same(fn, taken=["LOAD_GLOBAL"])
+
+    def test_shadowed_builtin(self):
+        src = "def fn(t, t2, o):\n    u = t\n    return abs(u)\n"
+        fn = self._global_fn(src, abs=torch.neg)
+        self._same(fn, not_taken=["LOAD_GLOBAL"])
+
+    def test_global_written_and_deleted_in_trace(self):
+        src = """
+def fn(t, t2, o):
+    global len
+    len = torch.neg
+    a = len(t)
+    del len
+    u = t2
+    return a, len([u, u])
+"""
+        # Only the read after the delete may take a builtin, and does not, since
+        # the name is still in symbolic_globals.
+        self._same(self._global_fn(src), not_taken=["LOAD_GLOBAL"])
+
+    def test_load_cell(self):
+        x = torch.full((3,), 2.0)
+
+        def fn(t, t2, o):
+            a = t
+            return a + x
+
+        self._same(fn, taken=["LOAD_DEREF"])
+
+    def test_cell_written_in_trace(self):
+        x = 1
+
+        def fn(t, t2, o):
+            nonlocal x
+            x = t
+            a = t2
+            b = x + a
+            x = 1
+            return b
+
+        self._same(fn, not_taken=["LOAD_DEREF"])
+
+    def test_deleted_cell(self):
+        x = 1
+
+        def fn(t, t2, o):
+            nonlocal x
+            x = 2
+            del x
+            a = t
+            return a + x
+
+        self._same(fn, not_taken=["LOAD_DEREF"])
+
+    def test_local_cell(self):
+        def fn(t, t2, o):
+            a = t
+
+            def inner():
+                b = t2
+                return a + b
+
+            return inner()
+
+        self._same(fn, taken=["LOAD_DEREF"])
+
     def test_speculation_log_is_identical(self):
         logs = []
 

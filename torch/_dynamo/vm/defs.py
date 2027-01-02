@@ -46,6 +46,24 @@ op JUMP_BACKWARD
 op JUMP_BACKWARD_NO_INTERRUPT
     JUMP
 
+# a closure variable the trace has not written
+op LOAD_DEREF
+    cell = CELL argval
+    GUARD_NO_ATTR_WRITES cell
+    v = FIELD cell, pre_existing_contents
+    GUARD_TRUTHY v
+    src = FIELD cell, source
+    RECORD_READ src, cell_contents
+    PUSH v
+
+# a callable builtin, with the NULL of a call if arg is odd
+op LOAD_GLOBAL
+    val = BUILTIN argval
+    src = BUILTIN_SOURCE argval
+    r = BUILD val, src
+    PUSH r
+    PUSH_NULL_IF odd_arg
+
 op POP_TOP
     v = PEEK 0
     POP 1

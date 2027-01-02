@@ -21,6 +21,9 @@ namespace {
   _(PEEK, 'G', "dn")                \
   _(STACK, 'G', "dn")               \
   _(ARGVAL, 'G', "d")               \
+  _(CELL, 'G', "dN")                \
+  _(BUILTIN, 'G', "dN")             \
+  _(GUARD_TRUTHY, 'G', "r")         \
   _(TOP_N, 'G', "dn")               \
   _(LOCAL, 'G', "dN")               \
   _(REALIZED, 'G', "dr")            \
@@ -42,6 +45,9 @@ namespace {
   _(CONSTANT, 'E', "d")             \
   _(NEW_NULL, 'E', "d")             \
   _(BUILD_ATTR, 'E', "drr")         \
+  _(BUILD, 'E', "drr")              \
+  _(BUILTIN_SOURCE, 'E', "dN")      \
+  _(RECORD_READ, 'E', "ra")         \
   _(CONST, 'E', "dr")               \
   _(NEW_TUPLE, 'E', "dr")           \
   _(NEW_LIST, 'E', "dr")            \
@@ -50,6 +56,7 @@ namespace {
   _(POP, 'E', "n")                  \
   _(PUSH, 'E', "r")                 \
   _(PUSH_REVERSED, 'E', "r")        \
+  _(PUSH_NULL_IF, 'E', "f")         \
   _(SWAP_TOP, 'E', "n")             \
   _(STORE_LOCAL, 'E', "Nr")         \
   _(JUMP, 'E', "")                  \
@@ -82,6 +89,7 @@ enum Flag : uint8_t {
   BOOL_NEXT = 16,
   NOT_ASSERT = 32,
   NO_ARG = 64,
+  ODD_ARG = 128,
 };
 constexpr const char* kFlags[] = {
     "plain_name",
@@ -90,7 +98,8 @@ constexpr const char* kFlags[] = {
     "nonzero_arg",
     "bool_next",
     "not_assert",
-    "no_arg"};
+    "no_arg",
+    "odd_arg"};
 
 constexpr int kNumRegisters = 8;
 
@@ -114,7 +123,8 @@ struct Globals {
   std::array<bool, 256> reads_next{};
   PyTypeObject* lazy_type = nullptr;
   PyObject *base_with_source_location, *base_set_name_hint, *constant_create,
-      *none_vt, *null_vt, *true_vt, *false_vt, *tuple_vt, *list_vt, *mutation_new,
+      *none_vt, *null_vt, *cell_type, *global_source,
+      *dict_getitem_source, *true_vt, *false_vt, *tuple_vt, *list_vt, *mutation_new,
       *hashable_tracker, *attr_source, *vt_build, *speculation_entry,
       *try_get_tracing_context, *get_error_on_graph_break, *reconstruction_off,
       *scope_id, *lazy_constant_types;
@@ -123,57 +133,63 @@ struct Globals {
 };
 Globals g;
 
-#define VM_STRINGS(_)              \
-  _(_cache)                        \
-  _(_constants_cache)              \
-  _(_current_scope_id)             \
-  _(_failed)                       \
-  _(_load_const)                   \
-  _(_object_has_getattribute)      \
-  _(_source_location_of)           \
-  _(arg)                           \
-  _(argval)                        \
-  _(block_stack)                   \
-  _(co_name)                       \
-  _(co_filename)                   \
-  _(current_instruction)           \
-  _(current_speculation)           \
-  _(enabled)                       \
-  _(entries)                       \
-  _(error_on_graph_break)          \
-  _(exn_tab_entry)                 \
-  _(f_code)                        \
-  _(filename)                      \
-  _(generator_reconstruction_mode) \
-  _(index)                         \
-  _(instruction_pointer)           \
-  _(instructions)                  \
-  _(ir_builder)                    \
-  _(is_non_empty_graph)            \
-  _(jump)                          \
-  _(lineno)                        \
-  _(loc_in_frame)                  \
-  _(loc_in_frame_positions)        \
-  _(mutation)                      \
-  _(mutation_type)                 \
-  _(opcode)                        \
-  _(opname)                        \
-  _(output)                        \
-  _(positions)                     \
-  _(reconstruction_inputs)         \
-  _(set_name_hint)                 \
-  _(should_compile_partial_graph)  \
-  _(side_effects)                  \
-  _(source_location)               \
-  _(speculation_log)               \
-  _(stack)                         \
-  _(starts_line)                   \
-  _(store_attr_mutations)          \
-  _(symbolic_locals)               \
-  _(value)                         \
-  _(value_type)                    \
-  _(variable_tracker_cache)        \
-  _(vt)                            \
+#define VM_STRINGS(_)                      \
+  _(_cache)                                \
+  _(_constants_cache)                      \
+  _(_current_scope_id)                     \
+  _(_failed)                               \
+  _(_load_const)                           \
+  _(_object_has_getattribute)              \
+  _(_record_traced_source)                 \
+  _(_source_location_of)                   \
+  _(arg)                                   \
+  _(argval)                                \
+  _(block_stack)                           \
+  _(co_filename)                           \
+  _(co_name)                               \
+  _(current_instruction)                   \
+  _(current_speculation)                   \
+  _(enabled)                               \
+  _(entries)                               \
+  _(error_on_graph_break)                  \
+  _(exn_tab_entry)                         \
+  _(f_builtins)                            \
+  _(f_code)                                \
+  _(f_globals)                             \
+  _(filename)                              \
+  _(generator_reconstruction_mode)         \
+  _(index)                                 \
+  _(instruction_pointer)                   \
+  _(instructions)                          \
+  _(ir_builder)                            \
+  _(is_non_empty_graph)                    \
+  _(jump)                                  \
+  _(lineno)                                \
+  _(loc_in_frame)                          \
+  _(loc_in_frame_positions)                \
+  _(mutation)                              \
+  _(mutation_type)                         \
+  _(name_of_builtins_dict_key_in_fglobals) \
+  _(opcode)                                \
+  _(opname)                                \
+  _(output)                                \
+  _(positions)                             \
+  _(reconstruction_inputs)                 \
+  _(set_name_hint)                         \
+  _(should_compile_partial_graph)          \
+  _(side_effects)                          \
+  _(source_location)                       \
+  _(speculation_log)                       \
+  _(stack)                                 \
+  _(starts_line)                           \
+  _(store_attr_mutations)                  \
+  _(symbolic_cellvars)                     \
+  _(symbolic_globals)                      \
+  _(symbolic_locals)                       \
+  _(value)                                 \
+  _(value_type)                            \
+  _(variable_tracker_cache)                \
+  _(vt)                                    \
   _(with_source_location)
 
 #define VM_DECLARE(name) PyObject* s_##name = nullptr;
@@ -373,6 +389,9 @@ bool decode(Vm* self, VmInst& vi, Py_ssize_t ip) {
     vi.flags |= NO_ARGVAL;
   }
   vi.flags |= vi.arg >= 0 ? HAS_ARG : NO_ARG;
+  if (vi.arg >= 0 && vi.arg % 2) {
+    vi.flags |= ODD_ARG;
+  }
   if (vi.arg > 0) {
     vi.flags |= NONZERO_ARG;
   }
@@ -647,6 +666,36 @@ int mutable_outside_hops(PyObject* tx, PyObject* obj) {
   return PyLong_AsLong(scope.p) == 1;
 }
 
+// The value of the builtin that `name` means in tx, if it is callable: what
+// load_builtin_from_argval of a global reads. Anything else stays in Python.
+int builtin(PyObject* tx, PyObject* name, PyObject** out) {
+  Ref globals(getattr(tx, s_f_globals));
+  Ref symbolic(getattr(tx, s_symbolic_globals));
+  Ref builtins(getattr(tx, s_f_builtins));
+  if (!globals || !symbolic || !builtins) {
+    return -1;
+  }
+  if (!PyDict_CheckExact(globals.p) || !PyDict_CheckExact(symbolic.p) ||
+      !PyDict_CheckExact(builtins.p)) {
+    return 0;
+  }
+  for (PyObject* shadow : {globals.p, symbolic.p}) {
+    int found = PyDict_Contains(shadow, name);
+    if (found != 0) {
+      return found < 0 ? -1 : 0;
+    }
+  }
+  PyObject* value = PyDict_GetItemWithError(builtins.p, name);
+  if (!value) {
+    return PyErr_Occurred() ? -1 : 0;
+  }
+  if (!PyCallable_Check(value)) {
+    return 0;
+  }
+  *out = Py_NewRef(value);
+  return 1;
+}
+
 // 1: every guard passes, 0: one does not, -1: error.
 int run_guards(const Definition& def, const VmInst& vi, Frame& f) {
   for (size_t k = 0; k < def.n_guard; k++) {
@@ -667,6 +716,48 @@ int run_guards(const Definition& def, const VmInst& vi, Frame& f) {
           return 0;
         }
         f.set(op.dst, Py_NewRef(PyList_GET_ITEM(f.stack.p, size - n)));
+        break;
+      }
+      case CELL: { // tx._cellvar(argval)
+        PyObject* cell = PyDict_GetItemWithError(f.locals.p, vi.argval);
+        if (cell &&
+            PyType_IsSubtype(
+                Py_TYPE(cell),
+                reinterpret_cast<PyTypeObject*>(g.cell_type))) {
+          f.set(op.dst, Py_NewRef(cell));
+          break;
+        }
+        if (PyErr_Occurred()) {
+          return -1;
+        }
+        Ref cells(getattr(f.tx, s_symbolic_cellvars));
+        if (!cells) {
+          return -1;
+        }
+        if (!PyDict_CheckExact(cells.p)) {
+          return 0;
+        }
+        cell = PyDict_GetItemWithError(cells.p, vi.argval);
+        if (!cell) {
+          return PyErr_Occurred() ? -1 : 0;
+        }
+        f.set(op.dst, Py_NewRef(cell));
+        break;
+      }
+      case BUILTIN: {
+        PyObject* value = nullptr;
+        int ok = builtin(f.tx, vi.argval, &value);
+        if (ok <= 0) {
+          return ok;
+        }
+        f.set(op.dst, value);
+        break;
+      }
+      case GUARD_TRUTHY: {
+        int truth = PyObject_IsTrue(f.reg[op.a]);
+        if (truth <= 0) {
+          return truth < 0 ? bail_on_error() : 0;
+        }
         break;
       }
       case ARGVAL:
@@ -966,6 +1057,49 @@ bool run_effect(Vm* self, const MicroOp& op, VmInst& vi, Frame& f) {
       f.set(op.dst, vt);
       return true;
     }
+    case BUILD: {
+      PyObject* vt = build_sourced(f.tx, f.reg[op.a], f.reg[op.b]);
+      if (!vt) {
+        return false;
+      }
+      f.set(op.dst, vt);
+      return true;
+    }
+    case BUILTIN_SOURCE: {
+      Ref output(getattr(f.tx, s_output));
+      Ref key(
+          output ? getattr(output.p, s_name_of_builtins_dict_key_in_fglobals)
+                 : nullptr);
+      if (!key) {
+        return false;
+      }
+      Ref builtins(PyObject_CallOneArg(g.global_source, key.p));
+      if (!builtins) {
+        return false;
+      }
+      PyObject* args[] = {builtins.p, vi.argval};
+      PyObject* source =
+          PyObject_Vectorcall(g.dict_getitem_source, args, 2, nullptr);
+      if (!source) {
+        return false;
+      }
+      f.set(op.dst, source);
+      return true;
+    }
+    case RECORD_READ: { // side_effects._record_traced_source(AttrSource(...))
+      if (f.reg[op.a] == Py_None) {
+        return true;
+      }
+      PyObject* args[] = {f.reg[op.a], op.lit};
+      Ref source(PyObject_Vectorcall(g.attr_source, args, 2, nullptr));
+      Ref output(source ? getattr(f.tx, s_output) : nullptr);
+      Ref side_effects(output ? getattr(output.p, s_side_effects) : nullptr);
+      if (!side_effects) {
+        return false;
+      }
+      return static_cast<bool>(Ref(PyObject_CallMethodOneArg(
+          side_effects.p, s__record_traced_source, source.p)));
+    }
     case CONST: {
       PyObject* x = f.reg[op.a];
       PyObject* vt = x == Py_None ? Py_NewRef(g.none_vt)
@@ -1036,6 +1170,13 @@ bool run_effect(Vm* self, const MicroOp& op, VmInst& vi, Frame& f) {
         }
       }
       return true;
+    }
+    case PUSH_NULL_IF: {
+      if (!(vi.flags & n)) {
+        return true;
+      }
+      Ref null(PyObject_CallNoArgs(g.null_vt));
+      return null && push(self, vi, f, null.p);
     }
     case SWAP_TOP: {
       Py_ssize_t size = PyList_GET_SIZE(f.stack.p);
@@ -1279,6 +1420,9 @@ PyObject* vm_load(PyObject* /*self*/, PyObject* args) {
       {"constant_create", &g.constant_create},
       {"none_vt", &g.none_vt},
       {"null_vt", &g.null_vt},
+      {"cell_type", &g.cell_type},
+      {"global_source", &g.global_source},
+      {"dict_getitem_source", &g.dict_getitem_source},
       {"true_vt", &g.true_vt},
       {"false_vt", &g.false_vt},
       {"tuple_vt", &g.tuple_vt},

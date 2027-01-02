@@ -27,7 +27,7 @@ def _load() -> Any:
 
     from ..current_scope_id import _current_scope_id
     from ..output_graph import GeneratorReconstructionMode
-    from ..source import AttrSource
+    from ..source import AttrSource, DictGetItemSource, GlobalSource
     from ..symbolic_convert import SpeculationEntry
     from ..utils import _get_error_on_graph_break
     from ..variables.base import ValueMutationNew, VariableTracker
@@ -40,7 +40,7 @@ def _load() -> Any:
     from ..variables.hashable import HashableTracker
     from ..variables.lazy import LazyConstantVariable, LazyVariableTracker
     from ..variables.lists import ListVariable
-    from ..variables.misc import NullVariable
+    from ..variables.misc import CellVariable, NullVariable
     from ..variables.tuples import TupleVariable
     from . import defs, lower
 
@@ -58,6 +58,9 @@ def _load() -> Any:
         "mutation_new": ValueMutationNew,
         "hashable_tracker": HashableTracker,
         "attr_source": AttrSource,
+        "cell_type": CellVariable,
+        "global_source": GlobalSource,
+        "dict_getitem_source": DictGetItemSource,
         "vt_build": VariableTracker.build,
         "speculation_entry": SpeculationEntry,
         "try_get_tracing_context": TracingContext.try_get,
