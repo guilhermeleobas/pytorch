@@ -281,21 +281,17 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
             self._same(fn, taken=["BINARY_SUBSCR", "UNPACK_SEQUENCE"])
 
     def test_failed_checkpoint_given_back(self):
-        # The subscript breaks, so the restart finds a failed entry at it.
-        def fn(t, i):
-            l = [t, t]
-            a = l[0]
-            b = a
-            c = b[i]
-            d = l[1]
-            return c + d
+        # BUILD_SET breaks with no checkpoint of its own, so the restart finds
+        # a failed entry at the LOAD_FAST that starts the statement.
+        def fn(t, t2, o):
+            a = t + 1
+            b = {a}
+            return t2, b
 
         stats = self._same(
-            fn,
-            args=lambda: (torch.ones(3), torch.tensor([1.0]).nonzero()),
-            taken=["BINARY_SUBSCR"],
+            fn, taken=["LOAD_FAST"], inject_BUILD_SET_unimplemented_TESTING_ONLY=True
         )
-        self.assertTrue(stats)
+        self.assertGreater(stats[dis.opmap["LOAD_FAST"]][1], 0)
 
     def test_break_in_decorated_op(self):
         def fn(t, t2, o):
