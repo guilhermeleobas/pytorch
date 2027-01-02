@@ -96,6 +96,7 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
 
         with torch._dynamo.config.patch(enable_bytecode_vm=vm, **config_kwargs):
             cvm.reset_stats()
+            breaks_before = dict(torch._dynamo.utils.counters["graph_break"])
             compiled = torch.compile(fresh, backend=backend)
             results = []
             for _ in range(2):
@@ -109,7 +110,11 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
             entry.guard_manager.code_parts
             for entry in _debug_get_cache_entry_list(fresh)
         ]
-        breaks = dict(torch._dynamo.utils.counters["graph_break"])
+        breaks = {
+            k: v - breaks_before.get(k, 0)
+            for k, v in torch._dynamo.utils.counters["graph_break"].items()
+            if v != breaks_before.get(k, 0)
+        }
         return results, graphs, guards, breaks, stats
 
     def _same(self, fn, args=_tensors, taken=(), not_taken=(), **config_kwargs):
