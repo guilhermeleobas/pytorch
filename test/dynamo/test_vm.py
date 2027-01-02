@@ -409,6 +409,19 @@ def fn(t, t2, d):
 
         self._same(fn, not_taken=["CONTAINS_OP"])
 
+    def test_break_on_tensor_index(self):
+        # The VM gives the subscript back and Python breaks the graph there.
+        def fn(t, t2, o):
+            l = [t, t2]
+            i = t.long()[0]
+            a = l[0]
+            b = l[i]
+            return a + b + 1
+
+        stats = self._same(fn, taken=["BINARY_SUBSCR"])
+        self.assertGreater(stats[dis.opmap["BINARY_SUBSCR"]][1], 0)
+        self.assertNotEqual(self._compile(fn, _tensors, True)[3], {})
+
     def test_speculation_log_is_identical(self):
         logs = []
 
