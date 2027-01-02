@@ -278,13 +278,13 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
         self._same(fn, taken=["JUMP_FORWARD", "JUMP_BACKWARD"])
 
     def test_load_const_without_arg(self):
-        # RETURN_CONST is split into a LOAD_CONST without arg and RETURN_VALUE.
-        def returns_none(l, x):
-            l.append(x)
-
+        # Dynamo splits POP_JUMP_IF_NONE into a LOAD_CONST without arg, IS_OP and
+        # a jump.
         def fn(t, t2, o):
-            l = []
-            return returns_none(l, t), l
+            a = o.none
+            if a is not None:
+                return t
+            return t2
 
         self._same(fn, taken=["LOAD_CONST"])
 
