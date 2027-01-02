@@ -998,6 +998,7 @@ libtorch_python_core_sources = [
     "torch/csrc/dynamo/ir/module.cpp",
     "torch/csrc/dynamo/tensor_guards.cpp",
     "torch/csrc/dynamo/utils.cpp",
+    "torch/csrc/dynamo/vm/vm.cpp",
     "torch/csrc/dynamo/init.cpp",
     "torch/csrc/dynamo/stackref_bridge.c",
     "torch/csrc/functorch/init.cpp",

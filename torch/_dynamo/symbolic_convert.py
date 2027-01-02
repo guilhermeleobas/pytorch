@@ -258,6 +258,7 @@ from .variables.user_defined import (
     UserDefinedExceptionObjectVariable,
     UserDefinedObjectVariable,
 )
+from .vm import make_vm
 
 
 if TYPE_CHECKING:
@@ -1336,6 +1337,8 @@ class InstructionTranslatorBase(
     dispatch_table: list[Any]
     exn_vt_stack: ExceptionStack
     exec_recorder: ExecutionRecorder | None
+    # Runs the instructions that have micro-op definitions (torch/_dynamo/vm).
+    _vm: Any
     strict_checks_fn: Callable[[VariableTracker], bool] | None
     start_point: int | None
     # Does this function make no inlined function calls?
@@ -1708,7 +1711,10 @@ class InstructionTranslatorBase(
 
         try:
             self.dispatch_table[inst.opcode](self, inst)
-            return not self.output.should_exit
+            if self.output.should_exit:
+                return False
+            vm = self._vm
+            return vm is None or vm.run(self)
         except TensorifyScalarRestartAnalysis:
             raise
         except exc.ObservedException as e:
@@ -5588,6 +5594,7 @@ class InstructionTranslatorBase(
         # Read once: config attribute access is slow and step() is hot.
         self._is_verbose: bool = config.verbose
         linecache.lazycache(f_code.co_filename, f_globals)
+        self._vm = make_vm(self)
 
 
 class InstructionTranslator(InstructionTranslatorBase):

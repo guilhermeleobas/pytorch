@@ -287,6 +287,10 @@ enable_method_specialization = (
     os.environ.get("TORCH_DYNAMO_ENABLE_METHOD_SPECIALIZATION", "0") == "1"
 )
 
+# Run the bytecodes that have micro-op definitions (torch/_dynamo/vm/defs.py)
+# in the C++ VM instead of the Python handlers. Python 3.13 only.
+enable_bytecode_vm = os.environ.get("TORCH_DYNAMO_ENABLE_BYTECODE_VM", "0") == "1"
+
 # Rewrite assert statement in python with torch._assert
 rewrite_assert_with_torch_assert = True
 

@@ -13,6 +13,7 @@
 #include <torch/csrc/dynamo/guards.h>
 #include <torch/csrc/dynamo/ir/ir.h>
 #include <torch/csrc/dynamo/python_compiled_autograd.h>
+#include <torch/csrc/dynamo/vm/vm.h>
 #include <torch/csrc/utils/python_numbers.h>
 
 #include <Python.h>
@@ -485,6 +486,10 @@ void initDynamoBindings(PyObject* torch) {
   PyObject* ir = torch_c_dynamo_ir_init();
   TORCH_CHECK_PYTHON(
       ir != nullptr && PyModule_AddObject(dynamo, "ir", ir) == 0);
+
+  PyObject* vm = torch_c_dynamo_vm_init();
+  TORCH_CHECK_PYTHON(
+      vm != nullptr && PyModule_AddObject(dynamo, "vm", vm) == 0);
 
   PyObject* compiled_autograd = torch_c_dynamo_compiled_autograd_init();
   TORCH_CHECK_PYTHON(

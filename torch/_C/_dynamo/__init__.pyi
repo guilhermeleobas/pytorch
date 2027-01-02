@@ -3,6 +3,7 @@ from . import (  # noqa: F401
     compiled_autograd,
     eval_frame,
     guards,
+    vm,
 )
 
 def strip_function_call(name: str) -> str: ...
