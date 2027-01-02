@@ -1,0 +1,608 @@
+# Owner(s): ["module: dynamo"]
+
+import contextlib
+import dis
+import gc
+import sys
+import types
+import unittest
+
+import torch
+import torch._dynamo.test_case
+from torch._dynamo.comptime import comptime
+from torch._dynamo.eval_frame import _debug_get_cache_entry_list
+from torch._dynamo.vm import defs, lower
+from torch.testing._internal.common_utils import parametrize, run_tests
+
+
+class _Obj:
+    def __init__(self):
+        self.x = 3
+        self.t = torch.ones(3)
+        self.none = None
+
+
+class _ClassAttr:
+    y = 7
+
+    def __init__(self):
+        self.x = 1
+
+
+class _Property:
+    @property
+    def y(self):
+        return 7
+
+
+class _GetAttr:
+    def __getattr__(self, name):
+        if name == "y":
+            return 7
+        raise AttributeError(name)
+
+
+class _GetAttribute:
+    def __init__(self):
+        self.y = 7
+
+    def __getattribute__(self, name):
+        return object.__getattribute__(self, name)
+
+
+def _module():
+    m = torch.nn.Module()
+    m.y = 7
+    return m
+
+
+def _tensors():
+    return torch.ones(3), torch.zeros(3), _Obj()
+
+
+@unittest.skipIf(sys.version_info[:2] != (3, 13), "the VM runs on Python 3.13")
+class BytecodeVMTests(torch._dynamo.test_case.TestCase):
+    def _compile(self, fn, args, vm, **config_kwargs):
+        """The results of two calls, the graphs, the guards, the number of graph
+        breaks and the VM stats of compiling a fresh copy of fn."""
+        from torch._C._dynamo import vm as cvm
+
+        torch._dynamo.reset()
+        fresh = types.FunctionType(
+            fn.__code__.replace(), fn.__globals__, fn.__name__, fn.__defaults__
+        )
+        fresh.__kwdefaults__ = fn.__kwdefaults__
+        graphs = []
+
+        def backend(gm, example_inputs):
+            graphs.append(str(gm.graph))
+            return gm.forward
+
+        with torch._dynamo.config.patch(enable_bytecode_vm=vm, **config_kwargs):
+            cvm.reset_stats()
+            compiled = torch.compile(fresh, backend=backend)
+            results = []
+            for _ in range(2):
+                call_args = args()
+                try:
+                    results.append(("return", compiled(*call_args), call_args))
+                except Exception as e:
+                    results.append(("raise", f"{type(e).__name__}: {e}", call_args))
+            stats = cvm.stats()
+        guards = [
+            sorted(entry.guard_manager.code_parts.items())
+            for entry in _debug_get_cache_entry_list(fresh)
+        ]
+        breaks = dict(torch._dynamo.utils.counters["graph_break"])
+        return results, graphs, guards, breaks, stats
+
+    def _same(self, fn, args=_tensors, taken=(), not_taken=(), **config_kwargs):
+        off = self._compile(fn, args, False, **config_kwargs)
+        on = self._compile(fn, args, True, **config_kwargs)
+        for (kind, value, call_args), (kind2, value2, call_args2) in zip(off[0], on[0]):
+            self.assertEqual(kind, kind2, msg=f"{value} vs {value2}")
+            self.assertEqual(value, value2)
+            # Replayed side effects.
+            self.assertEqual(
+                [a for a in call_args if isinstance(a, (list, dict, torch.Tensor))],
+                [a for a in call_args2 if isinstance(a, (list, dict, torch.Tensor))],
+            )
+        self.assertEqual(off[1], on[1])
+        self.assertEqual(repr(off[2]), repr(on[2]))
+        self.assertEqual(off[3], on[3])
+        self.assertEqual(off[4], {})
+        stats = on[4]
+        for opname in taken:
+            self.assertGreater(
+                stats.get(dis.opmap[opname], (0, 0))[0], 0, f"{opname} not taken"
+            )
+        for opname in not_taken:
+            self.assertEqual(
+                stats.get(dis.opmap[opname], (0, 0))[0], 0, f"{opname} taken"
+            )
+        return stats
+
+    def _tx_vm(self, **config_kwargs):
+        seen = []
+
+        def fn(x):
+            def probe(ctx):
+                seen.append(ctx._ComptimeContext__tx._vm)
+
+            comptime(probe)
+            return x + 1
+
+        with torch._dynamo.config.patch(**config_kwargs):
+            torch.compile(fn, backend="eager")(torch.ones(1))
+        return seen[0]
+
+    def test_off_by_default(self):
+        self.assertIsNone(self._tx_vm(enable_bytecode_vm=False))
+        self.assertIsNotNone(self._tx_vm(enable_bytecode_vm=True))
+
+    def test_verbose_disables(self):
+        self.assertIsNone(self._tx_vm(enable_bytecode_vm=True, verbose=True))
+
+    @parametrize("log", ["bytecode", "trace_source"])
+    def test_logging_disables(self, log):
+        import logging
+
+        logger = logging.getLogger(f"torch._dynamo.{log}")
+        if log == "bytecode":
+            from torch._dynamo.symbolic_convert import trace_bytecode_log as logger
+        else:
+            from torch._dynamo.symbolic_convert import trace_source_log as logger
+        level = logger.level
+        logger.setLevel(logging.DEBUG)
+        try:
+            with contextlib.redirect_stderr(None):
+                self.assertIsNone(self._tx_vm(enable_bytecode_vm=True))
+        finally:
+            logger.setLevel(level)
+
+    def test_stack_ops(self):
+        def fn(t, t2, o):
+            a = t
+            b = a
+            5
+            c = 3
+            return b + c
+
+        self._same(fn, taken=["LOAD_FAST", "STORE_FAST", "LOAD_CONST"])
+
+    @parametrize(
+        "case,opname",
+        [
+            ("load_store", "STORE_FAST"),
+            ("attr", "LOAD_ATTR"),
+            ("attr_chain_none", "IS_OP"),
+            ("int_add", "BINARY_OP"),
+            ("list_sub", "BINARY_SUBSCR"),
+            ("tuple_sub", "BINARY_SUBSCR"),
+            ("dict_sub", "BINARY_SUBSCR"),
+            ("list_store", "STORE_SUBSCR"),
+            ("build_unpack", "UNPACK_SEQUENCE"),
+            ("build_list", "BUILD_LIST"),
+            ("compare", "COMPARE_OP"),
+            ("branch", "POP_JUMP_IF_FALSE"),
+        ],
+    )
+    def test_baseline_cases(self, case, opname):
+        lines = {
+            "load_store": ("b = a", "a = 3"),
+            "attr": ("b = o.x", "pass"),
+            "attr_chain_none": ("b = o.t is None", "pass"),
+            "int_add": ("b = a + 1", "a = 3"),
+            "list_sub": ("b = l[1]", "l = [t, t2, 3]"),
+            "tuple_sub": ("b = l[1]", "l = (t, t2, 3)"),
+            "dict_sub": ("b = d['k']", "d = {'k': t, 'j': 1}"),
+            "list_store": ("l[0] = t", "l = [t, t2, 3]"),
+            "build_unpack": ("p, q = t, t2", "pass"),
+            "build_list": ("b = [t, t2]", "pass"),
+            "compare": ("b = a < 5", "a = 3"),
+            "branch": ("if a < 5: b = a", "a = 3"),
+        }
+        line, setup = lines[case]
+        ret = {"load_store": "b", "list_store": "l[0]", "build_unpack": "(p, q)"}
+        src = (
+            f"def fn(t, t2, o):\n    u = t + 1\n    {setup}\n"
+            + f"    {line}\n" * 3
+            + f"    return u, {ret.get(case, 'b')}\n"
+        )
+        namespace = {}
+        exec(src, {"torch": torch}, namespace)
+        self._same(namespace["fn"], taken=[opname])
+
+    def test_speculation_log_is_identical(self):
+        logs = []
+
+        def probe(ctx):
+            tx = ctx._ComptimeContext__tx
+            logs.append(
+                [
+                    (e.instruction_pointer, e.lineno, e.inst.opname)
+                    for e in tx.speculation_log.entries
+                ]
+            )
+
+        def fn(t, t2, o):
+            l = [t, t2]
+            a = l[0]
+            l[1] = a
+            n = 1 < 2
+            if n:
+                b = l[1]
+            comptime(probe)
+            return b
+
+        for vm in (False, True):
+            with torch._dynamo.config.patch(enable_bytecode_vm=vm):
+                torch._dynamo.reset()
+                torch.compile(fn, backend="eager")(*_tensors())
+        self.assertEqual(logs[0], logs[1])
+
+    def test_graph_break_resume_point(self):
+        def fn(t, t2, o):
+            l = [t, t2]
+            a = l[0]
+            print("break")
+            b = l[1]
+            c = (a, print("break with a stack"), b)
+            d, _, e = c
+            return d + e
+
+        with contextlib.redirect_stdout(None):
+            self._same(fn, taken=["BINARY_SUBSCR", "UNPACK_SEQUENCE"])
+
+    def test_failed_checkpoint_given_back(self):
+        # The subscript breaks, so the restart finds a failed entry at it.
+        def fn(t, i):
+            l = [t, t]
+            a = l[0]
+            b = a
+            c = b[i]
+            d = l[1]
+            return c + d
+
+        stats = self._same(
+            fn,
+            args=lambda: (torch.ones(3), torch.tensor([1.0]).nonzero()),
+            taken=["BINARY_SUBSCR"],
+        )
+        self.assertTrue(stats)
+
+    def test_break_in_decorated_op(self):
+        def fn(t, t2, o):
+            d = {"k": t}
+            a = d["k"]
+            try:
+                b = d["missing"]
+            except KeyError:
+                b = a
+            l = [t]
+            c = l[0]
+            return b + c
+
+        self._same(fn, taken=["BINARY_SUBSCR"])
+
+    def test_lineno_after_vm(self):
+        def fn(t, t2, o):
+            a = t
+            b = a
+            l = [b]
+            c = l[0]
+            raise ValueError("after VM lines")
+
+        off = self._compile(fn, _tensors, False)
+        on = self._compile(fn, _tensors, True)
+        self.assertEqual(off[0][0][1], on[0][0][1])
+        messages = []
+        for vm in (False, True):
+            with torch._dynamo.config.patch(enable_bytecode_vm=vm):
+                torch._dynamo.reset()
+                with self.assertRaises(torch._dynamo.exc.Unsupported) as cm:
+                    torch.compile(fn, backend="eager", fullgraph=True)(*_tensors())
+                messages.append(str(cm.exception))
+        self.assertEqual(messages[0], messages[1])
+        self.assertIn('raise ValueError("after VM lines")', messages[1])
+
+    def test_blocks_stay_python(self):
+        def fn(t, t2, o):
+            with torch.no_grad():
+                a = t
+                b = a
+            try:
+                c = b
+                d = c
+            finally:
+                e = t2
+            return d + e
+
+        self._same(fn)
+
+    def test_inline(self):
+        def inner(a, b):
+            l = [a, b]
+            x = l[0]
+            y = l[1]
+            return x + y
+
+        def fn(t, t2, o):
+            return inner(t, t2) + inner(t2, t)
+
+        stats = self._same(fn, taken=["BINARY_SUBSCR"])
+        self.assertEqual(stats[dis.opmap["BINARY_SUBSCR"]][0], 4)
+
+    def test_lazy_not_realized_by_vm(self):
+        def fn(t, t2, o):
+            l = [t, t2]
+            a = o.t is None
+            b = o.t is None
+            return l[0], a, b
+
+        stats = self._same(fn, taken=["IS_OP"])
+        taken, given_back = stats[dis.opmap["IS_OP"]]
+        self.assertEqual((taken, given_back), (1, 1))
+
+    def test_lazy_constant_stays_lazy(self):
+        def fn(t, t2, o):
+            a = o.x + 1
+            b = o.x < 5
+            return t
+
+        self._same(fn, not_taken=["BINARY_OP", "COMPARE_OP"])
+
+    def test_container_any_item(self):
+        def fn(t, t2, o):
+            l = [t, o.t, [t2]]
+            a = l[1]
+            b = l[2]
+            c = b[0]
+            p, q, r = l
+            return l[0] is t, c is t2, a is q, b is r
+
+        self._same(fn, taken=["BINARY_SUBSCR", "UNPACK_SEQUENCE"])
+
+    @parametrize("index", ["0", "-1", "-3", "3", "-4", "10**30"])
+    def test_index_edges(self, index):
+        namespace = {}
+        exec(
+            "def fn(t, t2, o):\n"
+            "    l = [t, t2, t + 2]\n"
+            "    u = t\n"
+            f"    return l[{index}]\n",
+            {},
+            namespace,
+        )
+        self._same(namespace["fn"])
+
+    @parametrize("targets", ["a, b", "a, b, c, d"])
+    def test_unpack_length(self, targets):
+        namespace = {}
+        exec(
+            "def fn(t, t2, o):\n"
+            "    l = [t, t2, t]\n"
+            f"    {targets} = l\n"
+            "    return a\n",
+            {},
+            namespace,
+        )
+        self._same(namespace["fn"], not_taken=["UNPACK_SEQUENCE"])
+
+    def test_list_store_side_effect(self):
+        def fn(l, t):
+            u = t
+            l[0] = u
+            l[-1] = u
+            return l[0] + l[1]
+
+        self._same(
+            fn,
+            args=lambda: ([torch.zeros(3), torch.zeros(3)], torch.ones(3)),
+            taken=["STORE_SUBSCR"],
+        )
+
+    def test_store_in_hop_scope(self):
+        def fn(x, pred):
+            l = [x, x]
+
+            def true_fn(y):
+                l[0] = y
+                return l[0] + 1
+
+            def false_fn(y):
+                return y
+
+            return torch.cond(pred, true_fn, false_fn, (x,))
+
+        self._same(
+            fn,
+            args=lambda: (torch.ones(3), torch.tensor(True)),
+            not_taken=["STORE_SUBSCR"],
+        )
+
+    def test_attr_after_store(self):
+        def fn(t, t2, o):
+            u = t
+            o.x = 11
+            a = o.x
+            return a
+
+        self._same(fn, not_taken=["LOAD_ATTR"])
+
+    @parametrize(
+        "make,attr",
+        [
+            (_ClassAttr, "y"),
+            (_Property, "y"),
+            (_GetAttr, "y"),
+            (_GetAttribute, "y"),
+            (_Obj, "__dict__"),
+            (_Obj, "__class__"),
+            (_module, "y"),
+        ],
+        name_fn=lambda make, attr: f"{make.__name__.strip('_')}_{attr.strip('_')}",
+    )
+    def test_attr_not_instance_dict(self, make, attr):
+        namespace = {}
+        exec(
+            "def fn(t, o):\n"
+            "    u = t\n"
+            f"    a = o.{attr}\n"
+            f"    b = o.{attr}\n"
+            "    return u\n",
+            {},
+            namespace,
+        )
+        self._same(
+            namespace["fn"],
+            args=lambda: (torch.ones(3), make()),
+            not_taken=["LOAD_ATTR"],
+        )
+
+    def test_attr_cached_vt(self):
+        def fn(t, t2, o):
+            u = t
+            a = o.t
+            b = o.t
+            return a is b, a + b, o.none, o.x
+
+        self._same(fn, taken=["LOAD_ATTR"])
+
+    @parametrize("value", ["None", "t", "[t]", "(t,)", "{1: t}", "3", "'a'"])
+    def test_is_none(self, value):
+        namespace = {}
+        exec(
+            "def fn(t, t2, o):\n"
+            f"    x = {value}\n"
+            "    return x is None, x is not None, x is x, None is None\n",
+            {},
+            namespace,
+        )
+        self._same(namespace["fn"])
+
+    @parametrize("key", ["'k'", "'missing'", "True", "1"])
+    def test_dict_subscr(self, key):
+        namespace = {}
+        exec(
+            "def fn(d, t):\n"
+            "    u = t\n"
+            f"    return d[{key}]\n",
+            {},
+            namespace,
+        )
+        self._same(
+            namespace["fn"], args=lambda: ({"k": torch.ones(2), 1: 5}, torch.ones(3))
+        )
+
+    def test_int_ops(self):
+        def fn(t, t2, o):
+            a = 3
+            b = 10**30
+            c = a + b
+            d = a - b
+            e = a * b
+            a += 1
+            f = b / 7
+            g = True + 1
+            return t, c, d, e, a, f, g
+
+        stats = self._same(fn, taken=["BINARY_OP"])
+        self.assertEqual(stats[dis.opmap["BINARY_OP"]][0], 3)
+
+    def test_jumps(self):
+        def fn(t, t2, o):
+            n = None
+            one = 1
+            flag = one < 2
+            out = []
+            if flag:
+                out.append(t)
+            if not flag:
+                out.append(t2)
+            if one:
+                out.append(t)
+            if n:
+                out.append(t2)
+            while one < 3:
+                one = one + 1
+            assert flag
+            return out, one
+
+        self._same(fn, taken=["POP_JUMP_IF_FALSE", "POP_JUMP_IF_TRUE"])
+
+    def test_with_method_specialization(self):
+        def fn(t, t2, o):
+            l = [t, t2]
+            a = l[0]
+            b = 1
+            c = b + 2
+            return a + o.t, c
+
+        on = self._compile(fn, _tensors, True, enable_method_specialization=True)
+        off = self._compile(fn, _tensors, False)
+        self.assertEqual(off[0][0][1], on[0][0][1])
+        self.assertEqual(off[1], on[1])
+
+    def test_no_leaks(self):
+        def fn(t, t2, o):
+            l = [t, t2, 3]
+            d = {"k": t}
+            a = l[1]
+            l[0] = a
+            p, q = t, d["k"]
+            if 3 < 5:
+                b = o.x
+            return p + q
+
+        with torch._dynamo.config.patch(enable_bytecode_vm=True):
+
+            def compile_once():
+                torch._dynamo.reset()
+                torch.compile(fn, backend="eager")(*_tensors())
+                gc.collect()
+
+            for _ in range(3):
+                compile_once()
+            from torch._dynamo.variables.constant import CONSTANT_VARIABLE_TRUE
+
+            objects = (CONSTANT_VARIABLE_TRUE, fn.__code__.co_filename)
+            before = [sys.getrefcount(x) for x in objects]
+            for _ in range(50):
+                compile_once()
+            after = [sys.getrefcount(x) for x in objects]
+        for x, y in zip(before, after):
+            self.assertLess(y - x, 10)
+
+    @parametrize(
+        "text,message",
+        [
+            ("op NOPE\n POP 1", "not a bytecode"),
+            ("POP 1", "outside an op block"),
+            ("op NOP\n FOO", "unknown micro-op"),
+            ("op NOP\n v = PEEK", "expected operands"),
+            ("op NOP\n PEEK 0", "needs result register"),
+            ("op NOP\n v = POP 1", "has no result register"),
+            ("op NOP\n PUSH v", "not written yet"),
+            ("op NOP\n POP 1\n v = PEEK 0", "a guard after an effect"),
+            ("op NOP\n v = PEEK x", "expected a number or arg"),
+            ("op NOP\n v = PEEK 0\n GUARD_TYPE v, Foo", "unknown class"),
+            ("op NOP\n GUARD_INST foo", "unknown flag"),
+            ("op NOP\n v = LOCAL name", "expected argval"),
+            ("op NOP\n v = PEEK 0\n JUMP_IF v, 1", "expected True or False"),
+            (
+                "op NOP\n" + "".join(f" v{i} = PEEK 0\n" for i in range(9)),
+                "more than 8 registers",
+            ),
+        ],
+        name_fn=lambda text, message: message.replace(" ", "_"),
+    )
+    def test_lower_errors(self, text, message):
+        from torch._C._dynamo import vm as cvm
+
+        with self.assertRaisesRegex(AssertionError, message):
+            lower.lower(text, defs.CLASSES, cvm.micro_ops(), cvm.flags())
+
+
+if __name__ == "__main__":
+    run_tests()
