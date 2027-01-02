@@ -80,4 +80,5 @@ def make_vm(tx: InstructionTranslatorBase) -> Any:
         return None
     if type(tx.f_code.co_filename) is not str:
         return None
-    return _load().Vm(tx)
+    context = tx.output.tracing_context
+    return _load().Vm(tx, {} if context is None else context.vm_cache)

@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -213,6 +214,32 @@ struct VmInst {
   PyObject* source_location = nullptr; // owned, tx._source_location_of(inst)
 };
 
+// The decoded instructions of one list, shared by the VMs of every frame that
+// runs it during a compile. Held by a capsule in TracingContext.vm_cache.
+struct Decoded {
+  Decoded(PyObject* list, PyObject* file, PyObject* name)
+      : instructions(Py_NewRef(list)),
+        filename(Py_NewRef(file)),
+        co_name(Py_NewRef(name)),
+        insts(PyList_GET_SIZE(list)) {}
+  Decoded(const Decoded&) = delete;
+  Decoded& operator=(const Decoded&) = delete;
+  ~Decoded() {
+    for (VmInst& vi : insts) {
+      Py_XDECREF(vi.argval);
+      Py_XDECREF(vi.positions);
+      Py_XDECREF(vi.loc);
+      Py_XDECREF(vi.source_location);
+    }
+    Py_DECREF(instructions);
+    Py_DECREF(filename);
+    Py_DECREF(co_name);
+  }
+  PyObject *instructions, *filename, *co_name;
+  std::vector<VmInst> insts;
+};
+constexpr const char* kDecoded = "torch._C._dynamo.vm.Decoded";
+
 struct Vm {
   PyObject_HEAD
   PyObject* instructions;
@@ -220,7 +247,8 @@ struct Vm {
   PyObject* co_name;
   PyObject* speculation_log;
   PyObject* block_stack;
-  std::vector<VmInst>* insts;
+  PyObject* capsule; // owns decoded
+  Decoded* decoded;
   bool non_empty; // tx.is_non_empty_graph() gave True once
 };
 
@@ -1026,10 +1054,10 @@ PyObject* vm_run(PyObject* obj, PyObject* tx) {
     f.ip = PyLong_AsSsize_t(ip.p);
   }
   for (;;) {
-    if (f.ip < 0 || f.ip >= static_cast<Py_ssize_t>(self->insts->size())) {
+    if (f.ip < 0 || f.ip >= static_cast<Py_ssize_t>(self->decoded->insts.size())) {
       Py_RETURN_TRUE;
     }
-    VmInst& vi = (*self->insts)[f.ip];
+    VmInst& vi = self->decoded->insts[f.ip];
     if (!vi.ready && !decode(self, vi, f.ip)) {
       return nullptr;
     }
@@ -1081,9 +1109,47 @@ PyObject* vm_run(PyObject* obj, PyObject* tx) {
   }
 }
 
+// Points self->decoded at the entry of cache for these instructions.
+bool share_decoded(Vm* self, PyObject* cache) {
+  Ref key(PyLong_FromVoidPtr(self->instructions));
+  if (!key) {
+    return false;
+  }
+  PyObject* hit = PyDict_GetItemWithError(cache, key.p);
+  if (!hit && PyErr_Occurred()) {
+    return false;
+  }
+  if (hit) {
+    auto* decoded =
+        static_cast<Decoded*>(PyCapsule_GetPointer(hit, kDecoded));
+    if (!decoded) {
+      return false;
+    }
+    // Equal code objects share instructions but may differ in filename.
+    if (decoded->filename == self->filename &&
+        decoded->co_name == self->co_name) {
+      self->capsule = Py_NewRef(hit);
+      self->decoded = decoded;
+      return true;
+    }
+  }
+  auto decoded = std::make_unique<Decoded>(
+      self->instructions, self->filename, self->co_name);
+  self->capsule =
+      PyCapsule_New(decoded.get(), kDecoded, [](PyObject* capsule) {
+        delete static_cast<Decoded*>(
+            PyCapsule_GetPointer(capsule, kDecoded));
+      });
+  if (!self->capsule) {
+    return false;
+  }
+  self->decoded = decoded.release();
+  return PyDict_SetItem(cache, key.p, self->capsule) == 0;
+}
+
 PyObject* vm_new(PyTypeObject* type, PyObject* args, PyObject* /*kwargs*/) {
-  PyObject* tx = nullptr;
-  if (!PyArg_ParseTuple(args, "O", &tx)) {
+  PyObject *tx = nullptr, *cache = nullptr;
+  if (!PyArg_ParseTuple(args, "OO!", &tx, &PyDict_Type, &cache)) {
     return nullptr;
   }
   Ref self_ref(type->tp_alloc(type, 0));
@@ -1110,21 +1176,15 @@ PyObject* vm_new(PyTypeObject* type, PyObject* args, PyObject* /*kwargs*/) {
         PyExc_TypeError, "Dynamo VM: instructions and block_stack are lists");
     return nullptr;
   }
-  self->insts = new std::vector<VmInst>(PyList_GET_SIZE(self->instructions));
+  if (!share_decoded(self, cache)) {
+    return nullptr;
+  }
   return self_ref.release();
 }
 
 void vm_dealloc(PyObject* obj) {
   auto* self = reinterpret_cast<Vm*>(obj);
-  if (self->insts) {
-    for (VmInst& vi : *self->insts) {
-      Py_XDECREF(vi.argval);
-      Py_XDECREF(vi.positions);
-      Py_XDECREF(vi.loc);
-      Py_XDECREF(vi.source_location);
-    }
-    delete self->insts;
-  }
+  Py_XDECREF(self->capsule);
   Py_XDECREF(self->instructions);
   Py_XDECREF(self->filename);
   Py_XDECREF(self->co_name);
