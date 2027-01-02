@@ -239,11 +239,12 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
 
         def probe(ctx):
             tx = ctx._ComptimeContext__tx
+            entries = tx.speculation_log.entries
             logs.append(
-                [
-                    (e.instruction_pointer, e.lineno, e.inst.opname)
-                    for e in tx.speculation_log.entries
-                ]
+                (
+                    [(e.instruction_pointer, e.lineno, e.inst.opname) for e in entries],
+                    entries.index(tx.current_speculation),
+                )
             )
 
         def fn(t, t2, o):

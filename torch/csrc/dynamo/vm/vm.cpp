@@ -417,10 +417,15 @@ int sync_state(Vm* self, Frame& f) {
   return inputs.p == Py_None ? 1 : 0;
 }
 
-// The checkpoint of step() and of break_graph_if_unsupported. 1: done, 0: the
-// entry is not one to pass (failed or diverged), nothing was consumed and
+// The checkpoint of step() (current: it becomes tx.current_speculation) and of
+// break_graph_if_unsupported. 1: done, 0: the entry is not one to pass (failed or diverged), nothing was consumed and
 // Python redoes the instruction, -1: error.
-int checkpoint(Vm* self, Frame& f, PyObject* inst, long line) {
+int checkpoint(
+    Vm* self,
+    Frame& f,
+    PyObject* inst,
+    long line,
+    bool current) {
   PyObject* log = self->speculation_log;
   Ref entries(getattr(log, s_entries));
   Py_ssize_t index = 0;
@@ -459,7 +464,8 @@ int checkpoint(Vm* self, Frame& f, PyObject* inst, long line) {
     }
   }
   if (!set_ssize(log, s_index, index + 1) ||
-      PyObject_SetAttr(f.tx, s_current_speculation, entry.p) < 0) {
+      (current &&
+       PyObject_SetAttr(f.tx, s_current_speculation, entry.p) < 0)) {
     return -1;
   }
   return 1;
@@ -500,7 +506,7 @@ int prologue(Vm* self, VmInst& vi, Frame& f) {
   // An instruction with an empty stack and a handler checkpoint has no
   // definition that passes, so one instruction never makes two entries.
   if (step_checkpoint || g.speculates[vi.opcode]) {
-    int ok = checkpoint(self, f, inst, line);
+    int ok = checkpoint(self, f, inst, line, step_checkpoint);
     if (ok <= 0) {
       return ok;
     }
