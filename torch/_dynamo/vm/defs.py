@@ -94,7 +94,7 @@ op IS_OP
     a = REALIZED a
     b = REALIZED b
     GUARD_TYPE b, NoneConst
-    GUARD_TYPE a, Tensor, List, Tuple, ConstDict, UserObject
+    GUARD_TYPE a, Tensor, List, Tuple, ConstDict, UserObject, UserFunction
     z = IS a, b
     r = CONST z
     POP 2
@@ -198,17 +198,36 @@ op BINARY_OP
     POP 2
     PUSH r
 
-# a < b and the other five: int's tp_richcompare
+# a < b and the other five, two ints or two strings: the type's tp_richcompare
 op COMPARE_OP
     b = PEEK 0
     a = PEEK 1
     a = REALIZED a
     b = REALIZED b
-    GUARD_TYPE a, IntConst
-    GUARD_TYPE b, IntConst
+    GUARD_TYPE a, IntConst, StrConst
+    GUARD_TYPE b, IntConst, StrConst
     x = FIELD a, value
     y = FIELD b, value
-    z = INT_COMPARE x, y
+    z = COMPARE x, y
+    r = CONST z
+    POP 2
+    PUSH r
+
+# "k" in d, "k" not in d
+op CONTAINS_OP
+    obj = PEEK 0
+    item = PEEK 1
+    obj = REALIZED obj
+    item = REALIZED item
+    GUARD_TYPE obj, ConstDict
+    GUARD_TYPE item, StrConst
+    source = FIELD item, source
+    GUARD_NONE source
+    items = FIELD obj, items
+    key = HASH_KEY item
+    found = DICT_CONTAINS items, key
+    z = NOT_IF_ARG found
+    GUARD_CONTAINS obj, key, found
     r = CONST z
     POP 2
     PUSH r
@@ -248,4 +267,5 @@ CLASSES = {
     "ConstDict": "torch._dynamo.variables.dicts.ConstDictVariable",
     "UserObject": "torch._dynamo.variables.user_defined.UserDefinedObjectVariable",
     "Tensor": "torch._dynamo.variables.tensor.TensorVariable",
+    "UserFunction": "torch._dynamo.variables.functions.UserFunctionVariable",
 }

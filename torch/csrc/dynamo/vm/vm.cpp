@@ -35,10 +35,13 @@ namespace {
   _(FIELD, 'G', "dra")              \
   _(ITEM, 'G', "drr")               \
   _(INT_BINARY, 'G', "drr")         \
-  _(INT_COMPARE, 'G', "drr")        \
+  _(COMPARE, 'G', "drr")            \
   _(IS, 'G', "drr")                 \
   _(TRUTH, 'G', "dr")               \
   _(DICT_GET, 'G', "drr")           \
+  _(HASH_KEY, 'G', "dr")            \
+  _(DICT_CONTAINS, 'G', "drr")      \
+  _(NOT_IF_ARG, 'G', "dr")          \
   _(INSTANCE_ATTR, 'G', "dr")       \
   _(GUARD_NO_ATTR_WRITES, 'G', "r") \
   _(GUARD_MUTABLE, 'G', "r")        \
@@ -52,6 +55,7 @@ namespace {
   _(NEW_TUPLE, 'E', "dr")           \
   _(NEW_LIST, 'E', "dr")            \
   _(MUTATE, 'E', "r")               \
+  _(GUARD_CONTAINS, 'E', "rrr")     \
   _(LIST_SET, 'E', "rrr")           \
   _(POP, 'E', "n")                  \
   _(PUSH, 'E', "r")                 \
@@ -159,6 +163,7 @@ Globals g;
   _(filename)                              \
   _(generator_reconstruction_mode)         \
   _(index)                                 \
+  _(install_dict_contains_guard)           \
   _(instruction_pointer)                   \
   _(instructions)                          \
   _(ir_builder)                            \
@@ -878,12 +883,13 @@ int run_guards(const Definition& def, const VmInst& vi, Frame& f) {
         f.set(op.dst, z);
         break;
       }
-      case INT_COMPARE: {
+      case COMPARE: {
         PyObject *x = f.reg[op.a], *y = f.reg[op.b];
-        if (!PyLong_CheckExact(x) || !PyLong_CheckExact(y) || vi.cmp < 0) {
+        if (!(PyLong_CheckExact(x) || PyUnicode_CheckExact(x)) ||
+            !Py_IS_TYPE(y, Py_TYPE(x)) || vi.cmp < 0) {
           return 0;
         }
-        PyObject* z = PyLong_Type.tp_richcompare(x, y, vi.cmp);
+        PyObject* z = Py_TYPE(x)->tp_richcompare(x, y, vi.cmp);
         if (!z) {
           return bail_on_error();
         }
@@ -917,6 +923,30 @@ int run_guards(const Definition& def, const VmInst& vi, Frame& f) {
           return PyErr_Occurred() ? bail_on_error() : 0;
         }
         f.set(op.dst, Py_NewRef(item));
+        break;
+      }
+      case HASH_KEY: {
+        PyObject* key = PyObject_CallOneArg(g.hashable_tracker, f.reg[op.a]);
+        if (!key) {
+          return bail_on_error();
+        }
+        f.set(op.dst, key);
+        break;
+      }
+      case DICT_CONTAINS: {
+        if (!PyDict_CheckExact(f.reg[op.a])) {
+          return 0;
+        }
+        int found = PyDict_Contains(f.reg[op.a], f.reg[op.b]);
+        if (found < 0) {
+          return bail_on_error();
+        }
+        f.set(op.dst, PyBool_FromLong(found));
+        break;
+      }
+      case NOT_IF_ARG: {
+        bool x = f.reg[op.a] == Py_True;
+        f.set(op.dst, PyBool_FromLong(vi.arg == 1 ? !x : x));
         break;
       }
       case INSTANCE_ATTR: {
@@ -1142,6 +1172,12 @@ bool run_effect(Vm* self, const MicroOp& op, VmInst& vi, Frame& f) {
       }
       return static_cast<bool>(Ref(
           PyObject_CallMethodOneArg(side_effects.p, s_mutation, f.reg[op.a])));
+    }
+    case GUARD_CONTAINS: { // obj.install_dict_contains_guard(tx, key, ...)
+      static PyObject* kwnames = Py_BuildValue("(s)", "key_present");
+      PyObject* args[] = {f.reg[op.a], f.tx, f.reg[op.b], f.reg[op.c]};
+      return static_cast<bool>(Ref(PyObject_VectorcallMethod(
+          s_install_dict_contains_guard, args, 3, kwnames)));
     }
     case LIST_SET: {
       PyObject* items = f.reg[op.a];

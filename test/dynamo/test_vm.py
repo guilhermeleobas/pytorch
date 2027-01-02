@@ -368,6 +368,50 @@ def fn(t, t2, o):
 
         self._same(fn, not_taken=["LOAD_DEREF"])
 
+    @parametrize("op", ["==", "!=", "<", ">="])
+    def test_str_compare(self, op):
+        src = f"def fn(t, t2, o):\n    a = 'ab'\n    return a {op} 'b', a {op} 'ab'\n"
+        self._same(self._global_fn(src), taken=["COMPARE_OP"])
+
+    def test_mixed_compare_stays_python(self):
+        def fn(t, t2, o):
+            a = "ab"
+            return a == 1, a != 1
+
+        self._same(fn, not_taken=["COMPARE_OP"])
+
+    def test_user_function_is_none(self):
+        def fn(t, t2, o):
+            def g():
+                return t
+
+            a = g
+            return a is None, a is not None
+
+        self._same(fn, taken=["IS_OP"])
+
+    @parametrize("key", ["k", "z"])
+    def test_str_in_dict(self, key):
+        # The dict has a source, so the lookup is guarded.
+        src = f"""
+def fn(t, t2, d):
+    u = t
+    return "{key}" in d, "{key}" not in d
+"""
+
+        def args():
+            return torch.ones(3), torch.zeros(3), {"k": 1}
+
+        self._same(self._global_fn(src), args, taken=["CONTAINS_OP"])
+
+    def test_contains_stays_python(self):
+        def fn(t, t2, o):
+            d = {1: t}
+            l = ["k"]
+            return 1 in d, "k" in l, "k" in "kk"
+
+        self._same(fn, not_taken=["CONTAINS_OP"])
+
     def test_speculation_log_is_identical(self):
         logs = []
 
