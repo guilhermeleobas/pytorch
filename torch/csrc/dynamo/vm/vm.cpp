@@ -102,6 +102,8 @@ struct Globals {
   // Opcodes whose Python handler is under break_graph_if_unsupported: it makes
   // a speculation entry, and so does the VM, to keep the log identical.
   std::array<bool, 256> speculates{};
+  // Opcodes with a GUARD_INST on the next instruction.
+  std::array<bool, 256> reads_next{};
   PyTypeObject* lazy_type = nullptr;
   PyObject *base_with_source_location, *base_set_name_hint, *constant_create,
       *none_vt, *true_vt, *false_vt, *tuple_vt, *list_vt, *mutation_new,
@@ -301,12 +303,18 @@ bool uses_base(PyObject* val, PyObject* name, PyObject* base) {
 bool decode(Vm* self, VmInst& vi, Py_ssize_t ip) {
   PyObject* inst = PyList_GET_ITEM(self->instructions, ip);
   long opcode = 0, arg = 0;
-  if (!read_long(inst, s_opcode, 0, &opcode) ||
-      !read_long(inst, s_arg, -1, &arg) ||
-      !read_long(inst, s_starts_line, 0, &vi.starts_line)) {
+  if (!read_long(inst, s_opcode, 0, &opcode)) {
     return false;
   }
   vi.opcode = opcode >= 0 && opcode < 256 ? static_cast<int>(opcode) : 0;
+  if (g.defs[vi.opcode].empty()) {
+    vi.ready = true;
+    return true;
+  }
+  if (!read_long(inst, s_arg, -1, &arg) ||
+      !read_long(inst, s_starts_line, 0, &vi.starts_line)) {
+    return false;
+  }
   vi.arg = static_cast<int>(arg);
   Py_XSETREF(vi.argval, getattr(inst, s_argval));
   Py_XSETREF(vi.positions, getattr(inst, s_positions));
@@ -352,7 +360,8 @@ bool decode(Vm* self, VmInst& vi, Py_ssize_t ip) {
       }
     }
   }
-  if (ip + 1 < PyList_GET_SIZE(self->instructions)) {
+  if (g.reads_next[vi.opcode] &&
+      ip + 1 < PyList_GET_SIZE(self->instructions)) {
     Ref next(
         getattr(PyList_GET_ITEM(self->instructions, ip + 1), s_opname));
     if (!next) {
@@ -1226,6 +1235,8 @@ PyObject* vm_load(PyObject* /*self*/, PyObject* args) {
                 &lit)) {
           return nullptr;
         }
+        g.reads_next[opcode] |=
+            op == GUARD_INST && (n == BOOL_NEXT || n == NOT_ASSERT);
         def.ops.push_back({op, dst, a, b, c, n, Py_NewRef(lit)});
       }
       out.push_back(std::move(def));
