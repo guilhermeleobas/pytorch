@@ -243,7 +243,7 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
             logs.append(
                 (
                     [(e.instruction_pointer, e.lineno, e.inst.opname) for e in entries],
-                    entries.index(tx.current_speculation),
+                    tx.current_speculation and tx.current_speculation.instruction_pointer,
                 )
             )
 
