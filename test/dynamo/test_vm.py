@@ -285,6 +285,7 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
         # a failed entry at the LOAD_FAST that starts the statement.
         def fn(t, t2, o):
             a = t + 1
+            a = a + 1
             b = {a}
             return t2, len(b)
 
