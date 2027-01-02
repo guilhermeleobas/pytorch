@@ -42,6 +42,22 @@ def record_write(tx: Any, vt: Any, removes: bool = False, when: bool = True) -> 
         vt.should_reconstruct_all = True
 
 
+class _Deleted:
+    def __repr__(self) -> str:
+        return "DELETED"
+
+
+# What pending_attr gives for a pending delete: each DeletedVariable is a new object.
+DELETED = _Deleted()
+
+
+def pending_attr(tx: Any, obj: Any, name: str, kinds: Any = None) -> Any:
+    """The pending write to obj.name in side effects: its value, DELETED, or
+    None if there is none of these kinds."""
+    pending = tx.output.side_effects.pending_attr(obj.realize(), name, kinds)
+    return DELETED if isinstance(pending, variables.DeletedVariable) else pending
+
+
 def dict_from_items(tx: Any, *items: Any) -> Any:
     """{k: v, ...} for items = k, v, ..."""
     d = dict(zip(items[::2], items[1::2]))
@@ -61,3 +77,14 @@ def pack_kwargs(**kwargs: Any) -> dict[str, Any]:
 def tuple_from_items(*items: Any) -> Any:
     """(a, b, ...) for items = a, b, ..."""
     return variables.TupleVariable(list(items))
+
+
+def source_of(vt: Any) -> Any:
+    """The source of the real VT if there is one, or of the lazy VT: a realize()
+    can install guards. The two can differ, as a module wraps its source."""
+    return vt.unwrap().source
+
+
+def make_source(kind: Any, base: Any, *args: Any) -> Any:
+    """kind(base, *args), for ir.make_source."""
+    return kind(base, *args)

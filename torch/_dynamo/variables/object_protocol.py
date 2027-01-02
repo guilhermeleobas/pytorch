@@ -2668,6 +2668,7 @@ def type_attr_source(
     """Source of the raw attribute *name* on type(obj)'s MRO, if any."""
     if obj is None:
         return None
+    obj = obj.realize()
     if hasattr(obj, "cls_source"):
         cls_source = obj.cls_source
     else:
@@ -2763,6 +2764,42 @@ def _is_skipped_constant_property(
     return isinstance(fget_vt, variables.SkipFunctionVariable)
 
 
+def _bind_method(
+    tx: "InstructionTranslatorBase",
+    fn: types.FunctionType,
+    obj: VariableTracker,
+    name: str,
+) -> VariableTracker:
+    """func_descr_get. One ir.call: the sources come from obj, so a graph cannot
+    hold them."""
+    from .user_defined import build_mro_method
+
+    obj = obj.realize()
+    fn_source = type_attr_source(tx, obj, name)
+    if fn_source is None and obj.source:
+        # A torch function mode has a source but no cls_source.
+        fn_source = AttrSource(AttrSource(obj.source, name), "__func__")
+    return build_mro_method(tx, fn, name, fn_source, obj)
+
+
+def _user_descriptor(
+    tx: "InstructionTranslatorBase", descr: object, obj: VariableTracker, name: str
+) -> VariableTracker:
+    """The VT of descr, found as name on type(obj), whose class has a Python __get__."""
+    from .builder import VariableBuilder
+
+    source = type_attr_source(tx, obj.realize(), name)
+    if source is None:
+        return VariableBuilder.create_internal_user_defined_object(descr)
+    return VariableTracker.build(tx, descr, source, realize=True)
+
+
+def _type_of(tx: "InstructionTranslatorBase", obj: VariableTracker) -> VariableTracker:
+    obj = obj.realize()
+    cls_source = getattr(obj, "cls_source", None)
+    return VariableTracker.build(tx, obj.python_type(), cls_source)
+
+
 def _resolve_descriptor_get(
     tx: "InstructionTranslatorBase",
     type_attr: object,
@@ -2778,7 +2815,6 @@ def _resolve_descriptor_get(
     """
     from .builder import VariableBuilder
     from .user_defined import (
-        build_mro_method,
         is_c_defined_property,
         is_cython_function,
         is_data_descriptor,
@@ -2792,29 +2828,32 @@ def _resolve_descriptor_get(
     if descr_get is None or isinstance(type_attr, types.MethodType):
         if is_class_lookup:
             return None
-        attr_source = type_attr_source(tx, obj, name) or source
-        return VariableTracker.build(tx, type_attr, attr_source)
+        source = ir.call(tx, type_attr_source, [tx, obj, name], box=False)
+        if source is None:
+            base = ir.source_of(tx, obj)
+            source = base and ir.make_source(tx, AttrSource, base, name)
+        return ir.call(tx, VariableTracker.build, [tx, type_attr, source])
 
     if isinstance(type_attr, types.FunctionType):
         if obj is None:
             return VariableBuilder.create_internal_user_function(
                 type_attr, source=source
             )
-        fn_source = type_attr_source(tx, obj, name)
-        fn_source = fn_source or (source and AttrSource(source, "__func__"))
-        return build_mro_method(tx, type_attr, name, fn_source, obj)
+        return ir.call(tx, _bind_method, [tx, type_attr, obj, name])
     if is_lru_cache_wrapped_function(type_attr) and not is_class_lookup:
-        fn_source = source or type_attr_source(tx, obj, name)
-        fn_vt = VariableBuilder.create_internal_wrapper_user_function(
-            type_attr, "__wrapped__", source=fn_source
-        )
-        owner = ConstantVariable.create(None)
-        method_vt = fn_vt.tp_descr_get_impl(tx, obj, owner)
-        return method_vt.clone(source=source)
+        base = ir.source_of(tx, obj)
+        source = base and ir.make_source(tx, AttrSource, base, name)
+        fn_source = source
+        if fn_source is None:
+            fn_source = ir.call(tx, type_attr_source, [tx, obj, name], box=False)
+        make = VariableBuilder.create_internal_wrapper_user_function
+        fn_vt = ir.call(tx, make, [type_attr, "__wrapped__", fn_source])
+        args = [fn_vt, tx, obj, ir.const(tx, None)]
+        method_vt = ir.call(tx, type(fn_vt).tp_descr_get_impl, args)
+        return ir.call(tx, type(method_vt).clone, [method_vt], {"source": source})
 
     if class_vt is None:
-        cls_source = getattr(obj, "cls_source", None)
-        class_vt = VariableTracker.build(tx, obj.python_type(), cls_source)
+        class_vt = ir.call(tx, _type_of, [tx, obj])
 
     if isinstance(type_attr, property) and (
         is_class_lookup or not is_c_defined_property(type_attr)
@@ -2825,50 +2864,61 @@ def _resolve_descriptor_get(
         prop_source = type_attr_source(tx, obj, name)
         prop_vt = variables.PropertyVariable.create(type_attr, prop_source)
         return prop_vt.tp_descr_get_impl(tx, obj, class_vt)
+    if is_class_lookup and tx.ir_builder.enabled:
+        # A class has no node yet, and the cases below call no user code.
+        with tx.ir_builder.recording_off():
+            return _resolve_descriptor_get(tx, type_attr, obj, class_vt, name)
     if isinstance(type_attr, types.MemberDescriptorType):
         md_vt = variables.MemberDescriptorVariable.create(type_attr, source)
         return md_vt.tp_descr_get_impl(tx, obj, class_vt)
     if isinstance(type_attr, types.GetSetDescriptorType):
-        gs_vt = variables.GetSetDescriptorVariable.create(type_attr, source)
-        return gs_vt.tp_descr_get_impl(tx, obj, class_vt)
+        make = variables.GetSetDescriptorVariable.create
+        gs_vt = ir.call(tx, make, [type_attr, source if obj is None else None])
+        return ir.call(tx, type(gs_vt).tp_descr_get_impl, [gs_vt, tx, obj, class_vt])
     _tuplegetter = collections._tuplegetter  # pyrefly: ignore[missing-attribute]
     if isinstance(type_attr, _tuplegetter):
         tg_vt = variables.TupleGetterVariable.create(type_attr, source)
         return tg_vt.tp_descr_get_impl(tx, obj, class_vt)
     if isinstance(type_attr, staticmethod):
-        sm_source = type_attr_source(tx, obj, name) or source
+        sm_source = ir.call(tx, type_attr_source, [tx, obj, name], box=False)
+        if sm_source is None:
+            base = ir.source_of(tx, class_vt if obj is None else obj)
+            sm_source = base and ir.make_source(tx, AttrSource, base, name)
         sm_vt = variables.StaticMethodVariable.from_descriptor(tx, type_attr, sm_source)
         return sm_vt.tp_descr_get_impl(tx, obj, class_vt)
     if isinstance(type_attr, classmethod):
-        cm_source = type_attr_source(tx, obj, name) or source
-        cm_vt = variables.ClassMethodVariable.from_descriptor(
-            tx, type_attr, name, cm_source
-        )
-        return cm_vt.tp_descr_get_impl(tx, obj, class_vt)
+        cm_source = ir.call(tx, type_attr_source, [tx, obj, name], box=False)
+        if cm_source is None:
+            base = ir.source_of(tx, class_vt if obj is None else obj)
+            cm_source = base and ir.make_source(tx, AttrSource, base, name)
+        make = variables.ClassMethodVariable.from_descriptor
+        cm_vt = ir.call(tx, make, [tx, type_attr, name, cm_source])
+        return ir.call(tx, type(cm_vt).tp_descr_get_impl, [cm_vt, tx, obj, class_vt])
     if isinstance(type_attr, types.ClassMethodDescriptorType):
-        cmd_vt = variables.ClassMethodDescriptorVariable.create(type_attr, source)
-        return cmd_vt.tp_descr_get_impl(tx, obj, class_vt)
+        cmd_vt = ir.call(tx, variables.ClassMethodDescriptorVariable, [type_attr])
+        return ir.call(tx, type(cmd_vt).tp_descr_get_impl, [cmd_vt, tx, obj, class_vt])
     if isinstance(type_attr, types.WrapperDescriptorType):
-        wd_vt = VariableBuilder.create_internal_wrapper_descriptor(
-            type_attr, owner=class_vt, source=source
-        )
-        return wd_vt.tp_descr_get_impl(tx, obj, class_vt)
+        base = ir.source_of(tx, class_vt if obj is None else obj)
+        source = base and ir.make_source(tx, AttrSource, base, name)
+        make = VariableBuilder.create_internal_wrapper_descriptor
+        wd_vt = ir.call(tx, make, [type_attr, class_vt, source])
+        return ir.call(tx, type(wd_vt).tp_descr_get_impl, [wd_vt, tx, obj, class_vt])
     if isinstance(type_attr, types.MethodDescriptorType):
-        md_vt = VariableBuilder.create_internal_method_descriptor(
-            type_attr, owner=class_vt, source=source
-        )
-        return md_vt.tp_descr_get_impl(tx, obj, class_vt)
+        base = ir.source_of(tx, class_vt if obj is None else obj)
+        source = base and ir.make_source(tx, AttrSource, base, name)
+        make = VariableBuilder.create_internal_method_descriptor
+        md_vt = ir.call(tx, make, [type_attr, class_vt, source])
+        return ir.call(tx, type(md_vt).tp_descr_get_impl, [md_vt, tx, obj, class_vt])
 
     if is_class_lookup:
         return None
 
     if isinstance(descr_get, types.FunctionType):
-        descr_source = type_attr_source(tx, obj, name)
-        if descr_source is None:
-            descr_vt = VariableBuilder.create_internal_user_defined_object(type_attr)
-        else:
-            descr_vt = VariableTracker.build(tx, type_attr, descr_source, realize=True)
-        return descr_vt.tp_descr_get_impl(tx, obj, class_vt)
+        descr_vt = ir.call(tx, _user_descriptor, [tx, type_attr, obj, name])
+        # The key has the class of obj, not of its descriptor.
+        tx.ir_builder.guard_class(descr_vt)
+        owner = ir.call(tx, _type_of, [tx, obj])
+        return descr_vt.tp_descr_get_impl(tx, obj, owner)
     if is_data_descriptor(type_attr):
         value = obj.get_python_backed_value().unsafe_raw()
         if value is NO_SUCH_SUBOBJ:
@@ -2912,6 +2962,13 @@ def _has_custom_call_method(obj: VariableTracker) -> bool:
     return False
 
 
+def _call_method(obj: VariableTracker, name: str) -> VariableTracker:
+    obj = obj.realize()
+    source = obj.source and AttrSource(obj.source, name)
+    return variables.CallMethodVariable(obj, name, source=source)
+
+
+@cache.m_cached
 def object_generic_getattr(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
@@ -2926,7 +2983,8 @@ def object_generic_getattr(
     type_attr = mro_lookup(obj.python_type(), name)
 
     if not is_data_descriptor(type_attr):
-        result = obj.lookup_instance_dict(tx, name)
+        lookup = type(obj).lookup_instance_dict
+        result = ir.call(tx, lookup, [obj, tx, name], box=False)
         if result is not None:
             return result
 
@@ -2934,8 +2992,7 @@ def object_generic_getattr(
         if _is_method_type(type_attr) and (
             obj.lookup_tp_method(name) is not None or _has_custom_call_method(obj)
         ):
-            source = obj.source and AttrSource(obj.source, name)
-            return variables.CallMethodVariable(obj, name, source=source)
+            return ir.call(tx, _call_method, [obj, name])
 
         result = _resolve_descriptor_get(tx, type_attr, obj, None, name)
         if result is None:
@@ -2962,7 +3019,7 @@ def object_generic_getattr(
     )
 
 
-def _generic_getattr(
+def generic_getattr(
     tx: "InstructionTranslatorBase",
     obj: VariableTracker,
     name: str,
@@ -3018,24 +3075,6 @@ def _generic_getattr(
         raise
     except NotImplementedError:
         return variables.GetAttrVariable(obj, name, source=source)
-
-
-_user_object_getattr = ir.opaque(_generic_getattr)
-
-
-def generic_getattr(
-    tx: "InstructionTranslatorBase",
-    obj: VariableTracker,
-    name: str,
-    default: "VariableTracker | object" = _NO_DEFAULT,
-) -> VariableTracker:
-    """_generic_getattr. A read of a user object is one node in the Dynamo IR."""
-    if tx.ir_builder.enabled and isinstance(obj, variables.UserDefinedObjectVariable):
-        if default is not _NO_DEFAULT:
-            if ir.is_false(tx, generic_hasattr(tx, obj, ir.const(tx, name))):
-                return default  # type: ignore[return-value]
-        return _user_object_getattr(tx, obj, name)
-    return _generic_getattr(tx, obj, name, default)
 
 
 @ir.opaque

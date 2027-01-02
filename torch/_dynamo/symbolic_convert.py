@@ -292,6 +292,14 @@ compare_op_handlers["not in"] = lambda tx, args, _: handle_not(
     tx, [handle_contains(tx, [*reversed(args)], {})], {}
 )
 
+
+def _compare_is(
+    tx: InstructionTranslatorBase, op: str, a: VariableTracker, b: VariableTracker
+) -> VariableTracker:
+    """One ir.call: the handler depends on the types, which a graph does not know."""
+    return compare_op_handlers[op](tx, [a, b], {})
+
+
 ExceptionVals: TypeAlias = (
     variables.ExceptionVariable | UserDefinedExceptionObjectVariable
 )
@@ -4351,7 +4359,7 @@ class InstructionTranslatorBase(
                 "expected inst.argval == 0 or inst.argval == 1 to be true"
             )
         argval = "is" if inst.argval == 0 else "is not"
-        self.push(compare_op_handlers[argval](self, self.popn(2), {}))
+        self.push(ir.call(self, _compare_is, [self, argval, *self.popn(2)]))
 
     def CONTAINS_OP(self, inst: Instruction) -> None:
         if not (inst.argval == 0 or inst.argval == 1):

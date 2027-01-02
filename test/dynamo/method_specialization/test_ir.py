@@ -4,9 +4,11 @@ from unittest import mock
 
 import torch._dynamo.test_case
 from torch._dynamo.ir import builder, instruction, ir
+from torch._dynamo.ir.node import MissingNodes
 from torch._dynamo.ir.recordgraph import RecordGraph
+from torch._dynamo.source import AttrSource, LocalSource, TypeSource
 from torch._dynamo.testing import replay_values as replay
-from torch._dynamo.variables import ConstantVariable
+from torch._dynamo.variables import ConstantVariable, LazyVariableTracker
 from torch.testing._internal.common_utils import HardwareClassification
 
 
@@ -42,6 +44,15 @@ def add(tx, a, b):
 def half(tx, x):
     """A leaf: None for an odd x."""
     return const(x // 2) if x % 2 == 0 else None
+
+
+def sourced(name):
+    return const(1, source=LocalSource(name))
+
+
+def source_name(source):
+    """A leaf: the name of source, as a VT."""
+    return const(source.name if source is not None else "no source")
 
 
 class IRTests(torch._dynamo.test_case.TestCase):
@@ -120,6 +131,58 @@ v4 = call(int.__add__, v2, v3)
             return ir.call(tx, outer, [tx, ir.unbox(x)])
 
         self.assertEqual(str(record(slot, const(4))).count("call("), 1)
+
+    def test_source(self):
+        # Each replay makes the source of its own input.
+        def slot(tx, x):
+            source = ir.source_of(tx, x)
+            if source is not None:
+                source = ir.make_source(tx, TypeSource, source)
+                source = ir.make_source(tx, AttrSource, source, "k")
+            return ir.call(tx, source_name, [source])
+
+        def run(graph, x):
+            return graph.compile()(FakeTx(), x).value
+
+        graph, no_source = record(slot, sourced("a")), record(slot, const(1))
+        self.assertExpectedInline(
+            str(graph),
+            """\
+v0 = input(L['a'])
+v1 = call(source_of, v0)
+     guard_is_not(v1, None)
+v2 = call(make_source, TypeSource, v1)
+     guard_is_not(v2, None)
+v3 = const('k')
+v4 = call(make_source, AttrSource, v2, v3)
+     guard_is_not(v4, None)
+v5 = call(source_name, v4)
+     output(v5)""",
+        )
+        self.assertEqual(run(graph, sourced("a")), "type(L['a']).k")
+        self.assertEqual(run(graph, sourced("b")), "type(L['b']).k")
+        self.assertEqual(run(no_source, const(2)), "no source")
+        for g, x in ((graph, const(1)), (no_source, sourced("a"))):
+            with self.assertRaises(instruction.GuardFailure):
+                run(g, x)
+
+    def test_source_of_lazy(self):
+        # The source of a lazy VT does not realize it.
+        source = LocalSource("a")
+        x = LazyVariableTracker.create([1], source)
+        self.assertIs(ir.source_of(FakeTx(), x), source)
+        self.assertFalse(x.is_realized())
+
+    def test_source_without_node(self):
+        # A graph with the source of a would give it to every other input.
+        for wrap in (lambda s: s, lambda s: [s], lambda s: {"source": s}):
+
+            def slot(tx, x):
+                return ir.call(tx, repr, [wrap(AttrSource(x.source, "k"))])
+
+            with self.assertRaisesRegex(MissingNodes, "Source"):
+                record(slot, sourced("a"))
+            self.assertIn("k", slot(FakeTx(), sourced("a")).value)
 
 
 if __name__ == "__main__":

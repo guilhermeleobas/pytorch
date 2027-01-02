@@ -104,6 +104,16 @@ def track_object(tx: InstructionTranslatorBase, obj: Any) -> Any:
     return call(tx, leaves.pack_args, items, box=False)
 
 
+def pending_attr(
+    tx: InstructionTranslatorBase, obj: Any, name: str, kinds: Any = None
+) -> Any:
+    """leaves.pending_attr, with a guard for each of its three results."""
+    result = call(tx, leaves.pending_attr, [tx, obj, name, kinds], box=False)
+    if result is not None:
+        tx.ir_builder.guard_identity(result, leaves.DELETED)
+    return result
+
+
 def opaque(fn: Callable[..., Any]) -> Callable[..., Any]:
     """Make each call of fn one ir.call. The graph does not see the steps of
     fn: a replay runs fn again, so its loops and ifs need no nodes. fn has a
@@ -164,3 +174,15 @@ def is_false(tx: InstructionTranslatorBase, vt: Any) -> bool:
 def const(tx: InstructionTranslatorBase, value: Any) -> Any:
     """The VT of a value that the slot gives for every input (None)."""
     return tx.ir_builder.register_const(variables.ConstantVariable.create(value))
+
+
+def source_of(tx: InstructionTranslatorBase, vt: Any) -> Any:
+    """vt.source: None for an object the trace made, which has its own graph."""
+    return call(tx, leaves.source_of, [vt], box=False)
+
+
+def make_source(tx: InstructionTranslatorBase, kind: Any, base: Any, *args: Any) -> Any:
+    """kind(base, *args), such as AttrSource(base, name). base comes from
+    source_of, make_source or another ir.call: a source names one object, so a
+    graph cannot hold it."""
+    return call(tx, leaves.make_source, [kind, base, *args], box=False)

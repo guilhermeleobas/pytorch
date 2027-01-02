@@ -28,6 +28,7 @@ from ..exc import (
     unimplemented,
 )
 from ..guards import GuardBuilder, install_guard
+from ..ir import ir, leaves
 from ..source import AttrSource, TypeMROSource, TypeSource
 from ..utils import is_tensor_base_attr_getter, is_torch_class
 from .base import (
@@ -944,11 +945,9 @@ class StaticMethodVariable(VariableTracker):
         descriptor: staticmethod,  # type: ignore[type-arg]
         source: "Source | None" = None,
     ) -> "StaticMethodVariable":
-        func_source = AttrSource(source, "__func__") if source else None
-        return cls(
-            VariableTracker.build(tx, descriptor.__func__, func_source),
-            source=source,
-        )
+        func_source = source and ir.make_source(tx, AttrSource, source, "__func__")
+        args = [tx, descriptor.__func__, func_source]
+        return cls(ir.call(tx, VariableTracker.build, args), source=source)
 
     def __repr__(self) -> str:
         # A staticmethod built by user code can wrap any callable, so only a
@@ -1130,6 +1129,27 @@ class ClassAttrClassMethodVariable(ClassMethodVariable):
         return AttrSource(owner.source, self.name) if owner.source else None
 
 
+def _read_member(
+    tx: "InstructionTranslatorBase",
+    descriptor: types.MemberDescriptorType,
+    obj: VariableTracker,
+    missing_msg: str,
+) -> VariableTracker | None:
+    """The value of a member (a slot) of obj with no pending write. None: obj
+    has no Python object to read it from."""
+    obj = obj.realize()
+    name = descriptor.__name__
+    obj_value = obj.get_python_backed_value().unsafe_raw()
+    if obj_value is NO_SUCH_SUBOBJ:
+        return None
+    try:
+        resolved = descriptor.__get__(obj_value, type(obj_value))
+    except (AttributeError, TypeError):
+        raise_observed_exception(AttributeError, tx, args=[missing_msg])
+    result_source = obj.source and AttrSource(obj.source, name)
+    return VariableTracker.build(tx, resolved, result_source)
+
+
 class MemberDescriptorVariable(DescriptorVariable):
     """C struct field descriptor (member_descriptor on a type).
 
@@ -1206,29 +1226,24 @@ class MemberDescriptorVariable(DescriptorVariable):
             cls_name = obj.python_type_name()
         missing_msg = f"'{cls_name}' object has no attribute '{attr_name}'"
         # A slot written or deleted during tracing is only in side effects.
-        se = tx.output.side_effects
-        if se.has_pending_mutation_of_attr(obj, attr_name):
-            pending = se.load_attr(obj, attr_name, deleted_ok=True)
-            if isinstance(pending, variables.DeletedVariable):
-                raise_observed_exception(
-                    AttributeError,
-                    tx,
-                    args=[missing_msg],
-                    kwargs={"name": ConstantVariable.create(attr_name), "obj": obj},
-                )
+        pending = ir.pending_attr(tx, obj, attr_name)
+        if pending is leaves.DELETED:
+            raise_observed_exception(
+                AttributeError,
+                tx,
+                args=[missing_msg],
+                kwargs={"name": ConstantVariable.create(attr_name), "obj": obj},
+            )
+        if pending is not None:
             return pending
-        obj_value = obj.get_python_backed_value().unsafe_raw()
-        if obj_value is NO_SUCH_SUBOBJ:
+        args = [tx, self.descriptor, obj, missing_msg]
+        result = ir.call(tx, _read_member, args, box=False)
+        if result is None:
             raise _UnhandledDescriptorError(
                 f"Cannot resolve member_descriptor '{attr_name}' "
                 f"on {type(obj).__name__}"
             )
-        try:
-            resolved = self.descriptor.__get__(obj_value, type(obj_value))
-        except (AttributeError, TypeError):
-            raise_observed_exception(AttributeError, tx, args=[missing_msg])
-        result_source = obj.source and AttrSource(obj.source, attr_name)
-        return VariableTracker.build(tx, resolved, result_source)
+        return result
 
     def tp_descr_set_impl(
         self,
@@ -1679,7 +1694,7 @@ class TupleGetterVariable(VariableTracker):
                 f"descriptor for index '{idx}' for tuple subclasses "
                 f"doesn't apply to '{obj.python_type_name()}' object",
             )
-        index = ConstantVariable.create(idx)
+        index = ir.const(tx, idx)
         return variables.TupleVariable.sq_item_impl(obj, tx, index)
 
     def tp_descr_set_impl(

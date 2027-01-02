@@ -8,6 +8,7 @@ from types import NoneType
 from typing import Any, TYPE_CHECKING
 
 from torch._C._dynamo import ir as cir
+from torch._guards import Source
 
 from .. import config, variables
 from .instruction import (
@@ -169,7 +170,7 @@ class IRBuilder(cir.BuilderFlags):
             return self.unbox(self.source(a.a))
         node = self.source(a)
         if not issubclass(type(a), variables.VariableTracker):
-            if not isinstance(node, Node) and _holds_vt(a):
+            if not isinstance(node, Node) and _holds(a, variables.VariableTracker):
                 raise_missing(f"Dynamo IR: no node for a {type(a).__name__} of VTs")
             return node
         if not isinstance(node, Node):
@@ -265,6 +266,8 @@ class IRBuilder(cir.BuilderFlags):
         if node is not None:
             return node
         self.check_nodes((a,))
+        if _holds(a, Source):
+            raise_missing("a Source no call made (use ir.source_of, ir.make_source)")
         if type(a) in _PRIMITIVES or _is_exception_type(a):
             node = Const(a)
             self.graph.append(node)
@@ -390,7 +393,7 @@ class IRBuilder(cir.BuilderFlags):
             self.graph.append(GuardIs(node, None))
             return None
         out = self._append(node, out)
-        if not box and node.boxed:
+        if not box and (node.boxed or issubclass(type(result), Source)):
             self.graph.append(GuardIsNot(node, None))
         return out
 
@@ -411,6 +414,13 @@ class IRBuilder(cir.BuilderFlags):
         if key not in self.guards:
             self.guards.add(key)
             self.graph.append(g(*operands))
+
+    def guard_identity(self, value: object, literal: object) -> None:
+        """value, the result of a call, is literal or it is not."""
+        node = self.lookup(value)
+        if self.enabled and node is not None:
+            g = GuardIs if value is literal else GuardIsNot
+            self.graph.append(g(node, literal))
 
     def raise_missing(self, what: str) -> None:
         """The slot is about to do what has no nodes."""
@@ -440,12 +450,14 @@ class IRBuilder(cir.BuilderFlags):
         self.graph.append(Output(node if node is not None else vt))
 
 
-def _holds_vt(a: Any) -> bool:
+def _holds(a: Any, cls: type) -> bool:
+    """a is a cls, or a list, tuple or dict with one."""
     if type(a) is dict:
         a = a.values()
     elif type(a) not in (list, tuple):
-        return False
-    return any(issubclass(type(x), variables.VariableTracker) for x in a)
+        a = (a,)
+    # issubclass: isinstance would realize a lazy VT.
+    return any(issubclass(type(x), cls) for x in a)
 
 
 def _is_exception_type(a: object) -> bool:

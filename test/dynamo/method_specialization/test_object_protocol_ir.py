@@ -1263,6 +1263,27 @@ class GetattrIRTests(torch._dynamo.test_case.TestCase):
 
         self.check(fn, lambda: ())
 
+    def test_class_attr_in_another_frame(self):
+        # The graph of f gives b the source of b: f has no input named b.
+        class A(Attr):
+            k = 1
+
+        def f(t, a):
+            return t + a.k
+
+        def g(t, b):
+            return t + b.k
+
+        t, a, b = torch.ones(1), A(1), A(2)
+        self.check(f, lambda: (a,))
+        counters.clear()
+        opt = torch.compile(g, backend="eager", fullgraph=True)
+        self.assertEqual(opt(t, b), g(t, b))
+        self.assertGreater(counters["m_cache"]["m_cache_hit"], 0)
+        # b hides it, and the guard on the __dict__ of b sees that.
+        b.k = 100
+        self.assertEqual(opt(t, b), g(t, b))
+
     def test_slot(self):
         def fn(t, a, b):
             x = a.x
@@ -1271,6 +1292,35 @@ class GetattrIRTests(torch._dynamo.test_case.TestCase):
             return t, x, y, b.x, hasattr(a, "unset"), hasattr(b, "unset")
 
         self.check(fn, lambda: (SlotAttr(1), SlotAttr(2)))
+
+    def test_slot_pending(self):
+        # A graph is for one state of the slot in side effects: no write, a
+        # value or a delete. A read in another state does not replay it.
+        def read(o):
+            try:
+                return o.x
+            except AttributeError:
+                return "deleted"
+
+        def fn(t, a, b, c):
+            first = read(a), read(b), read(c)
+            b.x = [6]
+            del c.x
+            second = read(a), read(b), read(c)
+            del b.x
+            c.x = 7
+            return t, first, second, read(a), read(b), read(c)
+
+        self.check(fn, lambda: (SlotAttr(1), SlotAttr(2), SlotAttr(3)))
+
+    def test_slot_pending_graphs(self):
+        # An unwritten slot and a written one have a graph each.
+        def fn(t, a, b):
+            b.x = 6
+            return t, a.x, b.x, a.x, b.x
+
+        self.check(fn, lambda: (SlotAttr(1), SlotAttr(2)), hits=2)
+        self.assertEqual(counters["m_cache"]["m_cache_miss"], 2)
 
     def test_class_change(self):
         # The class has a new version tag, so the old graph is not used.

@@ -69,6 +69,7 @@ from ..guards import (
     is_portable_function_guard,
     strip_local_scope,
 )
+from ..ir import ir
 from ..source import (
     AttrSource,
     CallFunctionNoArgsSource,
@@ -3141,8 +3142,6 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # Mirrors CPython variant of vectorcall_method.
         # NOTE: Dynamo does not IMPLEMENT the vectorcall protocol, but we keep
         # the name for consistency with CPython's typeobject.c
-        if not tx.ir_builder.inlines:
-            tx.ir_builder.raise_missing(f"a user {name}")
         m = self._lookup_method(tx, name)
         return m.call_function(tx, args, kwargs)
 
@@ -4122,13 +4121,17 @@ class UserDefinedObjectVariable(UserDefinedVariable):
         # getset, so the modeled getset must decline.
         return self.lookup_class_mro_attr("__class__") is object.__dict__["__class__"]
 
-    def _get_class(self, tx: "InstructionTranslatorBase") -> VariableTracker | None:
-        if not self._class_is_object_getset():
-            return None
+    @ir.opaque
+    def _class_vt(self, tx: "InstructionTranslatorBase") -> VariableTracker:
         source = (
             AttrSource(self.source, "__class__") if self.source else self.cls_source
         )
         return VariableTracker.build(tx, self.python_type(), source)
+
+    def _get_class(self, tx: "InstructionTranslatorBase") -> VariableTracker | None:
+        if not self._class_is_object_getset():
+            return None
+        return self._class_vt(tx)
 
     def _dict_is_c_descriptor(self) -> bool:
         # A class body may define __dict__ itself (e.g. as a property). type_ready
@@ -4151,7 +4154,7 @@ class UserDefinedObjectVariable(UserDefinedVariable):
             raise_attribute_error(
                 tx, f"'{self.python_type_name()}' object has no __dict__"
             )
-        return self.get_dict_vt(tx)
+        return ir.call(tx, type(self).get_dict_vt, [self, tx])
 
     def _set_dict(
         self, tx: "InstructionTranslatorBase", value: VariableTracker | None
