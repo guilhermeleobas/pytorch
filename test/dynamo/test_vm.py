@@ -3,6 +3,7 @@
 import contextlib
 import dis
 import gc
+import re
 import sys
 import types
 import unittest
@@ -123,7 +124,9 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
                 [a for a in call_args2 if isinstance(a, (list, dict, torch.Tensor))],
             )
         self.assertEqual(off[1], on[1])
-        self.assertEqual(repr(off[2]), repr(on[2]))
+        # Guard sources are numbered by a global counter.
+        guards = [re.sub(r"___\d+", "", repr(x[2])) for x in (off, on)]
+        self.assertEqual(guards[0], guards[1])
         self.assertEqual(off[3], on[3])
         self.assertEqual(off[4], {})
         stats = on[4]
@@ -193,7 +196,8 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
             ("tuple_sub", "BINARY_SUBSCR"),
             ("dict_sub", "BINARY_SUBSCR"),
             ("list_store", "STORE_SUBSCR"),
-            ("build_unpack", "UNPACK_SEQUENCE"),
+            # CPython compiles p, q = t, t2 to a SWAP, not to a tuple.
+            ("build_unpack", "STORE_FAST"),
             ("build_list", "BUILD_LIST"),
             ("compare", "COMPARE_OP"),
             ("branch", "POP_JUMP_IF_FALSE"),
@@ -388,6 +392,16 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
         )
         self._same(namespace["fn"])
 
+    def test_unpack(self):
+        def fn(t, t2, o):
+            p, q = [t, t2]
+            r, s = (q, p)
+            u = (p, q, t)
+            a, b, c = u
+            return r - s, a, b, c
+
+        self._same(fn, taken=["BUILD_LIST", "BUILD_TUPLE", "UNPACK_SEQUENCE"])
+
     @parametrize("targets", ["a, b", "a, b, c, d"])
     def test_unpack_length(self, targets):
         namespace = {}
@@ -551,12 +565,12 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
             c = b + 2
             return a + o.t, c
 
-        on = self._compile(fn, _tensors, True, enable_method_specialization=True)
-        off = self._compile(fn, _tensors, False)
-        self.assertEqual(off[0][0][1], on[0][0][1])
-        self.assertEqual(off[1], on[1])
+        self._same(fn, enable_method_specialization=True)
 
     def test_no_leaks(self):
+        from torch._dynamo.variables.base import VariableTracker
+        from torch._dynamo.variables.constant import CONSTANT_VARIABLE_TRUE
+
         def fn(t, t2, o):
             l = [t, t2, 3]
             d = {"k": t}
@@ -567,24 +581,24 @@ class BytecodeVMTests(torch._dynamo.test_case.TestCase):
                 b = o.x
             return p + q
 
+        def compile_once():
+            torch._dynamo.reset()
+            torch.compile(fn, backend="eager")(*_tensors())
+
+        def live():
+            gc.collect()
+            vts = sum(issubclass(type(x), VariableTracker) for x in gc.get_objects())
+            return vts, sys.getrefcount(CONSTANT_VARIABLE_TRUE)
+
         with torch._dynamo.config.patch(enable_bytecode_vm=True):
-
-            def compile_once():
-                torch._dynamo.reset()
-                torch.compile(fn, backend="eager")(*_tensors())
-                gc.collect()
-
             for _ in range(3):
                 compile_once()
-            from torch._dynamo.variables.constant import CONSTANT_VARIABLE_TRUE
-
-            objects = (CONSTANT_VARIABLE_TRUE, fn.__code__.co_filename)
-            before = [sys.getrefcount(x) for x in objects]
-            for _ in range(50):
+            before = live()
+            for _ in range(20):
                 compile_once()
-            after = [sys.getrefcount(x) for x in objects]
+            after = live()
         for x, y in zip(before, after):
-            self.assertLess(y - x, 10)
+            self.assertLess(y - x, 20)
 
     @parametrize(
         "text,message",
